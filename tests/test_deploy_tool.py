@@ -1,7 +1,9 @@
 # tests/test_deploy_tool.py
 import pathlib
+import subprocess
 import sys
 import textwrap
+import zipfile
 
 import pytest
 
@@ -21,27 +23,6 @@ class TestParseZipVersion:
 
     def test_version_in_path(self):
         assert deploy._parse_zip_version(r"C:\builds\ElasticClothingFit-v2.1.0.zip") == (2, 1, 0)
-
-
-class TestParseResults:
-    def test_pass_and_fail(self):
-        stdout = "  [PASS] addon installed\n  [FAIL] scene property missing\n  [PASS] cleanup ok"
-        r = deploy._parse_results(stdout)
-        assert len(r["passed"]) == 2
-        assert len(r["failed"]) == 1
-
-    def test_empty_output(self):
-        r = deploy._parse_results("")
-        assert r == {"passed": [], "failed": []}
-
-    def test_only_passes(self):
-        r = deploy._parse_results("[PASS] step 1\n[PASS] step 2")
-        assert len(r["passed"]) == 2
-        assert len(r["failed"]) == 0
-
-    def test_fail_line_content_preserved(self):
-        r = deploy._parse_results("  [FAIL] efit_props not found")
-        assert "efit_props not found" in r["failed"][0]
 
 
 class TestReadVersion:
@@ -66,7 +47,7 @@ class TestReadVersion:
 
     def test_version_with_spaces(self, tmp_path):
         init_py = tmp_path / "__init__.py"
-        init_py.write_text('"version"  :  ( 2 , 0 , 1 ),', encoding="utf-8")
+        init_py.write_text('bl_info = {"version"  :  ( 2 , 0 , 1 ),}', encoding="utf-8")
         assert deploy._read_version(init_py) == "2.0.1"
 
 
@@ -105,10 +86,6 @@ class TestValidateReleaseTag:
         )
         return init_py
 
-    def test_expected_tag_from_version(self, tmp_path):
-        init_py = self._init_with_version(tmp_path, "(1, 0, 6)")
-        assert deploy._expected_release_tag(init_py) == "v1.0.6"
-
     def test_accepts_matching_semver_tag(self, tmp_path):
         init_py = self._init_with_version(tmp_path, "(1, 2, 3)")
         ok, expected, message = deploy._validate_release_tag("v1.2.3", init_py)
@@ -136,3 +113,106 @@ class TestValidateReleaseTag:
         assert ok is False
         assert expected == "v1.2.3"
         assert "malformed" in message
+
+
+def test_nightly_filename_and_marker_share_one_clock_read(monkeypatch, tmp_path):
+    addon = tmp_path / "elastic_fit"
+    addon.mkdir()
+    (addon / "_nightly.txt").write_text("202601010000 stale", encoding="utf-8")
+    moments = iter((deploy.datetime.datetime(2026, 11, 30, 23, 59), deploy.datetime.datetime(2026, 12, 1)))
+
+    class Clock:
+        @staticmethod
+        def now():
+            return next(moments)
+
+    monkeypatch.setattr(deploy, "datetime", type("FakeDatetime", (), {"datetime": Clock}))
+    monkeypatch.setattr(deploy, "_ROOT", tmp_path)
+    monkeypatch.setattr(deploy, "_ADDON_DIR", addon)
+    monkeypatch.setattr(deploy.subprocess, "run", lambda *args, **kwargs: subprocess.CompletedProcess(args, 0, "abc1234\n"))
+    archive_path = deploy._build_zip("9.0.0", nightly=True)
+
+    assert archive_path.name == "ElasticClothingFit-v9.0.0-nightly-202611302359.zip"
+    marker = "elastic_fit/_nightly.txt"
+    with zipfile.ZipFile(archive_path) as archive:
+        assert archive.namelist().count(marker) == 1
+        assert archive.read(marker) == b"202611302359 abc1234"
+    with zipfile.ZipFile(deploy._build_zip("9.0.0")) as archive:
+        assert marker not in archive.namelist()
+
+
+def test_archive_metadata_requires_a_blender_minimum_in_bl_info(tmp_path):
+    archive_path = tmp_path / "release.zip"
+    with zipfile.ZipFile(archive_path, "w") as archive:
+        archive.writestr("elastic_fit/__init__.py", 'bl_info = {"version": (9, 0, 0)}\n# "blender": (4, 2, 0)\n')
+
+    with pytest.raises(ValueError, match=r"bl_info\['blender'\]"):
+        deploy._archive_release_metadata(archive_path)
+
+
+@pytest.mark.parametrize('phases', [
+    [(1, '[PASS] before abnormal exit'), (0, '[PASS] next phase')],
+    [(0, '[PASS] first phase'), (2, '[PASS] before abnormal exit')],
+    [(0, ''), (0, '[PASS] next phase')],
+], ids=['first-phase-nonzero', 'second-phase-nonzero', 'empty-phase'])
+def test_deployment_rejects_incomplete_phases(monkeypatch, phases):
+    results = iter(phases)
+    monkeypatch.setattr(deploy, '_run_phase', lambda *_args: next(results))
+    assert deploy._run_tests('test-blender', pathlib.Path('test.zip')) == 1
+
+
+def test_deployment_accepts_two_completed_phases(monkeypatch):
+    monkeypatch.setattr(deploy, '_run_phase', lambda *_args: (0, '[PASS] completed check\n[SKIP]'))
+    assert deploy._run_tests('test-blender', pathlib.Path('test.zip')) == 0
+
+
+def test_deployment_reports_failed_checks_even_with_successful_exit(monkeypatch, capsys):
+    phases = iter([
+        (0, "  [PASS] addon installed\n  [FAIL] efit_props not found\n  [PASS] cleanup ok"),
+        (0, "[PASS] next phase"),
+    ])
+    monkeypatch.setattr(deploy, '_run_phase', lambda *_args: next(phases))
+    assert deploy._run_tests('test-blender', pathlib.Path('test.zip')) == 1
+    output = capsys.readouterr().out
+    assert '  [PHASE_1] [FAIL] efit_props not found\n' in output
+    assert '[ERROR] PHASE_1 did not pass: returncode=0, passed=2, failed=1\n' in output
+
+
+def test_install_reports_uninstall_check_failure_and_still_clears_cache(monkeypatch, capsys, tmp_path):
+    cache = (
+        tmp_path / "AppData" / "Roaming" / "Blender Foundation" / "Blender"
+        / "5.2" / "scripts" / "addons" / "elastic_fit" / "__pycache__"
+    )
+    cache.mkdir(parents=True)
+    monkeypatch.setattr(pathlib.Path, 'home', lambda: tmp_path)
+
+    def execute(command, **_kwargs):
+        script = pathlib.Path(command[command.index('--python') + 1]).name
+        stdout = {
+            'test_deployment_uninstall.py': '[PASS] checked preferences\n[FAIL] could not disable old addon',
+            'test_deployment_install.py': '[PASS] installed new addon',
+        }[script]
+        return subprocess.CompletedProcess(command, 0, stdout, '')
+
+    monkeypatch.setattr(deploy.subprocess, 'run', execute)
+    assert deploy._run_install('test-blender', pathlib.Path('test.zip')) == 1
+    output = capsys.readouterr().out
+    assert '  [UNINSTALL] [FAIL] could not disable old addon\n' in output
+    assert '[PASS] installed new addon\n' in output
+    assert not cache.exists()
+
+
+@pytest.mark.parametrize('problem', [
+    subprocess.TimeoutExpired('test-blender', 180, output=b'[PASS] partial before timeout\n'),
+    OSError('executable could not start'),
+], ids=['timeout', 'could-not-start'])
+def test_deployment_transport_failure_returns_failure_without_losing_partial_output(monkeypatch, capsys, problem):
+    def execute(*_args, **_kwargs):
+        raise problem
+
+    monkeypatch.setattr(deploy.subprocess, 'run', execute)
+    assert deploy._run_tests('test-blender', pathlib.Path('test.zip')) == 1
+    output = capsys.readouterr().out
+    assert '[ERROR]' in output
+    if isinstance(problem, subprocess.TimeoutExpired):
+        assert '[PASS] partial before timeout' in output

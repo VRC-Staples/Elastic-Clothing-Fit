@@ -3,12 +3,13 @@
 Elastic Clothing Fit: standalone deployment tool.
 
 Usage:
-    python tools/deploy.py build [--blender <exe>] [--skip-test]
+    python tools/deploy.py build [--blender <exe>] [--skip-test] [--release-metadata <path>]
     python tools/deploy.py select [--zip <path>] [--blender <exe>] [--skip-test]
     python tools/deploy.py meta --field {version,blender-min}
     python tools/deploy.py verify-tag --tag <vX.Y.Z>
 """
 import argparse
+import ast
 import datetime
 import glob
 import hashlib
@@ -19,6 +20,11 @@ import shutil
 import subprocess
 import sys
 import zipfile
+
+if __package__:
+    from .blender_outcome import evaluate_blender_output
+else:
+    from blender_outcome import evaluate_blender_output
 
 # ---------------------------------------------------------------------------
 # Project layout
@@ -37,13 +43,17 @@ _INSTALL_SCRIPT = _TESTS_DIR / "test_deployment_install.py"
 # Pure utility functions (unit-testable, no side effects)
 # ---------------------------------------------------------------------------
 
+def _sha256_stream(stream):
+    digest = hashlib.sha256()
+    for chunk in iter(lambda: stream.read(65536), b''):
+        digest.update(chunk)
+    return digest.hexdigest()
+
+
 def _sha256_file(path):
     """Return the hex SHA-256 digest of a file."""
-    h = hashlib.sha256()
-    with open(path, 'rb') as f:
-        for chunk in iter(lambda: f.read(65536), b''):
-            h.update(chunk)
-    return h.hexdigest()
+    with open(path, 'rb') as stream:
+        return _sha256_stream(stream)
 
 
 def _parse_zip_version(filename):
@@ -54,23 +64,29 @@ def _parse_zip_version(filename):
     return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
 
 
-def _read_bl_info_tuple(field, init_path=None):
-    """Read a 3-int tuple field from bl_info in __init__.py.
-
-    Raises ValueError naming the missing/malformed field.
-    """
-    path = pathlib.Path(init_path or _INIT_PY)
-    text = path.read_text(encoding="utf-8")
-    m = re.search(
-        rf'"{re.escape(field)}"\s*:\s*\(\s*(-?\d+)\s*,\s*(-?\d+)\s*,\s*(-?\d+)\s*\)',
-        text,
-    )
-    if not m:
-        raise ValueError(f"Could not parse bl_info['{field}'] tuple from {path}")
-    values = tuple(int(m.group(i)) for i in range(1, 4))
-    if any(v < 0 for v in values):
-        raise ValueError(f"bl_info['{field}'] must contain non-negative integers in {path}")
+def _parse_bl_info_tuple(field, text, source):
+    error = f"Could not parse bl_info['{field}'] tuple from {source}"
+    definitions = [
+        node.value for node in ast.parse(text, filename=str(source)).body
+        if isinstance(node, ast.Assign)
+        and any(isinstance(target, ast.Name) and target.id == "bl_info" for target in node.targets)
+    ]
+    if len(definitions) != 1 or not isinstance(definitions[0], ast.Dict):
+        raise ValueError(error)
+    try:
+        values = ast.literal_eval(definitions[0]).get(field)
+    except ValueError as exc:
+        raise ValueError(error) from exc
+    if not isinstance(values, tuple) or len(values) != 3:
+        raise ValueError(error)
+    if any(type(value) is not int or value < 0 for value in values):
+        raise ValueError(f"bl_info['{field}'] must contain non-negative integers in {source}")
     return values
+
+
+def _read_bl_info_tuple(field, init_path=None):
+    path = pathlib.Path(init_path or _INIT_PY)
+    return _parse_bl_info_tuple(field, path.read_text(encoding="utf-8"), path)
 
 
 def _read_version(init_path=None):
@@ -86,19 +102,6 @@ def _read_blender_min(init_path=None):
 
 
 _TAG_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
-
-
-def _parse_results(stdout):
-    """Parse [PASS] / [FAIL] lines from captured Blender stdout."""
-    passed = []
-    failed = []
-    for line in stdout.splitlines():
-        s = line.strip()
-        if "[PASS]" in s:
-            passed.append(s)
-        elif "[FAIL]" in s:
-            failed.append(s)
-    return {"passed": passed, "failed": failed}
 
 
 def _expected_release_tag(init_path=None):
@@ -206,11 +209,10 @@ def _build_zip(version, nightly=False):
         for f in _ADDON_DIR.rglob("*"):
             if f.suffix == ".pyc" or "__pycache__" in f.parts:
                 continue
-            if f.name == "_dev_mode":
+            if f.name in {"_dev_mode", "_nightly.txt"}:
                 continue
             zf.write(f, f.relative_to(_ROOT))
         if nightly:
-            ts = datetime.datetime.now().strftime('%Y%m%d%H%M')
             try:
                 result = subprocess.run(
                     ['git', 'rev-parse', '--short=7', 'HEAD'],
@@ -224,6 +226,18 @@ def _build_zip(version, nightly=False):
     return zip_path
 
 
+def _archive_release_metadata(zip_path: pathlib.Path) -> str:
+    """Return the updater notes for the bytes and Blender minimum of this archive."""
+    member = "elastic_fit/__init__.py"
+    with zip_path.open("rb") as stream:
+        with zipfile.ZipFile(stream) as archive:
+            source = archive.read(member).decode("utf-8")
+        major, minor, patch = _parse_bl_info_tuple("blender", source, f"{zip_path}:{member}")
+        stream.seek(0)
+        digest = _sha256_stream(stream)
+    return f"SHA256: {digest}\nBLENDER_MIN={major}.{minor}.{patch}\n"
+
+
 # ---------------------------------------------------------------------------
 # Test execution
 # ---------------------------------------------------------------------------
@@ -233,42 +247,41 @@ def _run_phase(blender, script, zip_path):
     Run one Blender background test phase.
     --factory-startup prevents user addons (including MCP servers) from loading,
     which avoids port conflicts with a running interactive Blender session.
-    Returns (returncode, combined_stdout_stderr).
+    Returns (returncode, combined_stdout_stderr). None means no exit was observed.
     """
-    result = subprocess.run(
-        [blender, "--background", "--factory-startup",
-         "--python", str(script), "--", "--zip", str(zip_path)],
-        capture_output=True,
-        text=True,
-        timeout=180,
-    )
-    return result.returncode, result.stdout + result.stderr
+    try:
+        result = subprocess.run(
+            [blender, "--background", "--factory-startup", "--python-exit-code", "1",
+             "--python", str(script), "--", "--zip", str(zip_path)],
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+        return result.returncode, result.stdout + result.stderr
+    except subprocess.TimeoutExpired as exc:
+        partial = "".join(part.decode(errors="replace") if isinstance(part, bytes) else (part or "")
+                          for part in (exc.stdout, exc.stderr))
+        return None, partial + f"\n[ERROR] Deployment process timed out: {exc}\n"
+    except OSError as exc:
+        return None, f"[ERROR] Could not start deployment process: {exc}\n"
 
 
-def _print_summary(phase1_results, phase2_results):
-    """Print a PHASE_1 / PHASE_2 results table and list any failures."""
-    p1 = phase1_results
-    p2 = phase2_results
-
-    def _row(label, r):
-        total = len(r["passed"]) + len(r["failed"])
-        return f"  {label:<10} {total:<8} {len(r['passed']):<8} {len(r['failed'])}"
+def _print_summary(*phases):
+    """Print a results table and list any failures in phase order."""
 
     print("\n" + "=" * 52)
     print(f"  {'Phase':<10} {'Tests':<8} {'Passed':<8} {'Failed'}")
     print("  " + "-" * 48)
-    print(_row("PHASE_1", p1))
-    print(_row("PHASE_2", p2))
+    for label, results in phases:
+        total = results.passed + results.failed
+        print(f"  {label:<10} {total:<8} {results.passed:<8} {results.failed}")
     print("=" * 52)
 
-    all_failed = (
-        [("PHASE_1", line) for line in p1["failed"]]
-        + [("PHASE_2", line) for line in p2["failed"]]
-    )
-    if all_failed:
+    if any(results.failed for _, results in phases):
         print("\nFailed tests:")
-        for phase, line in all_failed:
-            print(f"  [{phase}] {line}")
+        for label, results in phases:
+            for line in results.failures:
+                print(f"  [{label}] {line}")
 
 
 def _run_tests(blender, zip_path):
@@ -277,18 +290,24 @@ def _run_tests(blender, zip_path):
     print(f"Zip     : {zip_path}")
 
     print("\n--- PHASE 1 ---")
-    _rc1, out1 = _run_phase(blender, _PHASE1_SCRIPT, zip_path)
+    rc1, out1 = _run_phase(blender, _PHASE1_SCRIPT, zip_path)
     print(out1)
-    r1 = _parse_results(out1)
+    r1 = evaluate_blender_output(out1, rc1)
 
     print("\n--- PHASE 2 ---")
-    _rc2, out2 = _run_phase(blender, _PHASE2_SCRIPT, zip_path)
+    rc2, out2 = _run_phase(blender, _PHASE2_SCRIPT, zip_path)
     print(out2)
-    r2 = _parse_results(out2)
+    r2 = evaluate_blender_output(out2, rc2)
 
-    _print_summary(r1, r2)
+    phases = (("PHASE_1", r1), ("PHASE_2", r2))
+    _print_summary(*phases)
 
-    return 0 if (len(r1["failed"]) + len(r2["failed"])) == 0 else 1
+    ok = True
+    for (name, results), rc in zip(phases, (rc1, rc2)):
+        if not results.ok:
+            print(f"[ERROR] {name} did not pass: returncode={rc}, passed={results.passed}, failed={results.failed}")
+            ok = False
+    return 0 if ok else 1
 
 
 def _run_install(blender, zip_path):
@@ -301,7 +320,7 @@ def _run_install(blender, zip_path):
     # step from encountering a startup ImportError for elastic_fit.
     print("\n--- UNINSTALL ---")
     result_u = subprocess.run(
-        [blender, "--background",
+        [blender, "--background", "--python-exit-code", "1",
          "--python", str(_UNINSTALL_SCRIPT)],
         capture_output=True,
         text=True,
@@ -311,14 +330,14 @@ def _run_install(blender, zip_path):
     print(out_u)
     if result_u.returncode != 0:
         print(f"  [FAIL] Uninstall subprocess exited with code {result_u.returncode}")
-    r_u = _parse_results(out_u)
+    r_u = evaluate_blender_output(out_u, result_u.returncode)
 
     # INSTALL: elastic_fit is now cleanly absent from both files and prefs,
     # so no --python-expr MCP workaround is needed. User prefs still load
     # normally so wm.save_userpref() persists the addon enable.
     print("\n--- INSTALL ---")
     result_i = subprocess.run(
-        [blender, "--background",
+        [blender, "--background", "--python-exit-code", "1",
          "--python", str(_INSTALL_SCRIPT), "--", "--zip", str(zip_path)],
         capture_output=True,
         text=True,
@@ -328,7 +347,7 @@ def _run_install(blender, zip_path):
     print(out_i)
     if result_i.returncode != 0:
         print(f"  [FAIL] Install subprocess exited with code {result_i.returncode}")
-    r_i = _parse_results(out_i)
+    r_i = evaluate_blender_output(out_i, result_i.returncode)
 
     # Invalidate __pycache__ in the installed addon so Blender uses the fresh
     # .py source on next reload rather than stale compiled bytecode.
@@ -338,32 +357,8 @@ def _run_install(blender, zip_path):
         _shutil.rmtree(pyc_dir, ignore_errors=True)
         print(f"  Cleared __pycache__: {pyc_dir}")
 
-    total_u = len(r_u["passed"]) + len(r_u["failed"])
-    total_i = len(r_i["passed"]) + len(r_i["failed"])
-    print("\n" + "=" * 52)
-    print(f"  {'Phase':<10} {'Tests':<8} {'Passed':<8} {'Failed'}")
-    print("  " + "-" * 48)
-    print(f"  {'UNINSTALL':<10} {total_u:<8} {len(r_u['passed']):<8} {len(r_u['failed'])}")
-    print(f"  {'INSTALL':<10} {total_i:<8} {len(r_i['passed']):<8} {len(r_i['failed'])}")
-    print("=" * 52)
-
-    all_failed = (
-        [("UNINSTALL", line) for line in r_u["failed"]]
-        + [("INSTALL",   line) for line in r_i["failed"]]
-    )
-    if all_failed:
-        print("\nFailed tests:")
-        for phase, line in all_failed:
-            print(f"  [{phase}] {line}")
-
-    ok = (
-        result_u.returncode == 0
-        and result_i.returncode == 0
-        and not all_failed
-        and len(r_u["passed"]) >= 1
-        and len(r_i["passed"]) >= 1
-    )
-    return 0 if ok else 1
+    _print_summary(("UNINSTALL", r_u), ("INSTALL", r_i))
+    return 0 if r_u.ok and r_i.ok else 1
 
 
 # ---------------------------------------------------------------------------
@@ -386,9 +381,13 @@ def cmd_build(args):
         )
 
     zip_path = _build_zip(version, nightly=nightly)
-    digest   = _sha256_file(zip_path)
     print(f"Built: {zip_path}")
-    print(f"SHA256: {digest}")
+    if args.release_metadata is None:
+        print(f"SHA256: {_sha256_file(zip_path)}")
+    else:
+        metadata = _archive_release_metadata(zip_path)
+        args.release_metadata.write_text(metadata, encoding="utf-8")
+        print(metadata, end="")
 
     if args.skip_test:
         return 0
@@ -515,6 +514,10 @@ def main():
     build_p.add_argument(
         "--nightly", action="store_true",
         help="Name zip with nightly timestamp suffix (ElasticClothingFit-vX.Y.Z-nightly-YYYYMMDDHHMM.zip)"
+    )
+    build_p.add_argument(
+        "--release-metadata", type=pathlib.Path, metavar="PATH",
+        help="Write the archive's SHA256 and BLENDER_MIN release notes to PATH",
     )
 
     select_p = sub.add_parser("select", help="Select an existing zip and run deployment test")

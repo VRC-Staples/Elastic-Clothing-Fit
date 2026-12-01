@@ -37,12 +37,6 @@ def _on_offset_group_influence_update(self, context):
 def _on_offset_group_name_update(self, context):
     state.call_handler('offset_group_name_update', self, context)
 
-def _on_proximity_group_update(self, context):
-    state.call_handler('proximity_group_update', self, context)
-
-def _on_proximity_group_name_update(self, context):
-    state.call_handler('proximity_group_name_update', self, context)
-
 def _on_show_merge_armatures(self, context):
     # Auto-populate Base and To Merge pickers when section is first expanded.
     if not self.show_merge_armatures or context is None:
@@ -99,7 +93,7 @@ class EFitProximityGroup(PropertyGroup):
         description="Vertex group with its own proximity falloff settings",
         default="",
         search=_group_name_search,
-        update=_on_proximity_group_name_update,
+        update=_on_preview_prop_update,
     )
     proximity_mode: EnumProperty(
         name="Mode",
@@ -109,7 +103,7 @@ class EFitProximityGroup(PropertyGroup):
             ('POST_SHRINKWRAP', "Post Shrinkwrap",  "Use the clothing position after the initial wrap to the body"),
         ],
         default='POST_SHRINKWRAP',
-        update=_on_proximity_group_update,
+        update=_on_preview_prop_update,
     )
     proximity_start: FloatProperty(
         name="Start Distance",
@@ -120,7 +114,7 @@ class EFitProximityGroup(PropertyGroup):
         step=0.1,
         precision=4,
         subtype='DISTANCE',
-        update=_on_proximity_group_update,
+        update=_on_preview_prop_update,
     )
     proximity_end: FloatProperty(
         name="End Distance",
@@ -131,7 +125,7 @@ class EFitProximityGroup(PropertyGroup):
         step=0.1,
         precision=4,
         subtype='DISTANCE',
-        update=_on_proximity_group_update,
+        update=_on_preview_prop_update,
     )
     proximity_curve: EnumProperty(
         name="Curve",
@@ -143,7 +137,7 @@ class EFitProximityGroup(PropertyGroup):
             ('ROOT',   "Root",   "Stays strong longer, fades late"),
         ],
         default='SMOOTH',
-        update=_on_proximity_group_update,
+        update=_on_preview_prop_update,
     )
 
 
