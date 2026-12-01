@@ -1,15 +1,5 @@
 # Patch Notes
 
-## Unreleased
-
-### Bug fixes
-
-- Removing a proximity group after a preview refresh now updates the fit for its former vertices.
-- Re-checking for updates no longer hides Restart and Install while a previously downloaded update is ready.
-- Nightly releases include the archive checksum required by the in-app updater.
-- Failed fits no longer leave temporary proxy geometry behind.
-- Renaming clothing during preview no longer disconnects the fit or lets another mesh inherit it.
-
 ## v1.0.6
 
 ### Bug fixes

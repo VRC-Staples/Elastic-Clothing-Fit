@@ -66,7 +66,6 @@ from .panels import SVRC_PT_elastic_fit
 from . import state
 from . import updater
 from . import deps
-from . import fit_session
 
 
 _PANEL_TOGGLES = (
@@ -95,15 +94,15 @@ def _collapse_all_panels():
 
 @bpy.app.handlers.persistent
 def _efit_session_cleanup_on_load(_):
-    """Retire in-memory state when loading a different file."""
-    fit_session.retire()
+    """Clear in-memory caches and collapse all UI panels when a .blend file loads.
+
+    Prevents stale numpy arrays from previous sessions lingering in memory.
+    Accessing cleared entries gracefully degrades (object lookups return None).
+    """
+    state._efit_cache.clear()
+    state._efit_originals.clear()
     state._bvh_cache.clear()
     _collapse_all_panels()
-
-
-@bpy.app.handlers.persistent
-def _efit_retire_preview_after_undo(_):
-    fit_session.retire()
 
 
 # Registration order matters: PropertyGroups used as CollectionProperty types
@@ -205,22 +204,21 @@ def register():
     for c in _classes:
         bpy.utils.register_class(c)
     bpy.types.Scene.efit_props = PointerProperty(type=EFitProperties)
-    fit_session.register()
     bpy.app.handlers.load_post.append(_efit_session_cleanup_on_load)
-    bpy.app.handlers.undo_post.append(_efit_retire_preview_after_undo)
-    bpy.app.handlers.redo_post.append(_efit_retire_preview_after_undo)
 
     from .preview import (
         _on_tab_change, _on_preview_prop_update, _on_smooth_mod_update,
         _on_offset_group_influence_update, _on_offset_group_name_update,
+        _on_proximity_group_prop_update, _on_proximity_group_name_update,
     )
     state.register_handler('tab_change',                        _on_tab_change)
     state.register_handler('preview_prop_update',               _on_preview_prop_update)
     state.register_handler('smooth_mod_update',                 _on_smooth_mod_update)
     state.register_handler('offset_group_influence_update',     _on_offset_group_influence_update)
     state.register_handler('offset_group_name_update',          _on_offset_group_name_update)
+    state.register_handler('proximity_group_update',            _on_proximity_group_prop_update)
+    state.register_handler('proximity_group_name_update',       _on_proximity_group_name_update)
 
-    updater.activate()
     updater.check_for_update()
 
     # Prime the nightly content cache so panels.py _draw_update_tab does not
@@ -234,16 +232,14 @@ def register():
 
 
 def unregister():
-    updater.shutdown()
+    updater._cancel_event.set()
     state._bvh_cache.clear()
     for name in ('tab_change', 'preview_prop_update', 'smooth_mod_update',
-                 'offset_group_influence_update', 'offset_group_name_update'):
+                 'offset_group_influence_update', 'offset_group_name_update',
+                 'proximity_group_update', 'proximity_group_name_update'):
         state.unregister_handler(name)
     if _efit_session_cleanup_on_load in bpy.app.handlers.load_post:
         bpy.app.handlers.load_post.remove(_efit_session_cleanup_on_load)
-    bpy.app.handlers.undo_post.remove(_efit_retire_preview_after_undo)
-    bpy.app.handlers.redo_post.remove(_efit_retire_preview_after_undo)
-    fit_session.unregister()
     del bpy.types.Scene.efit_props
     for c in reversed(_classes):
         bpy.utils.unregister_class(c)

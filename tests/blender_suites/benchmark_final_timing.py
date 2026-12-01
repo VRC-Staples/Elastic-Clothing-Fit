@@ -80,7 +80,7 @@ print("  Developer mode: ENABLED")
 # STEP 4: Run fit to populate cache
 # ============================================================
 print("\n=== STEP 1: Run fit ===")
-from elastic_fit import fit_session
+import elastic_fit.state as state
 import elastic_fit.preview as _preview
 
 _win  = bpy.context.window_manager.windows[0]
@@ -93,8 +93,8 @@ if result != {'FINISHED'}:
     print(f"[ERROR] efit.fit returned {result}")
     sys.exit(1)
 
-_, live = fit_session.current(bpy.context)
-fitted_indices = live.prepared.fitted_indices
+c = state._efit_cache
+fitted_indices = c.get('fitted_indices', [])
 print(f"  fitted_indices: {len(fitted_indices)}")
 print(f"  Total vertices: {len(cloth.data.vertices)}")
 
@@ -160,7 +160,7 @@ print("\n=== STEP 3: Measure with preserve ON (follow_strength=1.0, K=32) ===")
 p.follow_strength  = 1.0
 p.follow_neighbors = 32
 # Clear KDTree cache so it rebuilds with the correct K
-live.prepared.follow_tree = None
+state._efit_cache.pop('kd_follow', None)
 # Warm up (rebuilds KDTree on first call)
 p.fit_amount = max(0.0, min(1.0, p.fit_amount + 0.01))
 

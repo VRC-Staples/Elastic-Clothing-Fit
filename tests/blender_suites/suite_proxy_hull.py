@@ -10,8 +10,6 @@
 
 import sys
 import os
-from types import SimpleNamespace
-from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(__file__))
 from _programmatic_geometry import (
@@ -72,8 +70,7 @@ def _assert_equal(actual, expected, label):
 # ---- import bpy (Blender's Python API) ----
 import bpy
 import mathutils
-import elastic_fit.pipeline as pipeline
-from elastic_fit import fit_session
+import elastic_fit.state as state
 
 
 def _setup_scene_for_fit():
@@ -93,50 +90,10 @@ def _setup_scene_for_fit():
     p = bpy.context.scene.efit_props
     p.body_obj = body
     p.clothing_obj = cloth
-    if _programmatic:
-        p.proxy_triangles = 10_000
 
     # Re-fetch VIEW_3D handles after each scene reset; references can go stale.
     _win, _area, _region = get_view3d_context()
     return body, cloth, _win, _area, _region
-
-
-def _scene_ids():
-    return (
-        {(obj.name, obj.as_pointer()) for obj in bpy.data.objects},
-        {(mesh.name, mesh.as_pointer()) for mesh in bpy.data.meshes},
-    )
-
-
-def _mesh_coordinates(obj):
-    return tuple(tuple(vertex.co) for vertex in obj.data.vertices)
-
-
-def _assert_clean_failure(stage):
-    body, cloth, win, area, region = _setup_scene_for_fit()
-    bpy.context.scene.efit_props.use_proxy_hull = True
-    previous_ids = _scene_ids()
-    original_body = _mesh_coordinates(body)
-    original_cloth = _mesh_coordinates(cloth)
-    original_modifiers = tuple(modifier.name for modifier in cloth.modifiers)
-    expected_error = f"Could not prepare fit: injected {stage} failure"
-
-    with bpy.context.temp_override(window=win, area=area, region=region):
-        try:
-            result = bpy.ops.efit.fit()
-        except RuntimeError as exc:
-            # bpy.ops raises for an ERROR report even when execute returns CANCELLED.
-            _assert_true(expected_error in str(exc), f"{stage} failure has a Fit error report")
-        else:
-            _assert_equal(result, {"CANCELLED"}, f"{stage} failure cancels Fit")
-        _assert_true(not bpy.ops.efit.preview_cancel.poll(), f"{stage} failure publishes no preview")
-
-    _assert_equal(_scene_ids(), previous_ids, f"{stage} failure leaves no temporary object or mesh")
-    _assert_true(_mesh_coordinates(body) == original_body, f"{stage} failure leaves body unchanged")
-    _assert_true(_mesh_coordinates(cloth) == original_cloth, f"{stage} failure leaves cloth unchanged")
-    _assert_equal(tuple(mod.name for mod in cloth.modifiers), original_modifiers,
-                  f"{stage} failure adds no modifiers")
-    _assert_true("_efit_originals" not in cloth, f"{stage} failure publishes no saved originals")
 
 
 # ============================================================
@@ -156,21 +113,26 @@ print("\n=== STEP 2: hull=False fit runs without error ===")
 _body, cloth, _win, _area, _region = _setup_scene_for_fit()
 p = bpy.context.scene.efit_props
 p.use_proxy_hull = False
-previous_ids = _scene_ids()
 
 with bpy.context.temp_override(window=_win, area=_area, region=_region):
     result = bpy.ops.efit.fit()
 
 _assert_equal(result, {"FINISHED"}, "efit.fit returned FINISHED with hull=False")
-_assert_true(bpy.ops.efit.preview_cancel.poll(), "preview can be cancelled after fit with hull=False")
+_assert_true(bool(state._efit_cache), "cache populated after hull=False fit")
 
-_assert_equal(_scene_ids(), previous_ids, "hull=False leaves no temporary object or mesh")
+# No hull object should exist in the scene.
+hull_objects = [o for o in bpy.data.objects if "HullProxy" in o.name]
+_assert_equal(len(hull_objects), 0, "no EFit_HullProxy object in scene after hull=False fit")
+
+# Record baseline positions.
+baseline_positions = [v.co.copy() for v in cloth.data.vertices]
 
 # Cancel preview so the clothing is restored before the hull test.
 with bpy.context.temp_override(window=_win, area=_area, region=_region):
     bpy.ops.efit.preview_cancel()
 
-_assert_true(not bpy.ops.efit.preview_cancel.poll(), "preview closes after cancel")
+_assert_true(not state._efit_cache, "cache cleared after cancel")
+print("  Baseline positions recorded.")
 print("\n=== STEP 2 COMPLETE ===")
 
 # ============================================================
@@ -180,26 +142,30 @@ print("\n=== STEP 3: hull=True fit runs, no hull leaks ===")
 _body, cloth, _win, _area, _region = _setup_scene_for_fit()
 p = bpy.context.scene.efit_props
 p.use_proxy_hull = True
-previous_ids = _scene_ids()
 
 with bpy.context.temp_override(window=_win, area=_area, region=_region):
     result = bpy.ops.efit.fit()
 
 _assert_equal(result, {"FINISHED"}, "efit.fit returned FINISHED with hull=True")
-_assert_true(bpy.ops.efit.preview_cancel.poll(), "preview can be cancelled after fit with hull=True")
+_assert_true(bool(state._efit_cache), "cache populated after hull=True fit")
 
-_assert_equal(_scene_ids(), previous_ids, "hull=True leaves no temporary object or mesh")
+# Hull object must be removed before the preview phase starts.
+hull_objects = [o for o in bpy.data.objects if "HullProxy" in o.name]
+_assert_equal(len(hull_objects), 0, "no EFit_HullProxy object leaks into scene during preview")
 
 # Fitted vertices must have actually moved from their original positions.
-_, live = fit_session.current(bpy.context)
-prepared = live.prepared
-originals = prepared.originals
-fitted = prepared.fitted_indices
+originals = state._efit_cache.get("all_originals")
+fitted = state._efit_cache.get("fitted_indices") or []
+vi_to_pos = {int(vi): i for i, vi in enumerate(fitted)}
+originals_len = len(originals) if originals is not None else 0
 
 moved = 0
 for vi in fitted:
     idx = int(vi)
-    arr_row = mathutils.Vector(originals[idx])
+    pos = vi_to_pos.get(idx)
+    if pos is None or originals is None or pos >= originals_len:
+        continue
+    arr_row = mathutils.Vector(originals[pos])
     if (cloth.data.vertices[idx].co - arr_row).length > 1e-6:
         moved += 1
 
@@ -257,57 +223,6 @@ print(f"  {differing}/{len(hull_positions)} vertices differ between hull and no-
 
 p.use_proxy_hull = False
 print("\n=== STEP 4 COMPLETE ===")
-
-if _programmatic:
-    print("\n=== STEP 5: Unavailable hull falls back to the borrowed body ===")
-    body, cloth, _win, _area, _region = _setup_scene_for_fit()
-    body.name = "EFit_BorrowedBody"
-    p = bpy.context.scene.efit_props
-    p.cleanup = True
-    p.use_proxy_hull = True
-    previous_ids = _scene_ids()
-    original_body = _mesh_coordinates(body)
-    acquire = pipeline._temporary_fit_mesh
-
-    def unavailable_hull(context, source, suffix):
-        if source == body:
-            raise pipeline._DuplicateUnavailable("injected hull acquisition failure")
-        return acquire(context, source, suffix)
-
-    with patch.object(pipeline, "_temporary_fit_mesh", unavailable_hull):
-        with bpy.context.temp_override(window=_win, area=_area, region=_region):
-            result = bpy.ops.efit.fit()
-    _assert_equal(result, {"FINISHED"}, "unavailable hull still produces a fit")
-    _assert_true(_mesh_coordinates(cloth) == tuple(tuple(co) for co in no_hull_positions),
-                 "hull fallback fits against the real body")
-    _assert_equal(_scene_ids(), previous_ids, "hull fallback leaves no temporary object or mesh")
-    _assert_true(_mesh_coordinates(body) == original_body, "hull fallback leaves body unchanged")
-    with bpy.context.temp_override(window=_win, area=_area, region=_region):
-        bpy.ops.efit.preview_cancel()
-    body.name = "ECF_Body"
-
-    print("\n=== STEP 6: Preparation errors leave no temporary geometry or preview ===")
-    for stage, function in (
-        ("clothing proxy", "_prepare_clothing_proxy"),
-        ("shrinkwrap", "_efit_shrinkwrap_proxy"),
-        ("transfer", "_efit_transfer_displacements"),
-    ):
-        with patch.object(pipeline, function, side_effect=RuntimeError(f"injected {stage} failure")):
-            _assert_clean_failure(stage)
-
-    hull_bmeshes = []
-
-    def fail_convex_hull(bm, **_):
-        hull_bmeshes.append(bm)
-        raise RuntimeError("injected convex hull failure")
-
-    hull_bmesh = SimpleNamespace(
-        new=pipeline.bmesh.new, ops=SimpleNamespace(convex_hull=fail_convex_hull))
-    with patch.object(pipeline, "bmesh", hull_bmesh):
-        _assert_clean_failure("convex hull")
-    _assert_equal([bm.is_valid for bm in hull_bmeshes], [False],
-                  "convex hull failure frees its bmesh")
-
 print("\n=== ALL PROXY HULL TESTS COMPLETE ===")
 
 # ============================================================

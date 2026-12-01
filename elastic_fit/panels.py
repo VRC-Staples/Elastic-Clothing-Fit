@@ -9,7 +9,7 @@ import bpy
 from bpy.types import Panel
 
 from . import _meta
-from . import fit_session
+from . import state
 from . import updater
 from .state import _has_blockers_cached, PANEL_CATEGORY
 from .properties import _resolve_vg_name
@@ -132,7 +132,12 @@ def _draw_action_buttons(layout, p, in_preview):
         row.operator("efit.preview_cancel", icon='CANCEL',    text="Cancel")
     else:
         cloth    = p.clothing_obj
-        has_fit  = fit_session.has_originals(cloth)
+        has_fit  = bool(
+            cloth and (
+                cloth.name in state._efit_originals
+                or "_efit_originals" in cloth
+            )
+        )
         fit_row         = layout.row()
         fit_row.scale_y = 1.5
         fit_row.operator("efit.fit", icon='CHECKMARK')
@@ -424,7 +429,7 @@ def _draw_update_tab(layout, context):
             req_str = '.'.join(str(x) for x in req)
             layout.label(text=f"Requires Blender {req_str} or later.", icon='ERROR')
         dl_col = layout.column()
-        dl_col.enabled = s['can_download']
+        dl_col.enabled = not s.get('blender_blocked', False)
         dl_col.operator("efit.download_update",
                         text=f"Download {s['tag']}", icon='IMPORT')
         layout.operator("efit.check_update", text="Re-check", icon='FILE_REFRESH')
@@ -433,20 +438,10 @@ def _draw_update_tab(layout, context):
         pct = int(s['progress'] * 100)
         layout.label(text=f"Downloading... {pct}%", icon='SORTTIME')
 
-    elif s['status'] == 'error':
-        lines = _wrap_text("Error: " + s['error'], max_chars=40, max_lines=3)
-        for i, line in enumerate(lines):
-            layout.label(text=line, icon='ERROR' if i == 0 else 'NONE')
-        layout.operator("efit.check_update", text="Try Again", icon='FILE_REFRESH')
-
-    elif s['status'] != 'ready':
-        row = layout.row()
-        row.label(text="", icon='CHECKMARK')
-        row.operator("efit.check_update", text="Check for Updates", icon='FILE_REFRESH')
-
-    if s['install_tag']:
-        layout.label(text=f"{s['install_tag']} downloaded.", icon='INFO')
-        if bpy.data.filepath:
+    elif s['status'] == 'ready':
+        layout.label(text=f"{s['tag']} downloaded.", icon='INFO')
+        has_filepath = bool(bpy.data.filepath)
+        if has_filepath:
             if bpy.data.is_dirty:
                 layout.prop(p, "update_save_file")
             layout.prop(p, "update_reopen_file")
@@ -457,6 +452,17 @@ def _draw_update_tab(layout, context):
             warn.label(text="Save before restarting or lose work.")
         layout.operator("efit.install_restart",
                         text="Restart and Install", icon='LOOP_BACK')
+
+    elif s['status'] == 'error':
+        lines = _wrap_text("Error: " + s['error'], max_chars=40, max_lines=3)
+        for i, line in enumerate(lines):
+            layout.label(text=line, icon='ERROR' if i == 0 else 'NONE')
+        layout.operator("efit.check_update", text="Try Again", icon='FILE_REFRESH')
+
+    else:
+        row = layout.row()
+        row.label(text="", icon='CHECKMARK')
+        row.operator("efit.check_update", text="Check for Updates", icon='FILE_REFRESH')
 
 
 # ---------------------------------------------------------------------------
@@ -520,7 +526,7 @@ class SVRC_PT_elastic_fit(Panel):
     def draw(self, context):
         layout     = self.layout
         p          = context.scene.efit_props
-        in_preview = fit_session.current(context) is not None
+        in_preview = bool(state._efit_cache)
 
         if in_preview:
             alert_row       = layout.row()
