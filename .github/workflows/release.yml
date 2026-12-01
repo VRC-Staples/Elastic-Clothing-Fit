@@ -155,8 +155,6 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-    outputs:
-      blender_min: ${{ steps.build.outputs.blender_min }}
 
     steps:
       - name: Checkout
@@ -171,20 +169,19 @@ jobs:
           python-version: '3.11'
 
       - name: Build release zip
-        id: build
         env:
           VERSION: ${{ needs.setup.outputs.version }}
         run: |
-          python tools/deploy.py build --skip-test
+          python tools/deploy.py build --skip-test --release-metadata archive-metadata.txt
           test -f "ElasticClothingFit-v${VERSION}.zip"
-          BLENDER_MIN=$(python tools/deploy.py meta --field blender-min)
-          echo "blender_min=$BLENDER_MIN" >> "$GITHUB_OUTPUT"
 
       - name: Store the release zip
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: stable-release
-          path: ElasticClothingFit-v${{ needs.setup.outputs.version }}.zip
+          path: |
+            ElasticClothingFit-v${{ needs.setup.outputs.version }}.zip
+            archive-metadata.txt
           if-no-files-found: error
 
   publish:
@@ -198,7 +195,6 @@ jobs:
       TAG: v${{ needs.setup.outputs.version }}
       ZIP: ElasticClothingFit-v${{ needs.setup.outputs.version }}.zip
       HEAD_SHA: ${{ needs.setup.outputs.head_sha }}
-      BLENDER_MIN: ${{ needs.build.outputs.blender_min }}
 
     steps:
       - name: Download this run's release zip
@@ -209,8 +205,16 @@ jobs:
       - name: Check the release archive
         run: |
           test -s "$ZIP"
-          digest=$(sha256sum "$ZIP")
-          echo "SHA256=${digest%% *}" >> "$GITHUB_ENV"
+          digest=$(sha256sum < "$ZIP")
+          archive_notes=$(< archive-metadata.txt)
+          mapfile -t metadata <<< "$archive_notes"
+          if [[ ${#metadata[@]} != 2 ||
+                ${metadata[0]} != "SHA256: ${digest%% *}" ||
+                ! ${metadata[1]} =~ ^BLENDER_MIN=[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Release metadata is missing, invalid, or does not match the archive."
+            exit 1
+          fi
+          printf 'ARCHIVE_NOTES<<EOF\n%s\nEOF\n' "$archive_notes" >> "$GITHUB_ENV"
 
       - name: Guard against duplicate tag
         if: needs.setup.outputs.create_tag == 'true'
@@ -243,8 +247,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          NOTES=$(printf '## %s\n\n### Installation\n1. Download `%s`\n2. In Blender: Edit → Preferences → Add-ons → Install → select the zip\n3. Enable **.Staples. Elastic Clothing Fit**\n\n### Verification\n```\nSHA256: %s\n```\n\nBLENDER_MIN=%s' \
-            "$TAG" "$ZIP" "$SHA256" "$BLENDER_MIN")
+          NOTES=$(printf '## %s\n\n### Installation\n1. Download `%s`\n2. In Blender: Edit → Preferences → Add-ons → Install → select the zip\n3. Enable **.Staples. Elastic Clothing Fit**\n\n### Verification\n\n%s' \
+            "$TAG" "$ZIP" "$ARCHIVE_NOTES")
 
           gh release create "$TAG" "$ZIP" \
             --verify-tag \

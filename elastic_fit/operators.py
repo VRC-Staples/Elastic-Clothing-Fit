@@ -1,29 +1,21 @@
 # operators.py
 # All Blender operators for Elastic Clothing Fit.
-# Pipeline helpers (proxy creation, shrinkwrap, BVH displacement transfer,
-# adaptive smoothing, offset fine-tuning, preserve follow) live in pipeline.py.
-
-import numpy as np
+# Temporary preparation geometry lives in pipeline.py.
 
 import bpy
 from bpy.props import IntProperty
 from bpy.types import Operator
 
-from . import deps, state
+from . import deps, fit_session, state
 from . import updater
-from .deformation import PreparedFit
 from .state import (
     EFIT_PREFIX,
     _has_blockers,
-    _save_uvs, _restore_uvs, _remove_efit,
+    _save_uvs, _restore_uvs,
 )
 from .properties import _resolve_vg_name
 from .preview import _efit_preview_update, _sync_preview_modifiers
-from .pipeline import (
-    _efit_save_originals, _efit_create_proxy, _efit_classify_vertices,
-    _efit_shrinkwrap_proxy, _efit_transfer_displacements,
-    _efit_create_hull_proxy,
-)
+from .pipeline import prepare_fit
 
 
 class EFIT_OT_fit(Operator):
@@ -38,7 +30,7 @@ class EFIT_OT_fit(Operator):
         if (p.clothing_obj is None
                 or p.body_obj is None
                 or p.clothing_obj == p.body_obj
-                or state._efit_cache):
+                or fit_session.has_live_preview()):
             return False
         if p.fit_mode == 'EXCLUSIVE':
             cloth = p.clothing_obj
@@ -107,102 +99,31 @@ class EFIT_OT_fit(Operator):
         if context.active_object and context.active_object.mode != 'OBJECT':
             bpy.ops.object.mode_set(mode='OBJECT')
 
-        # Clear any active preview before starting a new fit.
-        state._efit_cache.clear()
-
         if p.cleanup:
-            # Remove any leftover EFit_ modifiers and the stale originals without
-            # restoring vertex positions. Position restore is only correct for
-            # Cancel/Remove Fit; starting a new fit should always begin from
-            # whatever positions the mesh is currently in.
+            # Fitting starts from current coordinates, without restoring a prior fit.
             for m in [m for m in cloth.modifiers if m.name.startswith(EFIT_PREFIX)]:
                 cloth.modifiers.remove(m)
-            if "_efit_originals" in cloth:
-                del cloth["_efit_originals"]
-            state._efit_originals.pop(cloth.name, None)
-            for obj in list(bpy.data.objects):
-                if obj.name.startswith(EFIT_PREFIX) and obj.type == 'MESH':
-                    bpy.data.objects.remove(obj, do_unlink=True)
-
-        # Resolve preserve group: check that the named vertex group actually exists.
-        preserve_name = _resolve_vg_name(p.preserve_group)
-        has_preserve  = bool(preserve_name and cloth.vertex_groups.get(preserve_name))
-
-        if preserve_name and not cloth.vertex_groups.get(preserve_name):
-            self.report({'WARNING'},
-                        f"Preserve group '{preserve_name}' not found, skipping.")
-
-        # -- Save originals --
-        all_originals, undo_flat = _efit_save_originals(cloth)
-        cloth["_efit_originals"] = undo_flat
-        state._efit_originals[cloth.name] = undo_flat
-
         saved_uvs = _save_uvs(cloth.data) if p.preserve_uvs else None
 
-        # -- Create and subdivide the proxy mesh --
-        proxy, actual_tris, subdiv_levels = _efit_create_proxy(context, cloth, p)
-        if proxy is None:
-            self.report({'ERROR'}, "Could not create proxy mesh.")
+        try:
+            preparation = prepare_fit(context, cloth, body, p)
+        except Exception as exc:
+            self.report({'ERROR'}, f"Could not prepare fit: {exc}")
             return {'CANCELLED'}
-
-        # -- Classify preserved vs fitted vertices --
-        fitted_indices, preserved_indices, has_preserve, preserve_name = \
-            _efit_classify_vertices(cloth, p, has_preserve, preserve_name)
-
-        # -- Optional: build a convex-hull proxy of the body as the shrinkwrap target.
-        # The hull fills concave regions (crotch, inner thigh) so the shrinkwrap
-        # cannot pull clothing vertices into cavities between legs. Disabled by
-        # default -- enable via the use_proxy_hull toggle in Fit Settings.
-        if p.use_proxy_hull:
-            hull_body = _efit_create_hull_proxy(context, body)
-            if hull_body is None:
-                self.report({'WARNING'}, "Could not create hull proxy, fitting against body directly.")
-                hull_body = body
-        else:
-            hull_body = body
-
-        # -- Shrinkwrap proxy onto body (or hull body) --
-        proxy_pre, proxy_post = _efit_shrinkwrap_proxy(
-            context, proxy, hull_body, all_originals,
-            fitted_indices, preserved_indices, has_preserve, p)
-
-        # Remove hull proxy immediately after shrinkwrap -- it is not needed downstream.
-        if p.use_proxy_hull and hull_body is not body:
-            bpy.data.objects.remove(hull_body, do_unlink=True)
-            hull_body = None
-
-        # -- Transfer displacement via BVH surface interpolation --
-        source_groups = p.exclusive_groups if p.fit_mode == 'EXCLUSIVE' else p.offset_groups
-        cloth_displacements, cloth_body_normals, cloth_body_distances, offset_group_weights, cloth_edges, vg_membership, _proxy_bvh = \
-            _efit_transfer_displacements(
-                cloth, proxy, proxy_pre, proxy_post, body, fitted_indices, source_groups)
-
-        bpy.data.objects.remove(proxy, do_unlink=True)
-
-        prepared = PreparedFit(
-            all_originals, cloth_displacements, fitted_indices, cloth_edges, cloth_body_normals,
-            preserved_indices=preserved_indices if has_preserve else (), original_offset=p.offset,
-            body_distances=cloth_body_distances, offset_group_weights=offset_group_weights,
-            vg_membership=vg_membership)
-        weights = state._get_proximity_weights(cloth, p, prepared)
+        for warning in preparation.warnings:
+            self.report({'WARNING'}, warning)
+        prepared = preparation.prepared
+        preserve_name = preparation.preserve_name
+        has_preserve = bool(preserve_name)
+        weights = state._get_proximity_weights(cloth, p, prepared, initial_fit=True)
         coordinates = prepared.evaluate(
             p, proximity_weights=weights, initial_fit=True,
             batch_tree=deps.BatchKDTree if deps.PYKDTREE_AVAILABLE else None)
+        fit_session.save_originals(cloth, prepared.originals)
         cloth.data.vertices.foreach_set('co', coordinates.ravel())
         cloth.data.update()
         if saved_uvs:
             _restore_uvs(cloth.data, saved_uvs)
-
-        # The first preview must re-read group membership, as before.
-        prepared.proximity_key = None
-        # Publish only a complete session. Initial fit and preview use this same owner.
-        state._efit_cache = {
-            'cloth_name': cloth.name,
-            'prepared': prepared,
-            'has_preserve': has_preserve,
-            'preserve_name': preserve_name,
-            'saved_uvs': saved_uvs,
-        }
 
         # Reselect clothing.
         bpy.ops.object.select_all(action='DESELECT')
@@ -211,10 +132,11 @@ class EFIT_OT_fit(Operator):
 
         # Add live preview modifiers so smoothing is visible immediately.
         _sync_preview_modifiers(cloth, p, has_preserve, preserve_name)
+        fit_session.begin(context, cloth, prepared, preserve_name=preserve_name, saved_uvs=saved_uvs)
 
         self.report({'INFO'},
                     f"Preview ready. Adjust sliders, then Apply or Cancel. "
-                    f"({actual_tris:,} tris, {subdiv_levels} subdivision levels)")
+                    f"({preparation.actual_tris:,} tris, {preparation.subdiv_levels} subdivision levels)")
         return {'FINISHED'}
 
 
@@ -227,52 +149,12 @@ class EFIT_OT_preview_apply(Operator):
 
     @classmethod
     def poll(cls, context):
-        return bool(state._efit_cache)
+        return fit_session.current(context) is not None
 
     def execute(self, context):
-        c = state._efit_cache
-        if not c:
+        if not fit_session.apply(context):
             self.report({'WARNING'}, "No preview to apply.")
             return {'CANCELLED'}
-
-        p     = context.scene.efit_props
-        cloth = bpy.data.objects.get(c['cloth_name'])
-        if cloth is None:
-            self.report({'ERROR'}, "Clothing object no longer exists.")
-            state._efit_cache.clear()
-            return {'CANCELLED'}
-
-        saved_uvs         = c.get('saved_uvs')
-
-        if context.active_object and context.active_object.mode != 'OBJECT':
-            bpy.ops.object.mode_set(mode='OBJECT')
-
-        bpy.ops.object.select_all(action='DESELECT')
-        cloth.select_set(True)
-        context.view_layer.objects.active = cloth
-
-        # Apply the corrective smooth modifier if present.
-        m_cs = cloth.modifiers.get(f"{EFIT_PREFIX}Smooth")
-        if m_cs is not None:
-            bpy.ops.object.modifier_apply(modifier=m_cs.name)
-
-        # Apply the laplacian smooth modifier if present.
-        m_lap = cloth.modifiers.get(f"{EFIT_PREFIX}Laplacian")
-        if m_lap is not None:
-            bpy.ops.object.modifier_apply(modifier=m_lap.name)
-
-        if saved_uvs:
-            _restore_uvs(cloth.data, saved_uvs)
-
-        state._efit_cache.clear()
-        p.fit_mode           = 'FULL'
-        p.use_exclusive_mode = False
-        p.ui_tab             = 'FULL'
-
-        bpy.ops.object.select_all(action='DESELECT')
-        cloth.select_set(True)
-        context.view_layer.objects.active = cloth
-
         self.report({'INFO'}, "Fit applied.")
         return {'FINISHED'}
 
@@ -286,43 +168,12 @@ class EFIT_OT_preview_cancel(Operator):
 
     @classmethod
     def poll(cls, context):
-        return bool(state._efit_cache)
+        return fit_session.current(context) is not None
 
     def execute(self, context):
-        c = state._efit_cache
-        if not c:
+        if not fit_session.cancel(context):
             self.report({'WARNING'}, "No preview to cancel.")
             return {'CANCELLED'}
-
-        cloth = bpy.data.objects.get(c['cloth_name'])
-        if cloth is None:
-            state._efit_cache.clear()
-            self.report({'ERROR'}, "Clothing object no longer exists.")
-            return {'CANCELLED'}
-
-        # Remove live preview modifiers before restoring vertex positions.
-        for mod_name in (f"{EFIT_PREFIX}Smooth", f"{EFIT_PREFIX}Laplacian"):
-            m = cloth.modifiers.get(mod_name)
-            if m is not None:
-                cloth.modifiers.remove(m)
-
-        flat = state._efit_originals.get(cloth.name)
-        if flat is not None:
-            cloth.data.vertices.foreach_set("co", np.asarray(flat, dtype=np.float64))
-        else:
-            all_originals = c['prepared'].originals
-            for vi, co in enumerate(all_originals):
-                cloth.data.vertices[vi].co = co
-        cloth.data.update()
-
-        state._efit_cache.clear()
-        state._efit_originals.pop(cloth.name, None)
-        if "_efit_originals" in cloth:
-            del cloth["_efit_originals"]
-        p = context.scene.efit_props
-        p.fit_mode           = 'FULL'
-        p.use_exclusive_mode = False
-        p.ui_tab             = 'FULL'
         self.report({'INFO'}, "Fit cancelled. Clothing restored.")
         return {'FINISHED'}
 
@@ -336,18 +187,17 @@ class EFIT_OT_remove(Operator):
 
     @classmethod
     def poll(cls, context):
-        return context.scene.efit_props.clothing_obj is not None
+        return fit_session.has_originals(context.scene.efit_props.clothing_obj)
 
     def execute(self, context):
         cloth = context.scene.efit_props.clothing_obj
-        if not cloth:
-            self.report({'ERROR'}, "No clothing mesh selected.")
+        try:
+            if not fit_session.remove(cloth):
+                self.report({'WARNING'}, "No saved fit to remove.")
+                return {'CANCELLED'}
+        except ValueError as exc:
+            self.report({'ERROR'}, str(exc))
             return {'CANCELLED'}
-        _remove_efit(cloth)
-
-        for obj in list(bpy.data.objects):
-            if obj.name.startswith(EFIT_PREFIX) and obj.type == 'MESH':
-                bpy.data.objects.remove(obj, do_unlink=True)
 
         self.report({'INFO'}, "Fit removed.")
         return {'FINISHED'}
@@ -411,7 +261,7 @@ class EFIT_OT_reset_defaults(Operator):
     def poll(cls, context):
         # Disabled during an active preview so slider resets cannot mutate
         # mid-preview state and race with _efit_preview_update.
-        return not state._efit_cache
+        return not fit_session.has_live_preview()
 
     def execute(self, context):
         p = context.scene.efit_props
@@ -431,8 +281,7 @@ class EFIT_OT_reset_defaults(Operator):
             'show_offset_fine_tuning', 'show_misc',
         ):
             p.property_unset(prop_name)
-        if state._efit_cache:
-            _efit_preview_update(context)
+        _efit_preview_update(context)
         self.report({'INFO'}, "All sliders reset to defaults.")
         return {'FINISHED'}
 
@@ -448,7 +297,7 @@ class EFIT_OT_offset_group_add(Operator):
     def poll(cls, context):
         # Disabled during an active preview so the offset group list cannot
         # change mid-fit and cause stale weight lookups.
-        return not state._efit_cache
+        return not fit_session.has_live_preview()
 
     def execute(self, context):
         item           = context.scene.efit_props.offset_groups.add()
@@ -469,8 +318,7 @@ class EFIT_OT_offset_group_remove(Operator):
         groups = context.scene.efit_props.offset_groups
         if 0 <= self.index < len(groups):
             groups.remove(self.index)
-            if state._efit_cache:
-                _efit_preview_update(context)
+            _efit_preview_update(context)
         return {'FINISHED'}
 
 
@@ -485,7 +333,7 @@ class EFIT_OT_proximity_group_add(Operator):
     def poll(cls, context):
         # Disabled during an active preview so the proximity group list cannot
         # change mid-fit and cause stale weight lookups.
-        return not state._efit_cache
+        return not fit_session.has_live_preview()
 
     def execute(self, context):
         context.scene.efit_props.proximity_groups.add()
@@ -505,9 +353,7 @@ class EFIT_OT_proximity_group_remove(Operator):
         groups = context.scene.efit_props.proximity_groups
         if 0 <= self.index < len(groups):
             groups.remove(self.index)
-            if state._efit_cache:
-                from .preview import _efit_preview_update as _preview_update
-                _preview_update(context)
+            _efit_preview_update(context)
         return {'FINISHED'}
 
 
@@ -521,7 +367,7 @@ class EFIT_OT_exclusive_group_add(Operator):
     @classmethod
     def poll(cls, context):
         # Disabled during an active preview so the list cannot change mid-fit.
-        return not state._efit_cache
+        return not fit_session.has_live_preview()
 
     def execute(self, context):
         context.scene.efit_props.exclusive_groups.add()
@@ -539,7 +385,7 @@ class EFIT_OT_exclusive_group_remove(Operator):
 
     @classmethod
     def poll(cls, context):
-        return not state._efit_cache
+        return not fit_session.has_live_preview()
 
     def execute(self, context):
         groups = context.scene.efit_props.exclusive_groups
@@ -562,7 +408,7 @@ class EFIT_OT_check_update(Operator):
     @classmethod
     def poll(cls, context):
         # Grey out during an active preview so a network call cannot start mid-fit.
-        return not state._efit_cache
+        return not fit_session.has_live_preview()
 
     def execute(self, context):
         updater.check_for_update()
@@ -578,7 +424,7 @@ class EFIT_OT_download_update(Operator):
 
     @classmethod
     def poll(cls, context):
-        return updater.get_status() == 'available'
+        return updater.can_download()
 
     def execute(self, context):
         updater.download_and_prepare()
@@ -594,7 +440,7 @@ class EFIT_OT_install_restart(Operator):
 
     @classmethod
     def poll(cls, context):
-        return updater.get_status() == 'ready'
+        return updater.can_install()
 
     def execute(self, context):
         p = context.scene.efit_props

@@ -20,6 +20,7 @@ _SUITES_DIR = _ROOT / "tests" / "blender_suites"
 
 sys.path.insert(0, str(_ROOT / "tools"))
 import deploy
+from blender_outcome import evaluate_blender_output
 
 # Suite registry: (display_name, script_filename, needs_blend_root)
 # Order matters: UX Tabs first (fastest), Fit Pipeline before Proximity
@@ -33,31 +34,6 @@ SUITES = [
     ("Proxy Hull",     "suite_proxy_hull.py",      True),
     ("VG Stability",   "suite_vg_stability.py",    True),
 ]
-
-
-def _parse_suite_output(stdout):
-    """Parse [PASS] / [FAIL] / [SKIP] lines from a suite's stdout.
-
-    Returns (passed, failed, skipped, failures) where:
-      passed   — count of [PASS] lines
-      failed   — count of [FAIL] lines
-      skipped  — True if any [SKIP] line was present
-      failures — list of verbatim [FAIL] lines
-    """
-    passed = 0
-    failed = 0
-    skipped = False
-    failures = []
-    for line in stdout.splitlines():
-        s = line.strip()
-        if "[PASS]" in s:
-            passed += 1
-        elif "[FAIL]" in s:
-            failed += 1
-            failures.append(s)
-        elif "[SKIP]" in s:
-            skipped = True
-    return passed, failed, skipped, failures
 
 
 def _run_suite(blender, script_path, blend_root, extra_args=None):
@@ -236,24 +212,21 @@ def main():
             rc, output, timed_out = _run_suite(blender, script_path, blend_root, extra_args=extra)
             print(output, end="")
 
-            passed, failed, skipped, failures = _parse_suite_output(output)
-            skip_reason = next((line.partition("[SKIP]")[2].strip() for line in output.splitlines()
-                                if "[SKIP]" in line), None)
-            suite_ok = (rc == 0 and not timed_out and passed > 0 and failed == 0
-                        and (not skipped or bool(skip_reason)))
+            outcome = evaluate_blender_output(output, rc, timed_out=timed_out)
+            suite_ok = outcome.ok and (not outcome.skipped or bool(outcome.skip_reason))
             run_ok = run_ok and suite_ok
             if not suite_ok:
-                print(f"[ERROR] {name} did not pass: returncode={rc}, timed_out={timed_out}, checks={passed + failed}")
+                print(f"[ERROR] {name} did not pass: returncode={rc}, timed_out={timed_out}, checks={outcome.passed + outcome.failed}")
 
             suite_results.append({
                 "name":     name,
-                "passed":   passed,
-                "failed":   failed,
-                "skipped":  skipped,
-                "failures": failures,
+                "passed":   outcome.passed,
+                "failed":   outcome.failed,
+                "skipped":  outcome.skipped,
+                "failures": outcome.failures,
                 "returncode": rc,
                 "timed_out": timed_out,
-                "skip_reason": skip_reason,
+                "skip_reason": outcome.skip_reason,
             })
 
             if not args.programmatic and name in SCREENSHOT_BLEND:

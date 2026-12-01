@@ -1,8 +1,5 @@
 # state.py
-# Module-level constants, shared mutable globals, and pure utility functions.
-# All other modules import this module and access globals as state._efit_cache
-# and state._efit_updating rather than using 'from' imports, so that rebinding
-# these names here is visible across the whole package.
+# Shared Blender helpers, callback registry, and calculation adapters.
 
 import math
 import numpy as np
@@ -14,17 +11,6 @@ PANEL_CATEGORY = ".Staples. ECF"
 
 # Prefix applied to all modifiers and proxy objects created by this add-on.
 EFIT_PREFIX = "EFit_"
-
-# _efit_cache holds a complete prepared fit and the clothing lookup name.
-# Slider callbacks reuse that fit without repeating the shrinkwrap pipeline.
-# Empty dict == no active preview.
-_efit_cache = {}
-
-# _efit_originals maps cloth object name -> flat float array of pre-fit vertex
-# positions [x0, y0, z0, x1, ...].  Stored here (in addition to the object's
-# custom property) so Remove Fit works reliably after Apply even when modifier
-# application replaces the mesh data block in the same session.
-_efit_originals = {}
 
 # Guard flag to prevent _efit_preview_update from re-entering itself when it
 # writes vertex positions back to the mesh (which can retrigger update callbacks).
@@ -125,61 +111,29 @@ def _restore_uvs(mesh, uv_data):
         uv_layer.data.foreach_set("uv", buf)
 
 
-def _remove_efit(obj):
-    """Remove all EFit_ modifiers from obj and restore its original vertex positions.
-
-    Checks the module-level _efit_originals dict first (reliable within the
-    current session), then falls back to the obj["_efit_originals"] custom
-    property (covers .blend files loaded from a previous session).
-    """
-    global _efit_cache, _efit_originals
-    _efit_cache.clear()
-
-    for m in [m for m in obj.modifiers if m.name.startswith(EFIT_PREFIX)]:
-        obj.modifiers.remove(m)
-
-    # Prefer the in-memory store; fall back to the custom property.
-    flat = _efit_originals.pop(obj.name, None)
-    if flat is None:
-        flat = obj.get("_efit_originals")
-    if "_efit_originals" in obj:
-        del obj["_efit_originals"]
-
-    if flat is not None:
-        buf = np.asarray(flat, dtype=np.float64)
-        obj.data.vertices.foreach_set("co", buf)
-        obj.data.update()
-
-
-def _compute_proximity_group_weights(cloth, proximity_groups, prepared):
+def _compute_proximity_group_weights(cloth, groups, prepared, *, initial_fit):
     """Adapt Blender membership to fitted rows. Uncovered rows stay at full weight.
 
     Body distances use the global proximity mode. Groups change only falloff.
     The last group in the list wins when memberships overlap.
     """
     result = np.ones(len(prepared.fitted_indices), dtype=np.float64)
-    for pg in proximity_groups:
-        # Empty string means no group selected.
-        pg_name = pg.group_name.strip() if pg.group_name else ""
-        if not pg_name:
-            continue
-        vg = cloth.vertex_groups.get(pg_name)
-        if vg is None:
-            continue
-        vg_idx = vg.index
-
-        if vg_idx in prepared.vg_membership:
-            rows = [prepared.row_of_vertex[vi] for vi in prepared.vg_membership[vg_idx]
-                    if vi in prepared.row_of_vertex]
+    row_of_vertex = prepared.row_of_vertex
+    known = prepared.vg_membership if initial_fit else {}
+    live_rows = {index: [] for index, _, _, _ in groups if index not in known}
+    if live_rows:
+        for vertex in cloth.data.vertices:
+            row = row_of_vertex.get(vertex.index)
+            if row is not None:
+                for membership in vertex.groups:
+                    rows = live_rows.get(membership.group)
+                    if rows is not None and membership.weight > 0.0:
+                        rows.append(row)
+    for index, start, end, curve in groups:
+        if index in known:
+            rows = [row_of_vertex[vi] for vi in known[index] if vi in row_of_vertex]
         else:
-            rows = []
-            for v in cloth.data.vertices:
-                if v.index not in prepared.row_of_vertex:
-                    continue
-                for g in v.groups:
-                    if g.group == vg_idx and g.weight > 0.0:
-                        rows.append(prepared.row_of_vertex[v.index])
-                        break
+            rows = live_rows[index]
 
         if not rows:
             continue
@@ -187,27 +141,35 @@ def _compute_proximity_group_weights(cloth, proximity_groups, prepared):
         rows = np.array(rows, dtype=np.int32)
         result[rows] = compute_proximity_weights(
             prepared.body_distances[rows],
-            pg.proximity_start, pg.proximity_end, pg.proximity_curve)
+            start, end, curve)
 
     return result
 
 
-def _get_proximity_weights(cloth, p, prepared):
-    """Read Blender group membership and cache weights on this prepared fit only."""
+def _get_proximity_weights(cloth, p, prepared, *, initial_fit=False):
+    """Use current group settings and keep the weight cache local to the prepared fit."""
     if (not p.use_proximity_falloff or prepared.body_distances is None
             or len(prepared.body_distances) == 0):
         return None
-    use_groups = p.use_proximity_group_tuning and len(p.proximity_groups) > 0
-    key = (use_groups, p.proximity_start, p.proximity_end, p.proximity_curve)
-    if prepared.proximity_key != key or prepared.proximity_weights is None:
+    use_groups = p.use_proximity_group_tuning and bool(p.proximity_groups)
+    if use_groups:
+        groups = []
+        for entry in p.proximity_groups:
+            name = (entry.group_name or '').strip()
+            group = cloth.vertex_groups.get(name) if name else None
+            if group is not None:
+                groups.append((group.index, entry.proximity_start, entry.proximity_end, entry.proximity_curve))
+        key = ('groups', tuple(groups))
+    else:
+        key = ('global', p.proximity_start, p.proximity_end, p.proximity_curve)
+    if initial_fit or prepared.proximity_key != key:
         if use_groups:
-            weights = _compute_proximity_group_weights(
-                cloth, p.proximity_groups, prepared)
+            weights = _compute_proximity_group_weights(cloth, groups, prepared, initial_fit=initial_fit)
         else:
-            weights = compute_proximity_weights(
-                prepared.body_distances, p.proximity_start, p.proximity_end, p.proximity_curve)
+            weights = compute_proximity_weights(prepared.body_distances, *key[1:])
         prepared.proximity_weights = weights
-        prepared.proximity_key = key
+        # The first live evaluation reads mesh membership, not the fit-time snapshot.
+        prepared.proximity_key = None if initial_fit else key
     return prepared.proximity_weights
 
 

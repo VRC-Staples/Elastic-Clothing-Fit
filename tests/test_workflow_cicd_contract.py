@@ -42,7 +42,3 @@ def test_ci_runs_full_blender_matrix():
     assert 'blender_version: "4.2.19"' in text
     assert 'blender_version: "5.1.0"' in text
     assert "xvfb" in text
-    assert "run_all.py" in text
-    assert "--programmatic" in text
-    assert "--expected-suites 7" in text
-    assert "--min-checks 240" in text

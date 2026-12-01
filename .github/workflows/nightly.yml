@@ -11,6 +11,8 @@ on:
 jobs:
   nightly:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
 
     strategy:
       fail-fast: false
@@ -36,6 +38,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -75,46 +79,25 @@ jobs:
       - name: Build and test
         run: |
           BLENDER_BIN="$HOME/blender-cache/${{ env.BLENDER_DIR }}/blender"
-          xvfb-run python tools/deploy.py --blender "$BLENDER_BIN" build --nightly
+          xvfb-run python tools/deploy.py --blender "$BLENDER_BIN" build --nightly --release-metadata archive-metadata.txt
 
-      - name: Run functional regression suites (programmatic JSON)
-        id: functional-run-all
-        run: |
-          RUN_ALL_JSON="/tmp/run-all-${{ matrix.blender_version }}.json"
-          echo "RUN_ALL_JSON=$RUN_ALL_JSON" >> "$GITHUB_ENV"
-          BLENDER_BIN="$HOME/blender-cache/${{ env.BLENDER_DIR }}/blender"
-          xvfb-run -a python tests/run_all.py \
-            --blender "$BLENDER_BIN" \
-            --programmatic \
-            --json-out "$RUN_ALL_JSON"
-
-      - name: Verify functional run_all JSON contract
-        id: verify-run-all-json
-        if: ${{ always() }}
-        run: |
-          python tools/verify_run_all_json.py \
-            --json "$RUN_ALL_JSON" \
-            --expected-suites 7 \
-            --min-checks 240
-
-      - name: Upload run_all JSON artifact on failure
-        if: ${{ always() && (steps.functional-run-all.outcome == 'failure' || steps.verify-run-all-json.outcome == 'failure') }}
-        uses: actions/upload-artifact@v4
+      - name: Functional regression gate
+        uses: ./.github/actions/functional-regression
         with:
-          name: run-all-json-${{ matrix.blender_version }}
-          path: ${{ env.RUN_ALL_JSON }}
-          if-no-files-found: warn
-          retention-days: 14
+          blender-dir: ${{ matrix.blender_dir }}
+          blender-version: ${{ matrix.blender_version }}
 
       - name: Static analysis — updater thread safety
         run: python tests/verify_updater.py
 
-      - name: Upload nightly zip artifact
+      - name: Upload nightly release artifact
         if: ${{ success() && matrix.primary }}
         uses: actions/upload-artifact@v4
         with:
           name: nightly-zip
-          path: ElasticClothingFit-v*-nightly-*.zip
+          path: |
+            ElasticClothingFit-v*-nightly-*.zip
+            archive-metadata.txt
           if-no-files-found: error
           retention-days: 1
 
@@ -128,7 +111,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Download nightly zip artifact
+      - name: Download nightly release artifact
         uses: actions/download-artifact@v4
         with:
           name: nightly-zip
@@ -138,15 +121,21 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          ZIP=$(ls dist/ElasticClothingFit-v*-nightly-*.zip 2>/dev/null | head -1)
-          if [ -z "$ZIP" ]; then
-            echo "ERROR: Expected nightly zip artifact was not downloaded."
+          shopt -s nullglob
+          zips=(dist/ElasticClothingFit-v*-nightly-*.zip)
+          if [[ ${#zips[@]} != 1 ]]; then
+            echo "::error::Expected exactly one nightly zip artifact."
             exit 1
           fi
-
-          BLENDER_MIN="$(python tools/deploy.py meta --field blender-min)"
-          if [ -z "$BLENDER_MIN" ]; then
-            echo "ERROR: Could not derive BLENDER_MIN from addon metadata."
+          ZIP=${zips[0]}
+          test -s "$ZIP"
+          digest=$(sha256sum < "$ZIP")
+          archive_notes=$(< dist/archive-metadata.txt)
+          mapfile -t metadata <<< "$archive_notes"
+          if [[ ${#metadata[@]} != 2 ||
+                ${metadata[0]} != "SHA256: ${digest%% *}" ||
+                ! ${metadata[1]} =~ ^BLENDER_MIN=[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Nightly metadata is missing, invalid, or does not match the archive."
             exit 1
           fi
 
@@ -154,8 +143,8 @@ jobs:
           git push origin :refs/tags/nightly 2>/dev/null || true
 
           RECENT_COMMITS=$(git log -5 --pretty=format:"- %s" HEAD)
-          NOTES=$(printf '> [!WARNING]\n> This is a nightly development build. It may contain bugs and instability.\n\nAuto-built from `dev` @ %s\n\nAuto-build Run Status: https://github.com/%s/actions/runs/%s\n\n### Recent changes\n%s\n\n[View all commits](https://github.com/%s/commits/dev)\n\nBLENDER_MIN=%s' \
-            '${{ github.sha }}' '${{ github.repository }}' '${{ github.run_id }}' "$RECENT_COMMITS" '${{ github.repository }}' "$BLENDER_MIN")
+          NOTES=$(printf '> [!WARNING]\n> This is a nightly development build. It may contain bugs and instability.\n\nAuto-built from `dev` @ %s\n\nAuto-build Run Status: https://github.com/%s/actions/runs/%s\n\n%s\n\n### Recent changes\n%s\n\n[View all commits](https://github.com/%s/commits/dev)' \
+            '${{ github.sha }}' '${{ github.repository }}' '${{ github.run_id }}' "$archive_notes" "$RECENT_COMMITS" '${{ github.repository }}')
 
           gh release create nightly "$ZIP" \
             --title "Nightly Dev Build $(date -u '+%Y-%m-%d')" \

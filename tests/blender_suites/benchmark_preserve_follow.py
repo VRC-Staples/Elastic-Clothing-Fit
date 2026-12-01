@@ -99,7 +99,7 @@ print("  Developer mode: ENABLED")
 # STEP 5: Run fit
 # ============================================================
 print("\n=== STEP 1: Run fit ===")
-import elastic_fit.state as state
+from elastic_fit import fit_session
 import elastic_fit.preview as _preview
 
 _win  = bpy.context.window_manager.windows[0]
@@ -112,9 +112,9 @@ if result != {'FINISHED'}:
     print(f"[ERROR] efit.fit returned {result}")
     sys.exit(1)
 
-c = state._efit_cache
-fitted_indices    = c['prepared'].fitted_indices
-preserved_indices = c['prepared'].preserved_indices
+_, live = fit_session.current(bpy.context)
+fitted_indices    = live.prepared.fitted_indices
+preserved_indices = live.prepared.preserved_indices
 print(f"  fitted_indices:    {len(fitted_indices)}")
 print(f"  preserved_indices: {len(preserved_indices)}")
 print(f"  follow_neighbors:  {p.follow_neighbors}")
@@ -181,7 +181,7 @@ results_by_k = {}
 for K in [4, 8, 16, 32]:
     p.follow_neighbors = K
     # Force a cold tree before warm-up.
-    state._efit_cache['prepared'].follow_tree = None
+    live.prepared.follow_tree = None
     # Warm up
     p.fit_amount = max(0.0, min(1.0, p.fit_amount + 0.01))
 

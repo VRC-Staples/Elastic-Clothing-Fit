@@ -59,10 +59,13 @@ class _UpdateOwner:
         self._attempt = None
         self._ready_download = None
 
-    def snapshot(self):
+    def snapshot(self, *, download_supported):
         with self._state_lock:
+            ready = self._ready_download
             return dict(self._state, **asdict(self._release),
-                        blender_min_required=self._release.blender_min)
+                        blender_min_required=self._release.blender_min,
+                        can_download=download_supported and self._can_download(),
+                        install_tag=ready.release.tag if ready is not None else '')
 
     def status(self):
         return self._state['status']
@@ -87,8 +90,13 @@ class _UpdateOwner:
     def can_check(self):
         return self._can_start(self.check_thread)
 
+    def _can_download(self):
+        return (self._state['status'] == 'available' and not self._release.blender_blocked
+                and self._can_start(self.download_thread))
+
     def can_download(self):
-        return self._can_start(self.download_thread)
+        with self._state_lock:
+            return self._can_download()
 
     def start_check(self, worker, **arguments):
         with self._state_lock:
@@ -102,7 +110,7 @@ class _UpdateOwner:
 
     def start_download(self, worker, scripts_dir):
         with self._state_lock:
-            if not self.can_download():
+            if not self._can_download():
                 return False
             attempt = _DownloadAttempt(self._release, self.lifetime)
             self._attempt = attempt
@@ -162,6 +170,15 @@ class _UpdateOwner:
         with self._state_lock:
             return self._ready_download
 
+    def archive_missing(self, archive):
+        with self._state_lock:
+            if self._ready_download is not archive or self.lifetime.is_set():
+                return
+            if archive is not None:
+                self._ready_download = None
+                self._state['zip_path'] = ''
+            self._state.update(status='error', error='Downloaded zip not found')
+
 
 _owner = _UpdateOwner()
 
@@ -177,13 +194,21 @@ def shutdown():
 
 
 def get_state():
-    """Return a shallow state snapshot with the existing panel keys."""
-    return _owner.snapshot()
+    """Return a snapshot of release information and available actions."""
+    return _owner.snapshot(download_supported=not bpy.app.background)
 
 
 def get_status() -> str:
     """Read the status without allocating a full panel snapshot."""
     return _owner.status()
+
+
+def can_download() -> bool:
+    return not bpy.app.background and _owner.can_download()
+
+
+def can_install() -> bool:
+    return _owner.ready_archive() is not None
 
 
 # ---------------------------------------------------------------------------
@@ -564,9 +589,7 @@ def download_and_prepare():
     Re-entry guarded: a second call while a download is in-flight is a no-op.
     No-op in headless/background mode for the same reason as check_for_update.
     """
-    if bpy.app.background:
-        return
-    if not _owner.can_download():
+    if not can_download():
         return
     scripts_dir = bpy.utils.user_resource('SCRIPTS')
     if _owner.start_download(_download_thread, scripts_dir):
@@ -733,7 +756,7 @@ def install_and_restart(reopen_filepath=''):
     ready = _owner.ready_archive()
     install_zip = ready.path if ready else ''
     if not install_zip or not os.path.isfile(install_zip):
-        _owner.fail('Downloaded zip not found')
+        _owner.archive_missing(ready)
         return
 
     startup_dir = os.path.join(bpy.utils.user_resource('SCRIPTS'), 'startup')

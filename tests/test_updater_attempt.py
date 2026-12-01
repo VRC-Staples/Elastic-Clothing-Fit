@@ -10,6 +10,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from tools import deploy
+
 
 ARCHIVE_A = b'known release A archive bytes'
 ARCHIVE_B = b'different release B archive bytes'
@@ -45,6 +47,7 @@ class Response(io.BytesIO):
 class Transport:
     def __init__(self):
         self.release = release('v9.0.0', ARCHIVE_A)
+        self.archives = {URL_A: ARCHIVE_A, URL_B: ARCHIVE_B}
         self.started = threading.Event()
         self.resume = threading.Event()
         self.resume.set()
@@ -58,10 +61,9 @@ class Transport:
             self.check_started.set()
             assert self.check_resume.wait(10), 'Controlled discovery was not released'
             return Response(json.dumps(self.release).encode())
-        archives = {URL_A: ARCHIVE_A, URL_B: ARCHIVE_B}
-        assert req.full_url in archives
+        assert req.full_url in self.archives
         self.download_requests += 1
-        return Response(archives[req.full_url], self)
+        return Response(self.archives[req.full_url], self)
 
 
 def finished(thread):
@@ -120,7 +122,69 @@ def test_matching_bytes_are_ready_for_the_selected_release(subject):
     assert Path(state['zip_path']).read_bytes() == ARCHIVE_A
     assert state['expected_sha256'] == hashlib.sha256(ARCHIVE_A).hexdigest()
     assert state['progress'] == 1.
+    assert state['install_tag'] == 'v9.0.0' and updater.can_install()
+    assert not state['can_download'] and not updater.can_download()
     assert transport.download_requests == 1
+
+
+@pytest.mark.parametrize('nightly', [False, True], ids=['stable', 'nightly'])
+@pytest.mark.parametrize('scenario', ['matching', 'changed', 'unsupported'])
+def test_update_attempt_uses_generated_archive_metadata(subject, monkeypatch, tmp_path, nightly, scenario):
+    updater, transport, _ = subject
+    addon = tmp_path / 'elastic_fit'
+    addon.mkdir()
+    (addon / '__init__.py').write_text(
+        'bl_info = {"version": (9, 0, 0), "blender": (4, 2, 0)}\n'
+        'raise RuntimeError("Archive metadata must not execute add-on code")\n',
+        encoding='utf-8',
+    )
+    init_file = tmp_path / 'source.py'
+    init_file.write_text('bl_info = {"version": (9, 0, 0), "blender": (3, 2, 0)}', encoding='utf-8')
+    monkeypatch.setattr(deploy, '_ROOT', tmp_path)
+    monkeypatch.setattr(deploy, '_ADDON_DIR', addon)
+    monkeypatch.setattr(deploy, '_INIT_PY', init_file)
+    metadata_path = tmp_path / 'archive-metadata.txt'
+    argv = ['deploy.py', 'build', '--skip-test', '--release-metadata', str(metadata_path)]
+    if nightly:
+        argv.append('--nightly')
+    monkeypatch.setattr(sys, 'argv', argv)
+    with pytest.raises(SystemExit) as result:
+        deploy.main()
+    assert result.value.code == 0
+    archive_path, = tmp_path.glob('ElasticClothingFit-*.zip')
+    packed_bytes = archive_path.read_bytes()
+
+    tag = 'nightly' if nightly else 'v9.0.0'
+    updater.bpy.context.scene.efit_props.use_nightly_channel = nightly
+    transport.release = {
+        'tag_name': tag,
+        'body': metadata_path.read_text(encoding='utf-8'),
+        'assets': [{'name': archive_path.name, 'browser_download_url': URL_A}],
+    }
+    transport.archives[URL_A] = packed_bytes + b'changed' if scenario == 'changed' else packed_bytes
+    if scenario == 'unsupported':
+        updater.bpy.app.version = (4, 1, 0)
+
+    discover(updater)
+    state = updater.get_state()
+    assert state['blender_min'] == (4, 2, 0)
+    assert state['expected_sha256'] == hashlib.sha256(packed_bytes).hexdigest()
+    if scenario == 'unsupported':
+        assert not updater.can_download()
+        updater.download_and_prepare()
+        assert updater._owner.download_thread is None
+        assert not updater.can_install()
+        return
+
+    download(updater)
+    state = updater.get_state()
+    if scenario == 'changed':
+        assert state['status'] == 'error' and 'SHA-256 mismatch' in state['error']
+        assert not updater.can_install()
+    else:
+        assert state['status'] == 'ready' and state['install_tag'] == tag
+        assert Path(state['zip_path']).read_bytes() == packed_bytes
+        assert updater.can_install()
 
 
 @pytest.mark.parametrize('digest', [None, '0' * 64])
@@ -139,6 +203,7 @@ def test_missing_or_wrong_digest_never_publishes_readiness(subject, digest, monk
     assert not launches
     assert updater.get_status() == 'error'
     assert not (subject[2] / 'startup').exists()
+    assert not updater.can_install() and not state['install_tag']
 
 
 def test_repeated_request_during_download_does_not_start_another_transfer(subject):
@@ -173,6 +238,19 @@ def test_later_discovery_does_not_replace_the_active_release_digest(subject):
     assert Path(state['zip_path']).read_bytes() == ARCHIVE_A
 
 
+def test_incompatible_release_cannot_start_a_download(subject):
+    updater, transport, scripts = subject
+    transport.release = release('v9.1.0', ARCHIVE_B, blender_min='6.0.0')
+    discover(updater)
+    assert updater.get_state()['blender_blocked']
+    assert not updater.get_state()['can_download'] and not updater.can_download()
+
+    updater.download_and_prepare()
+
+    assert transport.download_requests == 0
+    assert not (scripts / 'efit_update_cache').exists()
+
+
 @pytest.mark.parametrize('reregister', [False, True])
 def test_unregister_cancellation_prevents_a_blocked_worker_publishing_ready(subject, reregister):
     updater, transport, scripts = subject
@@ -189,6 +267,7 @@ def test_unregister_cancellation_prevents_a_blocked_worker_publishing_ready(subj
     finished(updater._owner.download_thread)
     state = updater.get_state()
     assert state['status'] != 'ready', (state['status'], state['tag'], bool(state['zip_path']))
+    assert not updater.can_install() and not state['install_tag']
     assert state['zip_path'] == ''
     assert transport.download_requests == 1
     assert not list((scripts / 'efit_update_cache').glob('*.zip'))
@@ -313,6 +392,8 @@ def test_install_handoff_keeps_verified_digest_after_another_discovery(subject, 
     discover(updater)
     displayed = updater.get_state()
     assert {key: displayed[key] for key in RELEASE_B} == RELEASE_B
+    assert not displayed['can_download'] and not updater.can_download()
+    assert displayed['install_tag'] == 'v9.0.0' and updater.can_install()
     observed = {}
 
     def observe_launch(*args, **kwargs):
@@ -345,25 +426,41 @@ def test_launch_failure_reports_error_and_removes_pending_install_files(subject,
     assert not list((scripts / 'startup').iterdir())
 
 
+def test_missing_verified_archive_withdraws_install_action(subject):
+    updater, _, scripts = subject
+    discover(updater)
+    download(updater)
+    Path(updater.get_state()['zip_path']).unlink()
+
+    updater.install_and_restart()
+
+    state = updater.get_state()
+    assert state['error'] == 'Downloaded zip not found'
+    assert not updater.can_install() and not state['install_tag']
+    assert not (scripts / 'startup').exists()
+
+
 @pytest.mark.parametrize('ready', [False, True])
 def test_populated_snapshot_is_isolated_from_caller_changes(subject, ready):
     updater, _, _ = subject
     assert updater.get_state() == {
         'status': 'idle', 'tag': '', 'version': None, 'url': '', 'zip_path': '',
         'progress': 0., 'error': '', 'blender_min': None, 'blender_blocked': False,
-        'blender_min_required': None, 'expected_sha256': None}
+        'blender_min_required': None, 'expected_sha256': None, 'can_download': False, 'install_tag': ''}
     discover(updater)
     if ready:
         download(updater)
     snapshot = updater.get_state()
     expected = dict(RELEASE_A, status='ready' if ready else 'available',
-                    zip_path=snapshot['zip_path'] if ready else '', progress=1. if ready else 0., error='')
+                    zip_path=snapshot['zip_path'] if ready else '', progress=1. if ready else 0., error='',
+                    can_download=not ready, install_tag='v9.0.0' if ready else '')
     assert snapshot == expected
     if ready:
         assert Path(snapshot['zip_path']).read_bytes() == ARCHIVE_A
     snapshot.update(tag='caller', version=(0,), url='caller', expected_sha256='caller',
                     blender_min=(99,), blender_min_required=(99,), blender_blocked=True,
-                    status='error', zip_path='caller', progress=-1., error='caller')
+                    status='error', zip_path='caller', progress=-1., error='caller',
+                    can_download=ready, install_tag='caller')
     snapshot.clear()
     assert updater.get_state() == expected
 
@@ -374,14 +471,15 @@ def test_failed_later_download_keeps_legacy_path_without_install_authority(subje
     discover(updater)
     download(updater)
     verified_path = updater.get_state()['zip_path']
-    transport.release = release('v9.1.0', ARCHIVE_B, blender_min='6.0.0')
-    transport.release['body'] = 'BLENDER_MIN=6.0.0' + ('' if digest is None else '\nSHA256: ' + digest)
+    transport.release = release('v9.1.0', ARCHIVE_B)
+    transport.release['body'] = 'BLENDER_MIN=4.2.0' + ('' if digest is None else '\nSHA256: ' + digest)
     discover(updater)
     download(updater)
     state = updater.get_state()
     assert state['status'] == 'error' and 'SHA-256' in state['error']
     assert state['zip_path'] == verified_path
     assert state['tag'] == 'v9.1.0' and state['expected_sha256'] == digest
+    assert not updater.can_install() and not state['install_tag']
     assert Path(verified_path).read_bytes() == ARCHIVE_A
     launches = []
     monkeypatch.setattr(updater.subprocess, 'Popen', lambda *args, **kwargs: launches.append(args))

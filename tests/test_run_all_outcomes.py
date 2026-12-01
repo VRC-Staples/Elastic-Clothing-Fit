@@ -101,6 +101,27 @@ def test_complete_success_remains_accepted_by_independent_verifier(runner):
                           required_suite_names=DEFAULT_REQUIRED_SUITES) == []
 
 
+@pytest.mark.parametrize(('reason', 'expected_code'), [('fixture unavailable', 0), ('', 1)])
+def test_partial_skip_needs_a_reason_on_the_first_skip_marker(runner, reason, expected_code):
+    output = f'[PASS] completed check\n  [SKIP] {reason}\n[SKIP] later reason\n'
+    code, payload, _text, _calls = runner({'suite_ux_tabs.py': (0, output)})
+    assert code == expected_code
+    suite = payload['suites'][0]
+    assert suite['passed'] == 1
+    assert suite['skipped'] is True
+    assert suite['skip_reason'] == reason
+
+
+def test_failed_check_is_reported_in_json_and_fails_a_successful_exit(runner):
+    output = '[PASS] completed check\n  [FAIL] actual value differs  \n'
+    code, payload, _text, _calls = runner({'suite_ux_tabs.py': (0, output)})
+    assert code == 1
+    suite = payload['suites'][0]
+    assert suite['passed'] == 1
+    assert suite['failed'] == 1
+    assert suite['failures'] == ['[FAIL] actual value differs']
+
+
 def test_real_child_that_prints_pass_then_exits_one_fails_run(runner):
     real_run = subprocess.run
     first = True

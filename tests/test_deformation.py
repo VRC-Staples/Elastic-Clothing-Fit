@@ -174,17 +174,17 @@ def proximity_case(numeric, monkeypatch):
     return adapter, cloth, p, prepared
 
 
-@pytest.mark.parametrize('cached_membership', [False, True])
+@pytest.mark.parametrize('initial_fit', [False, True])
 @pytest.mark.parametrize('reverse_groups', [False, True])
 def test_proximity_groups_follow_sparse_rows_and_last_group_wins(
-        proximity_case, cached_membership, reverse_groups):
+        proximity_case, initial_fit, reverse_groups):
     adapter, cloth, p, prepared = proximity_case
-    if cached_membership:
+    if initial_fit:
         prepared.vg_membership = {10: {7: 0.125, 2: 0.9, 0: 1.}, 20: {2: 0.01, 8: 0.8}}
     if reverse_groups:
         p.proximity_groups.reverse()
     p.proximity_groups[:0] = [SimpleNamespace(group_name=' '), SimpleNamespace(group_name='Missing')]
-    result = prepared.evaluate(p, adapter._get_proximity_weights(cloth, p, prepared))
+    result = prepared.evaluate(p, adapter._get_proximity_weights(cloth, p, prepared, initial_fit=initial_fit))
     # Group membership is binary here. Its stored strength does not scale falloff.
     np.testing.assert_array_equal(result[[7, 2, 8, 4]],
                                   [[2.25, 0., 0.], [0., 1. if reverse_groups else 2., 0.],
@@ -192,14 +192,11 @@ def test_proximity_groups_follow_sparse_rows_and_last_group_wins(
     np.testing.assert_array_equal(result[[0, 1, 3, 5, 6]], prepared.originals[[0, 1, 3, 5, 6]])
 
 
-def test_proximity_cache_waits_for_invalidation_and_disabled_falloff_keeps_full_fit(proximity_case):
+def test_proximity_group_removal_refreshes_weights_and_disabled_falloff_keeps_full_fit(proximity_case):
     adapter, cloth, p, prepared = proximity_case
     weights = adapter._get_proximity_weights(cloth, p, prepared)
     np.testing.assert_array_equal(prepared.evaluate(p, weights)[7], [2.25, 0., 0.])
     p.proximity_groups.pop(0)
-    cached = adapter._get_proximity_weights(cloth, p, prepared)
-    np.testing.assert_array_equal(prepared.evaluate(p, cached)[7], [2.25, 0., 0.])
-    prepared.proximity_key = None
     refreshed = adapter._get_proximity_weights(cloth, p, prepared)
     np.testing.assert_array_equal(prepared.evaluate(p, refreshed)[7], [4., 0., 0.])
     p.use_proximity_falloff = False
@@ -210,6 +207,16 @@ def test_proximity_cache_waits_for_invalidation_and_disabled_falloff_keeps_full_
     p.use_proximity_falloff = True
     retained = adapter._get_proximity_weights(cloth, p, prepared)
     np.testing.assert_array_equal(prepared.evaluate(p, retained)[8], [0., 0., 1.])
+
+
+def test_first_preview_reads_current_membership_after_initial_fit(proximity_case):
+    adapter, cloth, p, prepared = proximity_case
+    prepared.vg_membership = {10: {7: 1.}}
+    initial = adapter._get_proximity_weights(cloth, p, prepared, initial_fit=True)
+    np.testing.assert_array_equal(prepared.evaluate(p, initial)[7], [2.25, 0., 0.])
+    next(vertex for vertex in cloth.data.vertices if vertex.index == 7).groups.clear()
+    preview = adapter._get_proximity_weights(cloth, p, prepared)
+    np.testing.assert_array_equal(prepared.evaluate(p, preview)[7], [4., 0., 0.])
 
 
 @pytest.mark.parametrize(('start', 'end', 'expected'), [

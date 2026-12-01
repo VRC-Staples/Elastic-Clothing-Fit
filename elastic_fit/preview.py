@@ -1,9 +1,7 @@
 # Live preview callbacks and Blender mesh/modifier effects.
 import time
 
-import bpy
-
-from . import deps, state
+from . import deps, fit_session, state
 
 # Developer-only timings remain available to the headless benchmark scripts.
 _last_tick_timings: "dict | None" = None
@@ -14,8 +12,8 @@ def _efit_preview_update(context):
     global _last_tick_timings
     if state._efit_updating:
         return
-    cache = state._efit_cache
-    if not cache:
+    live = fit_session.current(context)
+    if live is None:
         return
     state._efit_updating = True
     try:
@@ -27,10 +25,8 @@ def _efit_preview_update(context):
         if developer_mode:
             total_start = time.perf_counter()
         p = context.scene.efit_props
-        cloth = bpy.data.objects.get(cache['cloth_name'])
-        if cloth is None:
-            return
-        prepared = cache['prepared']
+        cloth, session = live
+        prepared = session.prepared
         if developer_mode:
             start = time.perf_counter()
         weights = state._get_proximity_weights(cloth, p, prepared)
@@ -72,8 +68,7 @@ def _on_tab_change(self, context):
 
 def _on_preview_prop_update(self, context):
     """Refresh the active preview after a fit slider changes."""
-    if state._efit_cache:
-        _efit_preview_update(context)
+    _efit_preview_update(context)
 
 
 def _sync_preview_modifiers(cloth, p, has_preserve, preserve_name):
@@ -109,14 +104,12 @@ def _sync_preview_modifiers(cloth, p, has_preserve, preserve_name):
 
 def _on_smooth_mod_update(self, context):
     """Sync the live modifiers after a smoothing property changes."""
-    if not state._efit_cache:
+    live = fit_session.current(context)
+    if live is None:
         return
-    cloth = bpy.data.objects.get(state._efit_cache.get('cloth_name', ''))
-    if cloth is None:
-        return
-    _sync_preview_modifiers(cloth, context.scene.efit_props,
-                            state._efit_cache.get('has_preserve', False),
-                            state._efit_cache.get('preserve_name', ''))
+    cloth, session = live
+    preserve_name = session.preserve_name
+    _sync_preview_modifiers(cloth, context.scene.efit_props, bool(preserve_name), preserve_name)
     if context.screen:
         for area in context.screen.areas:
             if area.type == 'VIEW_3D':
@@ -125,18 +118,16 @@ def _on_smooth_mod_update(self, context):
 
 def _on_offset_group_influence_update(self, context):
     """Refresh the preview after an offset influence changes."""
-    if state._efit_cache:
-        _efit_preview_update(context)
+    _efit_preview_update(context)
 
 
 def _on_offset_group_name_update(self, context):
     """Refresh group membership and offset weights after a group name changes."""
-    if not state._efit_cache:
+    live = fit_session.current(context)
+    if live is None:
         return
-    cloth = bpy.data.objects.get(state._efit_cache.get('cloth_name', ''))
-    if cloth is None:
-        return
-    prepared = state._efit_cache['prepared']
+    cloth, session = live
+    prepared = session.prepared
     membership = {}
     for vertex in cloth.data.vertices:
         if vertex.index not in prepared.fitted_set:
@@ -150,16 +141,3 @@ def _on_offset_group_name_update(self, context):
         vg_membership=membership))
     _efit_preview_update(context)
 
-
-def _on_proximity_group_prop_update(self, context):
-    """Invalidate this session's weights after a proximity property changes."""
-    if state._efit_cache:
-        state._efit_cache['prepared'].proximity_key = None
-        _efit_preview_update(context)
-
-
-def _on_proximity_group_name_update(self, context):
-    """Invalidate this session's weights after a proximity group name changes."""
-    if state._efit_cache:
-        state._efit_cache['prepared'].proximity_key = None
-        _efit_preview_update(context)
