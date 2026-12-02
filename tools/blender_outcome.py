@@ -1,4 +1,3 @@
-"""Interpret the check markers emitted by Blender child scripts."""
 from dataclasses import dataclass
 
 
@@ -15,10 +14,7 @@ class BlenderOutcome:
         return len(self.failures)
 
 
-def evaluate_blender_output(
-    output: str, returncode: int | None, *, timed_out: bool = False
-) -> BlenderOutcome:
-    """Summarize child output and apply the common execution and check verdict."""
+def evaluate_blender_output(output: str, returncode: int | None, *, timed_out: bool = False) -> BlenderOutcome:
     passed = 0
     failures = []
     skipped = False
@@ -31,7 +27,6 @@ def evaluate_blender_output(
             failures.append(line.strip())
         elif has_skip:
             skipped = True
-        # The first skip marker supplies the reason even on a line counted as a check.
         if has_skip and skip_reason is None:
             skip_reason = line.partition("[SKIP]")[2].strip()
 

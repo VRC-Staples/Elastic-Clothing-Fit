@@ -31,7 +31,7 @@ jobs:
     outputs:
       version: ${{ steps.resolve.outputs.version }}
       should_release: ${{ steps.decide.outputs.should_release }}
-      create_tag: ${{ steps.decide.outputs.create_tag }}
+      publish_mode: ${{ steps.decide.outputs.publish_mode }}
       head_sha: ${{ steps.resolve.outputs.head_sha }}
 
     steps:
@@ -85,7 +85,7 @@ jobs:
               print("::notice::Hotfix mode — overwriting artifacts for current version.")
               with open(output, "a") as fh:
                   print("should_release=true", file=fh)
-                  print("create_tag=false", file=fh)
+                  print("publish_mode=hotfix", file=fh)
               sys.exit(0)
 
           try:
@@ -125,27 +125,24 @@ jobs:
               return parts + (0,) * (length - len(parts))
 
           should_release = False
-          create_tag     = False
 
           if not latest_parts:
               should_release = True
-              create_tag     = True
           else:
               max_len = max(len(version_parts), len(latest_parts))
               v = normalize(version_parts, max_len)
               l = normalize(latest_parts,  max_len)
               if v > l:
                   should_release = True
-                  create_tag     = True
               else:
                   print(f"::notice::Version {version} is not newer than latest release {latest_version}. Skipping.")
 
           with open(output, "a") as fh:
               print(f"should_release={'true' if should_release else 'false'}", file=fh)
-              print(f"create_tag={'true' if create_tag else 'false'}", file=fh)
+              print("publish_mode=create", file=fh)
 
           if should_release:
-              print(f"::notice::Will release version {version} (create_tag={create_tag})")
+              print(f"::notice::Will create stable release {version}")
           PY
 
   build:
@@ -176,7 +173,7 @@ jobs:
           test -f "ElasticClothingFit-v${VERSION}.zip"
 
       - name: Store the release zip
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: stable-release
           path: |
@@ -190,67 +187,32 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    concurrency:
+      group: stable-release-${{ needs.setup.outputs.version }}
+      cancel-in-progress: false
     env:
       GH_REPO: ${{ github.repository }}
       TAG: v${{ needs.setup.outputs.version }}
       ZIP: ElasticClothingFit-v${{ needs.setup.outputs.version }}.zip
       HEAD_SHA: ${{ needs.setup.outputs.head_sha }}
+      PUBLISH_MODE: ${{ needs.setup.outputs.publish_mode }}
 
     steps:
+      - name: Checkout release verifier
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.setup.outputs.head_sha }}
+          persist-credentials: false
+
       - name: Download this run's release zip
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           name: stable-release
+          path: dist
 
-      - name: Check the release archive
-        run: |
-          test -s "$ZIP"
-          digest=$(sha256sum < "$ZIP")
-          archive_notes=$(< archive-metadata.txt)
-          mapfile -t metadata <<< "$archive_notes"
-          if [[ ${#metadata[@]} != 2 ||
-                ${metadata[0]} != "SHA256: ${digest%% *}" ||
-                ! ${metadata[1]} =~ ^BLENDER_MIN=[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::Release metadata is missing, invalid, or does not match the archive."
-            exit 1
-          fi
-          printf 'ARCHIVE_NOTES<<EOF\n%s\nEOF\n' "$archive_notes" >> "$GITHUB_ENV"
-
-      - name: Guard against duplicate tag
-        if: needs.setup.outputs.create_tag == 'true'
+      - name: Verify and publish stable archive
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          http_status=$(curl -s -o /tmp/tag-check.json -w "%{http_code}" \
-            -H "Accept: application/vnd.github+json" \
-            -H "Authorization: Bearer $GH_TOKEN" \
-            "https://api.github.com/repos/${{ github.repository }}/git/ref/tags/${TAG}")
-          if [ "$http_status" = "200" ]; then
-            echo "::error::Tag $TAG already exists — release blocked to prevent overwrite."
-            exit 1
-          fi
-          if [ "$http_status" != "404" ]; then
-            echo "::error::Unexpected HTTP $http_status checking tag $TAG."
-            exit 1
-          fi
-
-      - name: Create release tag
-        if: needs.setup.outputs.create_tag == 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh api --method POST "repos/${GH_REPO}/git/refs" \
-            -f "ref=refs/tags/$TAG" \
-            -f "sha=$HEAD_SHA"
-
-      - name: Create GitHub release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          NOTES=$(printf '## %s\n\n### Installation\n1. Download `%s`\n2. In Blender: Edit → Preferences → Add-ons → Install → select the zip\n3. Enable **.Staples. Elastic Clothing Fit**\n\n### Verification\n\n%s' \
-            "$TAG" "$ZIP" "$ARCHIVE_NOTES")
-
-          gh release create "$TAG" "$ZIP" \
-            --verify-tag \
-            --title "$TAG" \
-            --notes "$NOTES"
+          python3 tools/stable_release.py "$PUBLISH_MODE" "$TAG" \
+            "dist/$ZIP" dist/archive-metadata.txt --head "$HEAD_SHA"

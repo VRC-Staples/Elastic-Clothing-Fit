@@ -1,16 +1,6 @@
-# deps.py
-# Bundled dependency loader for performance-critical third-party packages.
-#
 # pykdtree is a fast KD-tree with OpenMP-enabled batch queries (~66 KB wheel on Windows,
 # ~350 KB on macOS/Linux). It replaces the sequential mathutils.KDTree.find_n loop in the
 # preserve-follow section, cutting ~60-130ms per preview tick down to ~1-2ms on ECF_Test scale.
-#
-# Bundled wheels live at elastic_fit/wheels/ and are committed to the repository.
-# On first addon load, attempt_import() installs the matching wheel into Blender's
-# user scripts/modules directory silently — no network access required, no user action needed.
-#
-# Import rules:
-#   - Import this module at the top of preview.py and pipeline.py.
 #   - Check `deps.PYKDTREE_AVAILABLE` before using `deps.BatchKDTree`.
 #   - When unavailable (unsupported platform / install failed), fall back to mathutils.KDTree.
 
@@ -22,9 +12,6 @@ import sys
 
 import bpy
 
-# ---------------------------------------------------------------------------
-# Public state
-# ---------------------------------------------------------------------------
 
 #: True once pykdtree has been successfully imported.
 PYKDTREE_AVAILABLE: bool = False
@@ -32,27 +19,22 @@ PYKDTREE_AVAILABLE: bool = False
 #: The pykdtree.kdtree.KDTree class, or None when not available.
 BatchKDTree = None
 
-# ---------------------------------------------------------------------------
-# Internal helpers
-# ---------------------------------------------------------------------------
 
 def _modules_path() -> str:
-    """Return the user-writable scripts/modules directory for this Blender version."""
     return bpy.utils.user_resource("SCRIPTS", path="modules", create=True)
 
 
 def _ensure_sys_path(modules_path: str) -> None:
-    """Add *modules_path* to sys.path and site directories."""
     if modules_path not in sys.path:
         sys.path.insert(0, modules_path)
     site.addsitedir(modules_path)
 
 
 def _try_import() -> bool:
-    """Attempt to import pykdtree. Returns True on success."""
     global PYKDTREE_AVAILABLE, BatchKDTree
     try:
-        from pykdtree.kdtree import KDTree as _pyKDTree  # noqa: PLC0415
+        from pykdtree.kdtree import KDTree as _pyKDTree
+
         BatchKDTree = _pyKDTree
         PYKDTREE_AVAILABLE = True
         return True
@@ -61,14 +43,12 @@ def _try_import() -> bool:
 
 
 def _python_tag() -> str:
-    """Return the cpython ABI tag for the running interpreter, e.g. 'cp311'."""
     major = sys.version_info.major
     minor = sys.version_info.minor
     return f"cp{major}{minor}"
 
 
 def _platform_tag() -> str:
-    """Return the wheel platform tag for the current OS/arch, or '' if unknown."""
     system = platform.system()
     machine = platform.machine().lower()
 
@@ -94,11 +74,6 @@ def _platform_tag() -> str:
 
 
 def _find_bundled_wheel() -> "pathlib.Path | None":
-    """Locate the bundled .whl file that matches the current Python/platform.
-
-    Wheels are stored in elastic_fit/wheels/ alongside the addon source.
-    Returns the path if a compatible wheel is found, else None.
-    """
     wheels_dir = pathlib.Path(__file__).parent / "wheels"
     if not wheels_dir.is_dir():
         return None
@@ -132,11 +107,13 @@ def _install_bundled_wheel(modules_path: str) -> bool:
         subprocess.check_call(
             [
                 sys.executable,
-                "-m", "pip",
+                "-m",
+                "pip",
                 "install",
                 "--no-deps",
                 "--upgrade",
-                "--target", modules_path,
+                "--target",
+                modules_path,
                 str(wheel),
             ],
             stdout=subprocess.DEVNULL,
@@ -150,10 +127,6 @@ def _install_bundled_wheel(modules_path: str) -> bool:
         print(f"[ECF] deps: bundled wheel install error: {exc}")
         return False
 
-
-# ---------------------------------------------------------------------------
-# Public API
-# ---------------------------------------------------------------------------
 
 def attempt_import() -> bool:
     """Try to import pykdtree, installing the bundled wheel if needed.
@@ -174,7 +147,6 @@ def attempt_import() -> bool:
     if _try_import():
         return True
 
-    # First launch: wheel not yet installed — install from bundle.
     print("[ECF] deps: installing pykdtree from bundled wheel…")
     installed = _install_bundled_wheel(modules_path)
     if not installed:

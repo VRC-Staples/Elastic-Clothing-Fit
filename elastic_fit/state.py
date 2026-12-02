@@ -1,55 +1,32 @@
-# state.py
-# Shared Blender helpers, callback registry, and calculation adapters.
-
 import math
 import numpy as np
 
-from .deformation import compute_proximity_weights
-
-# Sidebar panel tab name.
 PANEL_CATEGORY = ".Staples. ECF"
 
-# Prefix applied to all modifiers and proxy objects created by this add-on.
 EFIT_PREFIX = "EFit_"
 
 # Guard flag to prevent _efit_preview_update from re-entering itself when it
 # writes vertex positions back to the mesh (which can retrigger update callbacks).
 _efit_updating = False
 
-# Last exception string from _efit_preview_update.  Set by the except block so
-# that future debugging sessions can call `state._efit_last_error` in the
-# Blender Python console without needing a live error in progress.
-# Follows the _efit_updating pattern: module-level, reset to '' on a clean run.
-_efit_last_error = ''
+_efit_last_error = ""
 
-# Cache for _has_blockers_cached.  Key: (obj.name, n_mods, n_shape_keys).
-# Cleared on every miss so stale keys never accumulate.
 _blocker_cache = {}
 
-# Cache for body BVH trees. Key: (obj.name, n_verts, n_polys).
-# Populated by S02 pipeline.py; cleared on addon unregister.
 _bvh_cache = {}
 
 
 def _mesh_poll(self, obj):
-    """PointerProperty poll: restricts the eyedropper to mesh objects only."""
-    return obj.type == 'MESH'
+    return obj.type == "MESH"
 
 
 def _armature_poll(self, obj):
-    """PointerProperty poll: restricts the eyedropper to armature objects only."""
-    return obj.type == 'ARMATURE'
+    return obj.type == "ARMATURE"
 
 
 def _has_blockers(obj):
-    """Return (has_shape_keys, [modifier_names]) for items that block fitting.
-
-    Shape keys and non-armature, non-EFit modifiers must be removed before the
-    fitting pipeline runs.
-    """
     has_sk = obj.data.shape_keys is not None and len(obj.data.shape_keys.key_blocks) > 0
-    mod_names = [m.name for m in obj.modifiers
-                 if not m.name.startswith(EFIT_PREFIX) and m.type != 'ARMATURE']
+    mod_names = [m.name for m in obj.modifiers if not m.name.startswith(EFIT_PREFIX) and m.type != "ARMATURE"]
     return has_sk, mod_names
 
 
@@ -61,8 +38,7 @@ def _has_blockers_cached(obj):
     so stale entries never accumulate.
     """
     n_mods = len(obj.modifiers)
-    n_sk   = (len(obj.data.shape_keys.key_blocks)
-              if obj.data.shape_keys else 0)
+    n_sk = len(obj.data.shape_keys.key_blocks) if obj.data.shape_keys else 0
     key = (obj.name, n_mods, n_sk)
     if key not in _blocker_cache:
         _blocker_cache.clear()
@@ -112,15 +88,10 @@ def _restore_uvs(mesh, uv_data):
 
 
 def _compute_proximity_group_weights(cloth, groups, prepared, *, initial_fit):
-    """Adapt Blender membership to fitted rows. Uncovered rows stay at full weight.
-
-    Body distances use the global proximity mode. Groups change only falloff.
-    The last group in the list wins when memberships overlap.
-    """
     result = np.ones(len(prepared.fitted_indices), dtype=np.float64)
     row_of_vertex = prepared.row_of_vertex
     known = prepared.vg_membership if initial_fit else {}
-    live_rows = {index: [] for index, _, _, _ in groups if index not in known}
+    live_rows = {index: [] for index, *_ in groups if index not in known}
     if live_rows:
         for vertex in cloth.data.vertices:
             row = row_of_vertex.get(vertex.index)
@@ -129,7 +100,7 @@ def _compute_proximity_group_weights(cloth, groups, prepared, *, initial_fit):
                     rows = live_rows.get(membership.group)
                     if rows is not None and membership.weight > 0.0:
                         rows.append(row)
-    for index, start, end, curve in groups:
+    for index, mode, start, end, curve in groups:
         if index in known:
             rows = [row_of_vertex[vi] for vi in known[index] if vi in row_of_vertex]
         else:
@@ -139,54 +110,43 @@ def _compute_proximity_group_weights(cloth, groups, prepared, *, initial_fit):
             continue
 
         rows = np.array(rows, dtype=np.int32)
-        result[rows] = compute_proximity_weights(
-            prepared.body_distances[rows],
-            start, end, curve)
+        result[rows] = prepared.proximity_for(mode, start, end, curve, rows)
 
     return result
 
 
 def _get_proximity_weights(cloth, p, prepared, *, initial_fit=False):
-    """Use current group settings and keep the weight cache local to the prepared fit."""
-    if (not p.use_proximity_falloff or prepared.body_distances is None
-            or len(prepared.body_distances) == 0):
+    if not p.use_proximity_falloff or prepared.body_distances is None or len(prepared.body_distances) == 0:
         return None
-    use_groups = p.use_proximity_group_tuning and bool(p.proximity_groups)
-    if use_groups:
+    groups = None
+    if p.use_proximity_group_tuning and p.proximity_groups:
         groups = []
         for entry in p.proximity_groups:
-            name = (entry.group_name or '').strip()
+            name = (entry.group_name or "").strip()
             group = cloth.vertex_groups.get(name) if name else None
             if group is not None:
-                groups.append((group.index, entry.proximity_start, entry.proximity_end, entry.proximity_curve))
-        key = ('groups', tuple(groups))
+                groups.append((group.index, entry.proximity_mode, entry.proximity_start, entry.proximity_end, entry.proximity_curve))
+        key = ("groups", tuple(groups))
     else:
-        key = ('global', p.proximity_start, p.proximity_end, p.proximity_curve)
+        key = ("global", p.proximity_mode, p.proximity_start, p.proximity_end, p.proximity_curve)
     if initial_fit or prepared.proximity_key != key:
-        if use_groups:
+        if groups is not None:
             weights = _compute_proximity_group_weights(cloth, groups, prepared, initial_fit=initial_fit)
         else:
-            weights = compute_proximity_weights(prepared.body_distances, *key[1:])
+            weights = prepared.proximity_for(*key[1:])
         prepared.proximity_weights = weights
-        # The first live evaluation reads mesh membership, not the fit-time snapshot.
         prepared.proximity_key = None if initial_fit else key
     return prepared.proximity_weights
 
-
-# ---------------------------------------------------------------------------
-# Callback registry -- decouples PropertyGroup update= callbacks from preview.py
-# ---------------------------------------------------------------------------
 
 _handlers = {}
 
 
 def register_handler(name, fn):
-    """Register a named update handler callable."""
     _handlers[name] = fn
 
 
 def unregister_handler(name):
-    """Remove a named handler (called on addon unregister)."""
     _handlers.pop(name, None)
 
 
@@ -198,27 +158,17 @@ def call_handler(name, self, context):
 
 
 def _compute_offset_group_weights(cloth, offset_groups, fitted_indices, vg_membership=None):
-    """Return per-vertex weights for each offset group entry.
-
-    Iterates v.groups to avoid try/except-as-flow-control overhead.
-    Returns {group_name: {vi: weight}} for all groups with non-zero membership
-    in fitted_indices.
-    """
     fitted_set = set(fitted_indices)
     offset_group_weights = {}
     for og in offset_groups:
-        # Empty string means no group selected.
         og_name = og.group_name.strip() if og.group_name else ""
         if not og_name:
             continue
         vg = cloth.vertex_groups.get(og_name)
         if vg is None:
             continue
-        vg_idx  = vg.index
+        vg_idx = vg.index
         if vg_membership is not None and vg_idx in vg_membership:
-            # Fast-path: weights already stored at build time — zero RNA reads.
-            # vg_membership is keyed by fitted vertices only (built in pipeline.py
-            # from fitted_set_vg), so no additional fitted_set filter is needed.
             weights = dict(vg_membership[vg_idx])
         else:
             weights = {}

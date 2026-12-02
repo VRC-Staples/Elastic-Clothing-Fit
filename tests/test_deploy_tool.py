@@ -1,4 +1,3 @@
-# tests/test_deploy_tool.py
 import pathlib
 import subprocess
 import sys
@@ -29,12 +28,12 @@ class TestReadVersion:
     def test_reads_version(self, tmp_path):
         init_py = tmp_path / "__init__.py"
         init_py.write_text(
-            textwrap.dedent('''
+            textwrap.dedent("""
                 bl_info = {
                     "name": "Test Addon",
                     "version": (1, 2, 3),
                 }
-            '''),
+            """),
             encoding="utf-8",
         )
         assert deploy._read_version(init_py) == "1.2.3"
@@ -55,11 +54,11 @@ class TestReadBlenderMin:
     def test_reads_blender_min(self, tmp_path):
         init_py = tmp_path / "__init__.py"
         init_py.write_text(
-            textwrap.dedent('''
+            textwrap.dedent("""
                 bl_info = {
                     "blender": (3, 6, 23),
                 }
-            '''),
+            """),
             encoding="utf-8",
         )
         assert deploy._read_blender_min(init_py) == "3.6.23"
@@ -150,69 +149,76 @@ def test_archive_metadata_requires_a_blender_minimum_in_bl_info(tmp_path):
         deploy._archive_release_metadata(archive_path)
 
 
-@pytest.mark.parametrize('phases', [
-    [(1, '[PASS] before abnormal exit'), (0, '[PASS] next phase')],
-    [(0, '[PASS] first phase'), (2, '[PASS] before abnormal exit')],
-    [(0, ''), (0, '[PASS] next phase')],
-], ids=['first-phase-nonzero', 'second-phase-nonzero', 'empty-phase'])
+@pytest.mark.parametrize(
+    "phases",
+    [
+        [(1, "[PASS] before abnormal exit"), (0, "[PASS] next phase")],
+        [(0, "[PASS] first phase"), (2, "[PASS] before abnormal exit")],
+        [(0, ""), (0, "[PASS] next phase")],
+    ],
+    ids=["first-phase-nonzero", "second-phase-nonzero", "empty-phase"],
+)
 def test_deployment_rejects_incomplete_phases(monkeypatch, phases):
     results = iter(phases)
-    monkeypatch.setattr(deploy, '_run_phase', lambda *_args: next(results))
-    assert deploy._run_tests('test-blender', pathlib.Path('test.zip')) == 1
+    monkeypatch.setattr(deploy, "_run_phase", lambda *_args: next(results))
+    assert deploy._run_tests("test-blender", pathlib.Path("test.zip")) == 1
 
 
 def test_deployment_accepts_two_completed_phases(monkeypatch):
-    monkeypatch.setattr(deploy, '_run_phase', lambda *_args: (0, '[PASS] completed check\n[SKIP]'))
-    assert deploy._run_tests('test-blender', pathlib.Path('test.zip')) == 0
+    monkeypatch.setattr(deploy, "_run_phase", lambda *_args: (0, "[PASS] completed check\n[SKIP]"))
+    assert deploy._run_tests("test-blender", pathlib.Path("test.zip")) == 0
 
 
 def test_deployment_reports_failed_checks_even_with_successful_exit(monkeypatch, capsys):
-    phases = iter([
-        (0, "  [PASS] addon installed\n  [FAIL] efit_props not found\n  [PASS] cleanup ok"),
-        (0, "[PASS] next phase"),
-    ])
-    monkeypatch.setattr(deploy, '_run_phase', lambda *_args: next(phases))
-    assert deploy._run_tests('test-blender', pathlib.Path('test.zip')) == 1
+    phases = iter(
+        [
+            (0, "  [PASS] addon installed\n  [FAIL] efit_props not found\n  [PASS] cleanup ok"),
+            (0, "[PASS] next phase"),
+        ]
+    )
+    monkeypatch.setattr(deploy, "_run_phase", lambda *_args: next(phases))
+    assert deploy._run_tests("test-blender", pathlib.Path("test.zip")) == 1
     output = capsys.readouterr().out
-    assert '  [PHASE_1] [FAIL] efit_props not found\n' in output
-    assert '[ERROR] PHASE_1 did not pass: returncode=0, passed=2, failed=1\n' in output
+    assert "  [PHASE_1] [FAIL] efit_props not found\n" in output
+    assert "[ERROR] PHASE_1 did not pass: returncode=0, passed=2, failed=1\n" in output
 
 
 def test_install_reports_uninstall_check_failure_and_still_clears_cache(monkeypatch, capsys, tmp_path):
-    cache = (
-        tmp_path / "AppData" / "Roaming" / "Blender Foundation" / "Blender"
-        / "5.2" / "scripts" / "addons" / "elastic_fit" / "__pycache__"
-    )
+    cache = tmp_path / "AppData" / "Roaming" / "Blender Foundation" / "Blender" / "5.2" / "scripts" / "addons" / "elastic_fit" / "__pycache__"
     cache.mkdir(parents=True)
-    monkeypatch.setattr(pathlib.Path, 'home', lambda: tmp_path)
+    monkeypatch.setattr(pathlib.Path, "home", lambda: tmp_path)
 
     def execute(command, **_kwargs):
-        script = pathlib.Path(command[command.index('--python') + 1]).name
+        script = pathlib.Path(command[command.index("--python") + 1]).name
         stdout = {
-            'test_deployment_uninstall.py': '[PASS] checked preferences\n[FAIL] could not disable old addon',
-            'test_deployment_install.py': '[PASS] installed new addon',
+            "test_deployment_uninstall.py": "[PASS] checked preferences\n[FAIL] could not disable old addon",
+            "test_deployment_install.py": "[PASS] installed new addon",
         }[script]
-        return subprocess.CompletedProcess(command, 0, stdout, '')
+        return subprocess.CompletedProcess(command, 0, stdout, "")
 
-    monkeypatch.setattr(deploy.subprocess, 'run', execute)
-    assert deploy._run_install('test-blender', pathlib.Path('test.zip')) == 1
+    monkeypatch.setattr(deploy.subprocess, "run", execute)
+    assert deploy._run_install("test-blender", pathlib.Path("test.zip")) == 1
     output = capsys.readouterr().out
-    assert '  [UNINSTALL] [FAIL] could not disable old addon\n' in output
-    assert '[PASS] installed new addon\n' in output
+    assert "  [UNINSTALL] [FAIL] could not disable old addon\n" in output
+    assert "[PASS] installed new addon\n" in output
     assert not cache.exists()
 
 
-@pytest.mark.parametrize('problem', [
-    subprocess.TimeoutExpired('test-blender', 180, output=b'[PASS] partial before timeout\n'),
-    OSError('executable could not start'),
-], ids=['timeout', 'could-not-start'])
+@pytest.mark.parametrize(
+    "problem",
+    [
+        subprocess.TimeoutExpired("test-blender", 180, output=b"[PASS] partial before timeout\n"),
+        OSError("executable could not start"),
+    ],
+    ids=["timeout", "could-not-start"],
+)
 def test_deployment_transport_failure_returns_failure_without_losing_partial_output(monkeypatch, capsys, problem):
     def execute(*_args, **_kwargs):
         raise problem
 
-    monkeypatch.setattr(deploy.subprocess, 'run', execute)
-    assert deploy._run_tests('test-blender', pathlib.Path('test.zip')) == 1
+    monkeypatch.setattr(deploy.subprocess, "run", execute)
+    assert deploy._run_tests("test-blender", pathlib.Path("test.zip")) == 1
     output = capsys.readouterr().out
-    assert '[ERROR]' in output
+    assert "[ERROR]" in output
     if isinstance(problem, subprocess.TimeoutExpired):
-        assert '[PASS] partial before timeout' in output
+        assert "[PASS] partial before timeout" in output

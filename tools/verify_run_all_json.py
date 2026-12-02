@@ -1,10 +1,4 @@
 #!/usr/bin/env python3
-"""Verify tests/run_all.py JSON artifacts for CI fail-closed guarantees.
-
-This checker validates structural and semantic invariants for run_all `--json-out`
-output so workflow runs cannot silently pass with under-executed suites.
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -120,9 +114,7 @@ def verify_payload(
             errors.append(f"{prefix}.failures does not match the failed check count")
 
     if len(suites) != expected_suites:
-        errors.append(
-            f"Suite count mismatch: expected {expected_suites}, got {len(suites)}"
-        )
+        errors.append(f"Suite count mismatch: expected {expected_suites}, got {len(suites)}")
 
     seen: dict[str, int] = {}
     for name in suite_names:
@@ -142,16 +134,10 @@ def verify_payload(
             errors.append(f"Unexpected suites present: {', '.join(unexpected)}")
 
     if _is_non_negative_int(total_passed) and total_passed != suite_pass_sum:
-        errors.append(
-            "total_passed mismatch: "
-            f"header={total_passed}, computed_from_suites={suite_pass_sum}"
-        )
+        errors.append(f"total_passed mismatch: header={total_passed}, computed_from_suites={suite_pass_sum}")
 
     if _is_non_negative_int(total_failed) and total_failed != suite_fail_sum:
-        errors.append(
-            "total_failed mismatch: "
-            f"header={total_failed}, computed_from_suites={suite_fail_sum}"
-        )
+        errors.append(f"total_failed mismatch: header={total_failed}, computed_from_suites={suite_fail_sum}")
 
     if _is_non_negative_int(total_failed) and total_failed > 0:
         errors.append(f"Run reported failing checks: total_failed={total_failed}")
@@ -159,10 +145,7 @@ def verify_payload(
     if _is_non_negative_int(total_passed) and _is_non_negative_int(total_failed):
         total_checks = total_passed + total_failed
         if total_checks < min_checks:
-            errors.append(
-                "Total check count below minimum: "
-                f"{total_checks} < min_checks={min_checks}"
-            )
+            errors.append(f"Total check count below minimum: {total_checks} < min_checks={min_checks}")
 
     return errors
 
@@ -183,9 +166,7 @@ def verify_json_file(
     try:
         payload = json.loads(raw)
     except json.JSONDecodeError as exc:
-        return [
-            f"Invalid JSON in '{json_path}' at line {exc.lineno}, column {exc.colno}: {exc.msg}"
-        ]
+        return [f"Invalid JSON in '{json_path}' at line {exc.lineno}, column {exc.colno}: {exc.msg}"]
 
     return verify_payload(
         payload,
@@ -196,9 +177,7 @@ def verify_json_file(
 
 
 def _build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        description="Validate tests/run_all.py --json-out artifacts for nightly CI."
-    )
+    parser = argparse.ArgumentParser(description="Validate tests/run_all.py --json-out artifacts for nightly CI.")
     parser.add_argument("--json", required=True, help="Path to run_all JSON artifact.")
     parser.add_argument(
         "--expected-suites",
@@ -216,10 +195,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--required-suite",
         action="append",
         default=None,
-        help=(
-            "Required suite name. Repeat for multiple values. "
-            "If omitted, defaults to the 7 canonical run_all suites."
-        ),
+        help=("Required suite name. Repeat for multiple values. If omitted, defaults to the 7 canonical run_all suites."),
     )
     return parser
 
@@ -250,10 +226,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f" - {error}")
         return 1
 
-    print(
-        "PASS: run_all JSON contract verified "
-        f"(expected_suites={args.expected_suites}, min_checks={args.min_checks})"
-    )
+    print(f"PASS: run_all JSON contract verified (expected_suites={args.expected_suites}, min_checks={args.min_checks})")
     return 0
 
 

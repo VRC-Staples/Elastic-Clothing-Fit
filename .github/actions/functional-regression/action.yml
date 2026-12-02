@@ -1,5 +1,5 @@
 name: Functional regression gate
-description: Run Blender functional suites, verify their JSON report, and upload it on failure.
+description: Run Blender suites and verify their JSON report.
 
 inputs:
   blender-dir:
@@ -8,6 +8,9 @@ inputs:
   blender-version:
     description: Blender version for the diagnostic artifact name.
     required: true
+  archive:
+    description: Add-on ZIP to test. If omitted, build a ZIP from the checkout.
+    required: false
 
 runs:
   using: composite
@@ -16,19 +19,24 @@ runs:
       shell: bash
       env:
         BLENDER_DIR: ${{ inputs.blender-dir }}
-        RUN_ALL_JSON: ${{ runner.temp }}/run-all-${{ inputs.blender-version }}.json
+        RUN_ALL_JSON: >-
+          ${{ runner.temp }}/run-all-${{ inputs.blender-version }}.json
+        ADDON_ARCHIVE: ${{ inputs.archive }}
       run: |
         BLENDER_BIN="$HOME/blender-cache/$BLENDER_DIR/blender"
-        xvfb-run -a python tests/run_all.py \
-          --blender "$BLENDER_BIN" \
-          --programmatic \
-          --json-out "$RUN_ALL_JSON"
+        args=(--blender "$BLENDER_BIN" --programmatic)
+        args+=(--json-out "$RUN_ALL_JSON")
+        if [[ -n "$ADDON_ARCHIVE" ]]; then
+          args+=(--zip "$ADDON_ARCHIVE")
+        fi
+        xvfb-run -a python tests/run_all.py "${args[@]}"
 
     - name: Verify functional run_all JSON contract
       if: ${{ always() }}
       shell: bash
       env:
-        RUN_ALL_JSON: ${{ runner.temp }}/run-all-${{ inputs.blender-version }}.json
+        RUN_ALL_JSON: >-
+          ${{ runner.temp }}/run-all-${{ inputs.blender-version }}.json
       run: |
         python tools/verify_run_all_json.py \
           --json "$RUN_ALL_JSON" \

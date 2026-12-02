@@ -1,11 +1,8 @@
-"""Shared programmatic geometry helpers for Blender functional suites."""
-
 import bmesh
 import bpy
 
 
 def make_icosphere(name, radius=1.0, location=(0.0, 0.0, 0.0), subdivisions=2):
-    """Create and link an icosphere object without using bpy.ops mesh operators."""
     mesh = bpy.data.meshes.new(f"{name}_Mesh")
     bm = bmesh.new()
     bmesh.ops.create_icosphere(bm, subdivisions=subdivisions, radius=radius)
@@ -19,7 +16,6 @@ def make_icosphere(name, radius=1.0, location=(0.0, 0.0, 0.0), subdivisions=2):
 
 
 def make_concave_body(name="ECF_Body"):
-    """Create a concave body-like mesh by pinching the equator of an icosphere."""
     obj = make_icosphere(name=name)
     for vert in obj.data.vertices:
         if abs(vert.co.z) < 0.3:
@@ -34,7 +30,6 @@ def make_clothing_with_groups(
     radius=1.1,
     group_names=("Group1", "Group2"),
 ):
-    """Create clothing mesh and assign hemisphere vertex groups."""
     if len(group_names) < 2:
         raise ValueError("group_names must contain at least two group names")
 
@@ -56,7 +51,6 @@ def make_clothing_with_groups(
 
 
 def clear_programmatic_objects(prefix="ECF_"):
-    """Remove stale programmatic objects and matching data blocks."""
     for obj in [obj for obj in bpy.data.objects if obj.name.startswith(prefix)]:
         bpy.data.objects.remove(obj, do_unlink=True)
 

@@ -1,12 +1,8 @@
-# suite_proximity.py
 # Run via: blender --background --python tests/blender_suites/suite_proximity.py -- --blend-root <repo_root>
-#
 # Pass --skip to bypass the suite (use when Fit Pipeline had failures):
 #   blender --background --python tests/blender_suites/suite_proximity.py -- --skip
-#
 # REQUIRES: elastic_fit addon installed and enabled.
 #           tests/ECF_Test3.blend with Body and outfit objects.
-#
 # Exit codes:
 #   0 — all assertions passed, or suite was skipped
 #   1 — one or more [FAIL] lines were printed
@@ -23,8 +19,7 @@ from _programmatic_geometry import (
     make_icosphere,
 )
 
-# ---- parse CLI args ----
-_argv = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
+_argv = sys.argv[sys.argv.index("--") + 1 :] if "--" in sys.argv else []
 _skip = "--skip" in _argv
 _blend_root = None
 _programmatic = False
@@ -47,14 +42,13 @@ if _blend_root is None and not _programmatic:
     print("[ERROR] --blend-root <repo_root> is required (unless --programmatic is set)")
     sys.exit(1)
 
-BLEND_PATH    = os.path.join(_blend_root, "tests", "ECF_Test3.blend") if _blend_root else None
-BODY_NAME     = "Body"
+BLEND_PATH = os.path.join(_blend_root, "tests", "ECF_Test3.blend") if _blend_root else None
+BODY_NAME = "Body"
 CLOTHING_NAME = "Outfit"
 
-# ---- failure counter ----
 _failed = 0
 
-# ---- test helpers ----
+
 def _assert_true(condition, label):
     global _failed
     status = "PASS" if condition else "FAIL"
@@ -62,6 +56,7 @@ def _assert_true(condition, label):
     if not condition:
         _failed += 1
     return condition
+
 
 def _assert_equal(actual, expected, label):
     global _failed
@@ -72,6 +67,7 @@ def _assert_equal(actual, expected, label):
     if not ok:
         _failed += 1
     return ok
+
 
 def _assert_all_in_range(values, lo, hi, label):
     global _failed
@@ -84,19 +80,10 @@ def _assert_all_in_range(values, lo, hi, label):
         _failed += 1
     return ok
 
-# ---- import bpy (Blender's Python API) ----
+
 import bpy
 from elastic_fit import fit_session
 
-# ============================================================
-# STEP 1-2: Load scene, set pickers, enable falloff, run fit,
-#           verify distances cached
-#
-# Note: The original string-literal test relied on scene state already
-# being loaded from a prior Fit Pipeline call. This headless
-# script is self-contained — it loads the blend file and sets
-# the mesh pickers before enabling proximity falloff.
-# ============================================================
 print("\n=== STEP 1: Load blend file and set mesh pickers ===")
 if _programmatic:
     clear_programmatic_objects()
@@ -126,25 +113,25 @@ _assert_equal(p.clothing_obj.name, CLOTHING_NAME_LOCAL, "clothing_obj set correc
 
 print("\n=== STEP 2: Enable proximity falloff and run fit ===")
 p.use_proximity_falloff = True
-p.proximity_mode        = 'PRE_FIT'
-p.proximity_start       = 0.0
-p.proximity_end         = 0.05
-p.proximity_curve       = 'SMOOTH'
+p.proximity_mode = "PRE_FIT"
+p.proximity_start = 0.0
+p.proximity_end = 0.05
+p.proximity_curve = "SMOOTH"
 
-_win  = bpy.context.window_manager.windows[0]
-_area = next(a for a in _win.screen.areas if a.type == 'VIEW_3D')
+_win = bpy.context.window_manager.windows[0]
+_area = next(a for a in _win.screen.areas if a.type == "VIEW_3D")
 with bpy.context.temp_override(window=_win, area=_area):
     result = bpy.ops.efit.fit()
-_assert_equal(result, {'FINISHED'}, "efit.fit returned FINISHED")
+_assert_equal(result, {"FINISHED"}, "efit.fit returned FINISHED")
 
 print("\n=== STEP 2 (cont): Verify cloth_body_distances in cache ===")
 cloth, live = fit_session.current(bpy.context)
 prepared = live.prepared
-_assert_true(prepared.body_distances.shape == (len(prepared.fitted_indices),)
-             and np.isfinite(prepared.body_distances).all(),
-             "body distances have one finite value per fitted row")
-_assert_true(prepared.proximity_weights.shape == (len(prepared.fitted_indices),),
-             "proximity weights have one value per fitted row")
+_assert_true(
+    prepared.body_distances.shape == (len(prepared.fitted_indices),) and np.isfinite(prepared.body_distances).all(),
+    "body distances have one finite value per fitted row",
+)
+_assert_true(prepared.proximity_weights.shape == (len(prepared.fitted_indices),), "proximity weights have one value per fitted row")
 
 distances = prepared.body_distances
 _assert_true(len(distances) > 0, f"cloth_body_distances non-empty ({len(distances)} entries)")
@@ -153,29 +140,22 @@ all_non_negative = all(v >= 0.0 for v in distances)
 _assert_true(all_non_negative, "all distances >= 0.0")
 print(f"    Distance range: [{min(distances):.4f}, {max(distances):.4f}] m")
 
-# ============================================================
-# STEP 3: Verify proximity_weights all in [0, 1]
-# ============================================================
 print("\n=== STEP 3: Verify proximity_weights in [0, 1] ===")
 weights = prepared.proximity_weights
 _assert_true(weights is not None, "proximity_weights is not None")
 _assert_true(len(weights) > 0, f"proximity_weights non-empty ({len(weights)} entries)")
 _assert_all_in_range(weights, 0.0, 1.0, "all proximity weights in [0.0, 1.0]")
 
-w_min = min(weights, default=0.)
-w_max = max(weights, default=0.)
+w_min = min(weights, default=0.0)
+w_max = max(weights, default=0.0)
 print(f"    Weight range: [{w_min:.4f}, {w_max:.4f}]")
 
-# ============================================================
-# STEP 4: Cycle through curve presets, verify weights change
-# ============================================================
 print("\n=== STEP 4: Cycle curve presets, verify weights change ===")
-curves = ['LINEAR', 'SMOOTH', 'SHARP', 'ROOT']
+curves = ["LINEAR", "SMOOTH", "SHARP", "ROOT"]
 prev_weights = None
 
 for curve in curves:
     p.proximity_curve = curve
-    # The update callback fires _efit_preview_update which recomputes weights.
     current = prepared.proximity_weights
     current_vals = tuple(sorted(current))
 
@@ -189,9 +169,6 @@ for curve in curves:
     prev_weights = current_vals
     print(f"    {curve}: min={min(current, default=0):.4f}, max={max(current, default=0):.4f}")
 
-# ============================================================
-# STEP 5: Adjust start/end, verify preview updates
-# ============================================================
 print("\n=== STEP 5: Adjust start/end distances, verify preview updates ===")
 
 if cloth is None:
@@ -199,16 +176,14 @@ if cloth is None:
 else:
     before = [v.co.copy() for v in cloth.data.vertices]
 
-    # Narrow the falloff range to almost nothing -- most vertices should be unaffected.
     p.proximity_start = 0.0
-    p.proximity_end   = 0.001
+    p.proximity_end = 0.001
 
     after_narrow = [v.co.copy() for v in cloth.data.vertices]
     moved_narrow = sum(1 for a, b in zip(before, after_narrow) if (a - b).length > 1e-6)
 
-    # Wide range -- full effect on all vertices.
     p.proximity_start = 0.0
-    p.proximity_end   = 1.0
+    p.proximity_end = 1.0
 
     after_wide = [v.co.copy() for v in cloth.data.vertices]
     moved_wide = sum(1 for a, b in zip(after_narrow, after_wide) if (a - b).length > 1e-6)
@@ -218,25 +193,17 @@ else:
         f"wide range moves at least as many vertices as narrow ({moved_wide} >= {moved_narrow})",
     )
 
-    # Restore to reasonable defaults.
     p.proximity_start = 0.0
-    p.proximity_end   = 0.05
+    p.proximity_end = 0.05
 
-# ============================================================
-# STEP 6: Disable falloff, verify behavior reverts
-# ============================================================
 print("\n=== STEP 6: Disable proximity falloff, verify behavior reverts ===")
 
 before = [v.co.copy() for v in cloth.data.vertices] if cloth else []
 
 p.use_proximity_falloff = False
 
-# Cache should still have cloth_body_distances (they were computed at fit time).
-_assert_true(prepared.body_distances.shape == (len(prepared.fitted_indices),),
-             "body distances still cover fitted rows after disable")
+_assert_true(prepared.body_distances.shape == (len(prepared.fitted_indices),), "body distances still cover fitted rows after disable")
 
-# proximity_weights after disable may be either None (legacy behavior)
-# or a retained cache array in newer behavior.
 pw = prepared.proximity_weights
 if pw is None:
     _assert_true(True, "proximity_weights is None after disable")
@@ -244,33 +211,27 @@ else:
     _assert_true(len(pw) > 0, f"proximity_weights retained after disable ({len(pw)} entries)")
     _assert_all_in_range(pw, 0.0, 1.0, "retained proximity_weights remain in [0, 1] after disable")
 
-# Vertex positions should differ from when falloff was enabled.
 if cloth:
     after = [v.co.copy() for v in cloth.data.vertices]
     changed = sum(1 for a, b in zip(before, after) if (a - b).length > 1e-6)
     _assert_true(changed > 0, f"vertices moved after disabling falloff ({changed} changed)")
 
-# Clean up.
 with bpy.context.temp_override(window=_win, area=_area):
     bpy.ops.efit.preview_cancel()
 _assert_true(not bpy.ops.efit.preview_cancel.poll(), "preview closed after cancel")
 print("\n=== ALL PROXIMITY TESTS COMPLETE ===")
 
-# ============================================================
-# STEP 7: Per-group checkbox on, 0 groups -> global path still applies
-# ============================================================
 print("\n=== STEP 7: Per-group tuning enabled, 0 groups -> global path ===")
-p.use_proximity_falloff     = True
+p.use_proximity_falloff = True
 p.use_proximity_group_tuning = True
 p.proximity_start = 0.0
-p.proximity_end   = 0.05
-p.proximity_curve = 'SMOOTH'
-# Ensure no groups are present.
+p.proximity_end = 0.05
+p.proximity_curve = "SMOOTH"
 p.proximity_groups.clear()
 
 with bpy.context.temp_override(window=_win, area=_area):
     result = bpy.ops.efit.fit()
-_assert_equal(result, {'FINISHED'}, "STEP 7: efit.fit returned FINISHED")
+_assert_equal(result, {"FINISHED"}, "STEP 7: efit.fit returned FINISHED")
 
 _, live = fit_session.current(bpy.context)
 pw = live.prepared.proximity_weights
@@ -281,10 +242,6 @@ with bpy.context.temp_override(window=_win, area=_area):
     bpy.ops.efit.preview_cancel()
 _assert_true(not bpy.ops.efit.preview_cancel.poll(), "STEP 7: preview closed after cancel")
 
-# ============================================================
-# STEP 8: Per-group tuning, 1 group -> group vertices get per-group weights,
-#         ungrouped vertices get weight 1.0
-# ============================================================
 print("\n=== STEP 8: Per-group tuning, 1 group added ===")
 cloth_obj = cloth
 vg_names = [vg.name for vg in cloth_obj.vertex_groups] if cloth_obj else []
@@ -295,40 +252,33 @@ else:
     vg1 = vg_names[0]
     print(f"    Using vertex group: {vg1!r}")
 
-    # Add one proximity group with a very tight end distance.
     new_pg = p.proximity_groups.add()
-    new_pg.group_name   = vg1
+    new_pg.group_name = vg1
     new_pg.proximity_start = 0.0
-    new_pg.proximity_end   = 0.001   # extremely tight: most group verts will get ~0.0
-    new_pg.proximity_curve = 'SMOOTH'
+    new_pg.proximity_end = 0.001
+    new_pg.proximity_curve = "SMOOTH"
 
     with bpy.context.temp_override(window=_win, area=_area):
         result = bpy.ops.efit.fit()
-    _assert_equal(result, {'FINISHED'}, "STEP 8: efit.fit returned FINISHED")
+    _assert_equal(result, {"FINISHED"}, "STEP 8: efit.fit returned FINISHED")
 
     _, live = fit_session.current(bpy.context)
     pw = live.prepared.proximity_weights
     _assert_true(len(pw) > 0, f"STEP 8: proximity_weights non-empty ({len(pw)} entries)")
     _assert_all_in_range(pw, 0.0, 1.0, "STEP 8: all weights in [0, 1]")
 
-    # Ungrouped vertices must have weight 1.0.
     vg_idx = cloth_obj.vertex_groups[vg1].index
-    in_group    = {v.index for v in cloth_obj.data.vertices
-                   if any(g.group == vg_idx and g.weight > 0.0 for g in v.groups)}
-    fitted_set  = live.prepared.fitted_set
-    ungrouped   = fitted_set - in_group
+    in_group = {v.index for v in cloth_obj.data.vertices if any(g.group == vg_idx and g.weight > 0.0 for g in v.groups)}
+    fitted_set = live.prepared.fitted_set
+    ungrouped = fitted_set - in_group
     rows = live.prepared.row_of_vertex
     ungrouped_non_one = {vi: pw[rows[vi]] for vi in ungrouped if abs(pw[rows[vi]] - 1.0) > 1e-6}
-    _assert_true(len(ungrouped_non_one) == 0,
-                 f"STEP 8: ungrouped vertices all have weight 1.0 ({len(ungrouped_non_one)} violations)")
+    _assert_true(len(ungrouped_non_one) == 0, f"STEP 8: ungrouped vertices all have weight 1.0 ({len(ungrouped_non_one)} violations)")
 
     with bpy.context.temp_override(window=_win, area=_area):
         bpy.ops.efit.preview_cancel()
     _assert_true(not bpy.ops.efit.preview_cancel.poll(), "STEP 8: preview closed after cancel")
 
-    # ============================================================
-    # STEP 9: 2 groups with different end distances -> independent weights
-    # ============================================================
     print("\n=== STEP 9: 2 proximity groups, different end distances ===")
     if len(vg_names) < 2:
         print("  [SKIP] Need at least 2 vertex groups — skipping STEP 9")
@@ -336,47 +286,39 @@ else:
         vg2 = vg_names[1]
         print(f"    Group 1: {vg1!r} end=0.001  Group 2: {vg2!r} end=0.5")
 
-        # Already have 1 group from STEP 8 in p.proximity_groups; add a second.
         new_pg2 = p.proximity_groups.add()
-        new_pg2.group_name     = vg2
+        new_pg2.group_name = vg2
         new_pg2.proximity_start = 0.0
-        new_pg2.proximity_end   = 0.5    # wide: most group verts will get near-zero weight
-        new_pg2.proximity_curve = 'SMOOTH'
+        new_pg2.proximity_end = 0.5
+        new_pg2.proximity_curve = "SMOOTH"
 
         with bpy.context.temp_override(window=_win, area=_area):
             result = bpy.ops.efit.fit()
-        _assert_equal(result, {'FINISHED'}, "STEP 9: efit.fit returned FINISHED")
+        _assert_equal(result, {"FINISHED"}, "STEP 9: efit.fit returned FINISHED")
 
         _, live = fit_session.current(bpy.context)
         pw = live.prepared.proximity_weights
         _assert_true(len(pw) > 0, f"STEP 9: proximity_weights non-empty ({len(pw)} entries)")
         _assert_all_in_range(pw, 0.0, 1.0, "STEP 9: all weights in [0, 1]")
 
-        # Verify ungrouped verts still weight 1.0 with 2 groups.
-        vg2_idx   = cloth_obj.vertex_groups[vg2].index
-        in_group2 = {v.index for v in cloth_obj.data.vertices
-                     if any(g.group == vg2_idx and g.weight > 0.0 for g in v.groups)}
+        vg2_idx = cloth_obj.vertex_groups[vg2].index
+        in_group2 = {v.index for v in cloth_obj.data.vertices if any(g.group == vg2_idx and g.weight > 0.0 for g in v.groups)}
         ungrouped2 = fitted_set - in_group - in_group2
         rows = live.prepared.row_of_vertex
         ungrouped2_non_one = {vi: pw[rows[vi]] for vi in ungrouped2 if abs(pw[rows[vi]] - 1.0) > 1e-6}
-        _assert_true(len(ungrouped2_non_one) == 0,
-                     f"STEP 9: ungrouped vertices all weight 1.0 ({len(ungrouped2_non_one)} violations)")
+        _assert_true(len(ungrouped2_non_one) == 0, f"STEP 9: ungrouped vertices all weight 1.0 ({len(ungrouped2_non_one)} violations)")
 
         with bpy.context.temp_override(window=_win, area=_area):
             bpy.ops.efit.preview_cancel()
         _assert_true(not bpy.ops.efit.preview_cancel.poll(), "STEP 9: preview closed after cancel")
 
-    # ============================================================
-    # STEP 10: Remove all groups -> falls back to global path
-    # ============================================================
     print("\n=== STEP 10: Remove all proximity groups -> global path ===")
     p.proximity_groups.clear()
     _assert_equal(len(p.proximity_groups), 0, "STEP 10: proximity_groups cleared")
 
-    # Rerun fit; should behave like global proximity.
     with bpy.context.temp_override(window=_win, area=_area):
         result = bpy.ops.efit.fit()
-    _assert_equal(result, {'FINISHED'}, "STEP 10: efit.fit returned FINISHED")
+    _assert_equal(result, {"FINISHED"}, "STEP 10: efit.fit returned FINISHED")
 
     _, live = fit_session.current(bpy.context)
     pw = live.prepared.proximity_weights
@@ -388,57 +330,116 @@ else:
     _assert_true(not bpy.ops.efit.preview_cancel.poll(), "STEP 10: preview closed after cancel")
 
 print("\n=== STEP 11: Removing one group refreshes its former vertices after a slider change ===")
-p.fit_mode = 'FULL'
-p.preserve_group = ''
+p.fit_mode = "FULL"
+p.preserve_group = ""
 p.proximity_groups.clear()
 p.use_proximity_falloff = True
 p.use_proximity_group_tuning = True
 cloth_obj = p.clothing_obj
 first_indices = [vertex.index for vertex in cloth_obj.data.vertices if vertex.index % 2 == 0]
 second_indices = [vertex.index for vertex in cloth_obj.data.vertices if vertex.index % 2 != 0]
-for name, indices in [('ECF_ProximityRemovalFirst', first_indices), ('ECF_ProximityRemovalSecond', second_indices)]:
+for name, indices in [("ECF_ProximityRemovalFirst", first_indices), ("ECF_ProximityRemovalSecond", second_indices)]:
     group = cloth_obj.vertex_groups.new(name=name)
-    group.add(indices, 1., 'REPLACE')
+    group.add(indices, 1.0, "REPLACE")
     entry = p.proximity_groups.add()
     entry.group_name = group.name
-    entry.proximity_start = 0.
+    entry.proximity_mode = "PRE_FIT"
+    entry.proximity_start = 0.0
     entry.proximity_end = 0.001
 original_coordinates = [vertex.co.copy() for vertex in cloth_obj.data.vertices]
 with bpy.context.temp_override(window=_win, area=_area):
     result = bpy.ops.efit.fit()
-_assert_equal(result, {'FINISHED'}, "STEP 11: initial fit returned FINISHED")
+_assert_equal(result, {"FINISHED"}, "STEP 11: initial fit returned FINISHED")
 p.fit_amount = 0.8 if p.fit_amount < 0.75 else 0.7
 before_removal = [vertex.co.copy() for vertex in cloth_obj.data.vertices]
 with bpy.context.temp_override(window=_win, area=_area):
     result = bpy.ops.efit.proximity_group_remove(index=0)
-_assert_equal(result, {'FINISHED'}, "STEP 11: removing a group during preview returned FINISHED")
+_assert_equal(result, {"FINISHED"}, "STEP 11: removing a group during preview returned FINISHED")
 after_removal = [vertex.co.copy() for vertex in cloth_obj.data.vertices]
-_assert_true(any((after_removal[vi] - before_removal[vi]).length > 1e-7 for vi in first_indices),
-             "STEP 11: removal moves formerly suppressed vertices")
-_assert_true(all(after_removal[vi] == before_removal[vi] for vi in second_indices),
-             "STEP 11: the remaining group keeps its falloff")
+_assert_true(any((after_removal[vi] - before_removal[vi]).length > 1e-7 for vi in first_indices), "STEP 11: removal moves formerly suppressed vertices")
+_assert_true(all(after_removal[vi] == before_removal[vi] for vi in second_indices), "STEP 11: the remaining group keeps its falloff")
 p.use_proximity_falloff = False
-_assert_true(all((cloth_obj.data.vertices[vi].co - after_removal[vi]).length < 1e-7 for vi in first_indices),
-             "STEP 11: former group vertices receive the full fit")
+_assert_true(
+    all((cloth_obj.data.vertices[vi].co - after_removal[vi]).length < 1e-7 for vi in first_indices), "STEP 11: former group vertices receive the full fit"
+)
 with bpy.context.temp_override(window=_win, area=_area):
     result = bpy.ops.efit.preview_cancel()
-_assert_equal(result, {'FINISHED'}, "STEP 11: cancel returned FINISHED")
+_assert_equal(result, {"FINISHED"}, "STEP 11: cancel returned FINISHED")
 _assert_true(not bpy.ops.efit.preview_cancel.poll(), "STEP 11: cancel closes the preview")
-_assert_true(all(tuple(vertex.co) == tuple(original) for vertex, original in
-                 zip(cloth_obj.data.vertices, original_coordinates)),
-             "STEP 11: cancel restores original coordinates exactly")
+_assert_true(
+    all(tuple(vertex.co) == tuple(original) for vertex, original in zip(cloth_obj.data.vertices, original_coordinates)),
+    "STEP 11: cancel restores original coordinates exactly",
+)
 
-# ============================================================
-# Final cleanup
-# ============================================================
-p.use_proximity_falloff      = False
+
+def check_falloff_modes():
+    body = make_icosphere("ECF_ModeBody", radius=1.0)
+    cloth = make_clothing_with_groups("ECF_ModeClothing", radius=1.2)
+    p.body_obj = body
+    p.clothing_obj = cloth
+    p.smooth_iterations = 0
+    p.post_laplacian = False
+    p.disp_smooth_passes = 0
+    p.fit_amount = 1.0
+    p.offset = 0.0
+    p.proximity_start = 0.025
+    p.proximity_end = 0.05
+    p.proximity_mode = "PRE_FIT"
+    p.proximity_groups.clear()
+    p.use_proximity_falloff = True
+    p.use_proximity_group_tuning = False
+
+    def coordinates():
+        return [vertex.co.copy() for vertex in cloth.data.vertices]
+
+    original = coordinates()
+    with bpy.context.temp_override(window=_win, area=_area):
+        _assert_equal(bpy.ops.efit.fit(), {"FINISHED"}, "Pre-Fit Mode starts a preview")
+        _assert_equal(coordinates(), original, "outside End, Pre-Fit leaves all vertices unchanged")
+        p.proximity_mode = "POST_SHRINKWRAP"
+        post = coordinates()
+        _assert_true(
+            all((after - before).length > 0.1 for before, after in zip(original, post)), "switching to Post Shrinkwrap moves the clothing toward the body"
+        )
+        bpy.ops.efit.preview_cancel()
+        _assert_equal(bpy.ops.efit.fit(), {"FINISHED"}, "Post Shrinkwrap Mode starts a preview")
+        _assert_true(all((after - before).length < 1e-6 for before, after in zip(post, coordinates())), "initial fit uses the same Post Shrinkwrap measurement")
+        bpy.ops.efit.preview_cancel()
+
+        p.offset = 0.1
+        _assert_equal(bpy.ops.efit.fit(), {"FINISHED"}, "offset Post Shrinkwrap fit starts")
+        _assert_equal(coordinates(), original, "Post Shrinkwrap suppresses fit when the wrap remains beyond End")
+        bpy.ops.efit.preview_cancel()
+        p.offset = 0.0
+
+        p.use_proximity_group_tuning = True
+        for group in cloth.vertex_groups:
+            entry = p.proximity_groups.add()
+            entry.group_name = group.name
+            entry.proximity_mode = "PRE_FIT"
+            entry.proximity_start = 0.025
+            entry.proximity_end = 0.05
+        _assert_equal(bpy.ops.efit.fit(), {"FINISHED"}, "group Mode starts a preview")
+        _assert_equal(coordinates(), original, "both groups begin in Pre-Fit Mode")
+        p.proximity_groups[0].proximity_mode = "POST_SHRINKWRAP"
+        after = coordinates()
+        first = [v.index for v in cloth.data.vertices if any(g.group == 0 for g in v.groups)]
+        second = [v.index for v in cloth.data.vertices if any(g.group == 1 for g in v.groups)]
+        _assert_true(bool(first) and all((after[i] - original[i]).length > 0.1 for i in first), "changing group Mode moves that group")
+        _assert_true(bool(second) and all(after[i] == original[i] for i in second), "changing group Mode leaves the other group unchanged")
+        bpy.ops.efit.preview_cancel()
+        _assert_equal(bpy.ops.efit.fit(), {"FINISHED"}, "mixed group Modes start a preview")
+        _assert_true(all((a - b).length < 1e-6 for a, b in zip(after, coordinates())), "initial fit honors mixed per-group proximity modes")
+        bpy.ops.efit.preview_cancel()
+
+
+check_falloff_modes()
+
+p.use_proximity_falloff = False
 p.use_proximity_group_tuning = False
 p.proximity_groups.clear()
 
 print("\n=== ALL PROXIMITY TESTS COMPLETE ===")
 
-# ============================================================
-# Exit
-# ============================================================
 print(f"\n=== PROXIMITY SUITE {'PASSED' if _failed == 0 else 'FAILED'} ({_failed} failure(s)) ===")
 sys.exit(0 if _failed == 0 else 1)

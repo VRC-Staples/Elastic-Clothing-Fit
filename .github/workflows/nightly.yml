@@ -6,7 +6,7 @@ on:
   push:
     branches:
       - dev
-  workflow_dispatch:       # manual trigger for testing
+  workflow_dispatch:
 
 jobs:
   nightly:
@@ -49,7 +49,8 @@ jobs:
       - name: Install dev tools
         run: |
           pip install ruff pytest
-          python -m pip install --require-hashes --only-binary=:all: --no-deps -r .github/requirements-ci-numpy.txt
+          python -m pip install --require-hashes --only-binary=:all: \
+            --no-deps -r .github/requirements-ci-numpy.txt
 
       - name: Lint — ruff
         run: ruff check elastic_fit/ tests/ tools/
@@ -69,23 +70,34 @@ jobs:
         run: |
           mkdir -p ~/blender-cache
           cd ~/blender-cache
-          curl -L -O "https://download.blender.org/release/${{ matrix.url_subdir }}/blender-${{ env.BLENDER_VERSION }}-linux-x64.tar.xz"
-          tar -xJf "blender-${{ env.BLENDER_VERSION }}-linux-x64.tar.xz"
+          release_dir="https://download.blender.org/release"
+          release_dir="$release_dir/${{ matrix.url_subdir }}"
+          curl -L -O "$release_dir/$BLENDER_DIR.tar.xz"
+          tar -xJf "$BLENDER_DIR.tar.xz"
           rm "blender-${{ env.BLENDER_VERSION }}-linux-x64.tar.xz"
 
       - name: Install xvfb
         run: sudo apt-get install -y xvfb
 
       - name: Build and test
+        id: build
         run: |
           BLENDER_BIN="$HOME/blender-cache/${{ env.BLENDER_DIR }}/blender"
-          xvfb-run python tools/deploy.py --blender "$BLENDER_BIN" build --nightly --release-metadata archive-metadata.txt
+          xvfb-run python tools/deploy.py --blender "$BLENDER_BIN" \
+            build --nightly --release-metadata archive-metadata.txt
+          archives=(ElasticClothingFit-v*-nightly-*.zip)
+          if [[ ${#archives[@]} -ne 1 || ! -f "${archives[0]}" ]]; then
+            echo '::error::Expected exactly one nightly archive'
+            exit 1
+          fi
+          printf 'archive=%s\n' "${archives[0]}" >> "$GITHUB_OUTPUT"
 
       - name: Functional regression gate
         uses: ./.github/actions/functional-regression
         with:
           blender-dir: ${{ matrix.blender_dir }}
           blender-version: ${{ matrix.blender_version }}
+          archive: ${{ steps.build.outputs.archive }}
 
       - name: Static analysis — updater thread safety
         run: python tests/verify_updater.py
@@ -96,7 +108,7 @@ jobs:
         with:
           name: nightly-zip
           path: |
-            ElasticClothingFit-v*-nightly-*.zip
+            ${{ steps.build.outputs.archive }}
             archive-metadata.txt
           if-no-files-found: error
           retention-days: 1
@@ -110,6 +122,13 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Checkout nightly verifier
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 5
+          persist-credentials: false
 
       - name: Download nightly release artifact
         uses: actions/download-artifact@v4
@@ -128,23 +147,34 @@ jobs:
             exit 1
           fi
           ZIP=${zips[0]}
-          test -s "$ZIP"
-          digest=$(sha256sum < "$ZIP")
-          archive_notes=$(< dist/archive-metadata.txt)
-          mapfile -t metadata <<< "$archive_notes"
-          if [[ ${#metadata[@]} != 2 ||
-                ${metadata[0]} != "SHA256: ${digest%% *}" ||
-                ! ${metadata[1]} =~ ^BLENDER_MIN=[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::Nightly metadata is missing, invalid, or does not match the archive."
-            exit 1
-          fi
+          archive_notes=$(python3 tools/release_metadata.py \
+            "$ZIP" dist/archive-metadata.txt)
 
           gh release delete nightly --yes 2>/dev/null || true
-          git push origin :refs/tags/nightly 2>/dev/null || true
+          gh api --method DELETE \
+            "repos/${GITHUB_REPOSITORY}/git/refs/tags/nightly" \
+            2>/dev/null || true
 
           RECENT_COMMITS=$(git log -5 --pretty=format:"- %s" HEAD)
-          NOTES=$(printf '> [!WARNING]\n> This is a nightly development build. It may contain bugs and instability.\n\nAuto-built from `dev` @ %s\n\nAuto-build Run Status: https://github.com/%s/actions/runs/%s\n\n%s\n\n### Recent changes\n%s\n\n[View all commits](https://github.com/%s/commits/dev)' \
-            '${{ github.sha }}' '${{ github.repository }}' '${{ github.run_id }}' "$archive_notes" "$RECENT_COMMITS" '${{ github.repository }}')
+          run_url="https://github.com/$GITHUB_REPOSITORY/actions/runs"
+          warning='This is a nightly development build.'
+          warning="$warning It may contain bugs and instability."
+          NOTES=$(cat <<EOF
+          > [!WARNING]
+          > $warning
+
+          Auto-built from \`dev\` @ $GITHUB_SHA
+
+          Auto-build Run Status: $run_url/$GITHUB_RUN_ID
+
+          $archive_notes
+
+          ### Recent changes
+          $RECENT_COMMITS
+
+          [View all commits](https://github.com/$GITHUB_REPOSITORY/commits/dev)
+          EOF
+          )
 
           gh release create nightly "$ZIP" \
             --title "Nightly Dev Build $(date -u '+%Y-%m-%d')" \

@@ -1,14 +1,11 @@
-# Live preview callbacks and Blender mesh/modifier effects.
 import time
 
 from . import deps, fit_session, state
 
-# Developer-only timings remain available to the headless benchmark scripts.
 _last_tick_timings: "dict | None" = None
 
 
 def _efit_preview_update(context):
-    """Evaluate the prepared fit and write its coordinates to the clothing mesh."""
     global _last_tick_timings
     if state._efit_updating:
         return
@@ -19,6 +16,7 @@ def _efit_preview_update(context):
     try:
         try:
             from . import panels
+
             developer_mode = panels._cached_developer_mode
         except Exception:
             developer_mode = False
@@ -32,97 +30,54 @@ def _efit_preview_update(context):
         weights = state._get_proximity_weights(cloth, p, prepared)
         if developer_mode:
             proximity_time = time.perf_counter() - start
-        coordinates = prepared.evaluate(
-            p, proximity_weights=weights,
-            batch_tree=deps.BatchKDTree if deps.PYKDTREE_AVAILABLE else None,
-            profile=developer_mode)
+        coordinates = prepared.evaluate(p, proximity_weights=weights, batch_tree=deps.BatchKDTree if deps.PYKDTREE_AVAILABLE else None, profile=developer_mode)
         if developer_mode:
             start = time.perf_counter()
-        cloth.data.vertices.foreach_set('co', coordinates.ravel())
+        cloth.data.vertices.foreach_set("co", coordinates.ravel())
         cloth.data.update()
         if developer_mode:
-            _last_tick_timings = dict(prepared.last_timings,
-                                     prox=proximity_time,
-                                     fset=time.perf_counter() - start,
-                                     total=time.perf_counter() - total_start)
-            print('[ECF] tick' + ''.join(
-                f'  {name}={_last_tick_timings[name] * 1000:.2f}ms'
-                for name in ('adj', 'smooth', 'prox', 'cobuf', 'offgrp', 'preserve', 'fset', 'total')))
+            _last_tick_timings = dict(prepared.last_timings, prox=proximity_time, fset=time.perf_counter() - start, total=time.perf_counter() - total_start)
+            print(
+                "[ECF] tick"
+                + "".join(
+                    f"  {name}={_last_tick_timings[name] * 1000:.2f}ms" for name in ("adj", "smooth", "prox", "cobuf", "offgrp", "preserve", "fset", "total")
+                )
+            )
         if context.screen:
             for area in context.screen.areas:
-                if area.type == 'VIEW_3D':
+                if area.type == "VIEW_3D":
                     area.tag_redraw()
     except Exception as exc:
         import traceback
+
         state._efit_last_error = str(exc)
-        print(f'[ECF] preview update failed: {exc}')
+        print(f"[ECF] preview update failed: {exc}")
         traceback.print_exc()
     finally:
         state._efit_updating = False
 
 
-def _on_tab_change(self, context):
-    """Changing tabs does not change fit mode or the active preview."""
-    pass
-
-
 def _on_preview_prop_update(self, context):
-    """Refresh the active preview after a fit slider changes."""
     _efit_preview_update(context)
 
 
-def _sync_preview_modifiers(cloth, p, has_preserve, preserve_name):
-    """Match the live smoothing modifiers to the current property values."""
-    m_cs = cloth.modifiers.get(f'{state.EFIT_PREFIX}Smooth')
-    if p.smooth_iterations > 0:
-        if m_cs is None:
-            m_cs = cloth.modifiers.new(f'{state.EFIT_PREFIX}Smooth', 'CORRECTIVE_SMOOTH')
-            m_cs.smooth_type = 'SIMPLE'
-            m_cs.use_only_smooth = False
-            if has_preserve and preserve_name:
-                m_cs.vertex_group = preserve_name
-                m_cs.invert_vertex_group = True
-        m_cs.factor = p.smooth_factor
-        m_cs.iterations = p.smooth_iterations
-    elif m_cs is not None:
-        cloth.modifiers.remove(m_cs)
-    m_lap = cloth.modifiers.get(f'{state.EFIT_PREFIX}Laplacian')
-    if p.post_laplacian:
-        if m_lap is None:
-            m_lap = cloth.modifiers.new(f'{state.EFIT_PREFIX}Laplacian', 'LAPLACIANSMOOTH')
-            m_lap.lambda_border = 0.0
-            m_lap.use_volume_preserve = True
-            m_lap.use_normalized = True
-            if has_preserve and preserve_name:
-                m_lap.vertex_group = preserve_name
-                m_lap.invert_vertex_group = True
-        m_lap.lambda_factor = p.laplacian_factor
-        m_lap.iterations = p.laplacian_iterations
-    elif m_lap is not None:
-        cloth.modifiers.remove(m_lap)
-
-
 def _on_smooth_mod_update(self, context):
-    """Sync the live modifiers after a smoothing property changes."""
     live = fit_session.current(context)
     if live is None:
         return
     cloth, session = live
-    preserve_name = session.preserve_name
-    _sync_preview_modifiers(cloth, context.scene.efit_props, bool(preserve_name), preserve_name)
+    fit_session.sync_smoothing(cloth, context.scene.efit_props, session.preserve_name)
     if context.screen:
         for area in context.screen.areas:
-            if area.type == 'VIEW_3D':
+            if area.type == "VIEW_3D":
                 area.tag_redraw()
 
 
 def _on_offset_group_influence_update(self, context):
-    """Refresh the preview after an offset influence changes."""
     _efit_preview_update(context)
 
 
 def _on_offset_group_name_update(self, context):
-    """Refresh group membership and offset weights after a group name changes."""
     live = fit_session.current(context)
     if live is None:
         return
@@ -136,8 +91,7 @@ def _on_offset_group_name_update(self, context):
             if group.weight > 0.0:
                 membership.setdefault(group.group, {})[vertex.index] = group.weight
     prepared.vg_membership = membership
-    prepared.set_offset_weights(state._compute_offset_group_weights(
-        cloth, context.scene.efit_props.offset_groups, prepared.fitted_indices,
-        vg_membership=membership))
+    prepared.set_offset_weights(
+        state._compute_offset_group_weights(cloth, context.scene.efit_props.offset_groups, prepared.fitted_indices, vg_membership=membership)
+    )
     _efit_preview_update(context)
-

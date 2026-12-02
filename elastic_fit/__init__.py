@@ -70,23 +70,22 @@ from . import fit_session
 
 
 _PANEL_TOGGLES = (
-    'show_fit_settings',
-    'show_shape_preservation',
-    'show_preserve_group',
-    'show_proximity_falloff',
-    'show_displacement_smoothing',
-    'show_offset_fine_tuning',
-    'show_misc',
-    'show_armature_display',
-    'show_merge_armatures',
-    'show_mesh_split',
-    'show_mesh_join',
-    'show_advanced',
+    "show_fit_settings",
+    "show_shape_preservation",
+    "show_preserve_group",
+    "show_proximity_falloff",
+    "show_displacement_smoothing",
+    "show_offset_fine_tuning",
+    "show_misc",
+    "show_armature_display",
+    "show_merge_armatures",
+    "show_mesh_split",
+    "show_mesh_join",
+    "show_advanced",
 )
 
 
 def _collapse_all_panels():
-    """Collapse every show_* panel toggle for all scenes."""
     for scene in bpy.data.scenes:
         p = scene.efit_props
         for attr in _PANEL_TOGGLES:
@@ -95,7 +94,6 @@ def _collapse_all_panels():
 
 @bpy.app.handlers.persistent
 def _efit_session_cleanup_on_load(_):
-    """Retire in-memory state when loading a different file."""
     fit_session.retire()
     state._bvh_cache.clear()
     _collapse_all_panels()
@@ -149,16 +147,15 @@ def _efit_start_mcp_server():
     try:
         # The blender-mcp addon stores its server instance on bpy.types.
         # If the attribute does not exist the addon is not installed -- skip.
-        server = getattr(bpy.types, 'blendermcp_server', None)
+        server = getattr(bpy.types, "blendermcp_server", None)
         if server is None:
-            # Addon not installed or not yet registered -- create the instance.
             # BlenderMCPServer is defined in the blender-mcp addon module.
-            # Attempt to reach it via the registered operator's module.
             try:
                 import addon_utils
+
                 for mod in addon_utils.modules():
-                    if getattr(mod, 'bl_info', {}).get('name', '').lower().startswith('blender mcp'):
-                        BlenderMCPServer = getattr(mod, 'BlenderMCPServer', None)
+                    if getattr(mod, "bl_info", {}).get("name", "").lower().startswith("blender mcp"):
+                        BlenderMCPServer = getattr(mod, "BlenderMCPServer", None)
                         if BlenderMCPServer:
                             bpy.types.blendermcp_server = BlenderMCPServer(port=9876)
                             server = bpy.types.blendermcp_server
@@ -167,18 +164,16 @@ def _efit_start_mcp_server():
                 pass
 
         if server is None:
-            # blender-mcp not available -- nothing to start.
             return None
 
         if not server.running:
             server.start()
             # Mirror the scene flag the blender-mcp UI panel reads.
             for scene in bpy.data.scenes:
-                if hasattr(scene, 'blendermcp_server_running'):
+                if hasattr(scene, "blendermcp_server_running"):
                     scene.blendermcp_server_running = True
 
     except Exception as e:
-        # Never let this crash Blender -- it is best-effort.
         print(f"[ECF] MCP server auto-start skipped: {e}")
 
     return None  # do not reschedule
@@ -190,16 +185,11 @@ _MIN_BLENDER = (3, 2, 0)
 def register():
     if bpy.app.version < _MIN_BLENDER:
         ver = ".".join(str(x) for x in _MIN_BLENDER)
-        raise RuntimeError(
-            f".Staples. Elastic Clothing Fit requires Blender {ver} or later "
-            f"(running {bpy.app.version_string}). Please upgrade Blender."
-        )
-    # Propagate the authoritative version from bl_info into _meta so that
-    # panels.py can read it without a circular import.
+        raise RuntimeError(f".Staples. Elastic Clothing Fit requires Blender {ver} or later (running {bpy.app.version_string}). Please upgrade Blender.")
     from . import _meta
-    _meta.ADDON_VERSION = tuple(bl_info['version'])
 
-    # Load pykdtree from the bundled wheel (installed on first launch, zero user action needed).
+    _meta.ADDON_VERSION = tuple(bl_info["version"])
+
     deps.attempt_import()
 
     for c in _classes:
@@ -211,21 +201,22 @@ def register():
     bpy.app.handlers.redo_post.append(_efit_retire_preview_after_undo)
 
     from .preview import (
-        _on_tab_change, _on_preview_prop_update, _on_smooth_mod_update,
-        _on_offset_group_influence_update, _on_offset_group_name_update,
+        _on_preview_prop_update,
+        _on_smooth_mod_update,
+        _on_offset_group_influence_update,
+        _on_offset_group_name_update,
     )
-    state.register_handler('tab_change',                        _on_tab_change)
-    state.register_handler('preview_prop_update',               _on_preview_prop_update)
-    state.register_handler('smooth_mod_update',                 _on_smooth_mod_update)
-    state.register_handler('offset_group_influence_update',     _on_offset_group_influence_update)
-    state.register_handler('offset_group_name_update',          _on_offset_group_name_update)
+
+    state.register_handler("preview_prop_update", _on_preview_prop_update)
+    state.register_handler("smooth_mod_update", _on_smooth_mod_update)
+    state.register_handler("offset_group_influence_update", _on_offset_group_influence_update)
+    state.register_handler("offset_group_name_update", _on_offset_group_name_update)
 
     updater.activate()
     updater.check_for_update()
 
-    # Prime the nightly content cache so panels.py _draw_update_tab does not
-    # open the file on every draw call.
     from . import panels as _panels
+
     _panels._refresh_nightly_content()
 
     # Start the blender-mcp socket server after a short delay so the session
@@ -236,8 +227,7 @@ def register():
 def unregister():
     updater.shutdown()
     state._bvh_cache.clear()
-    for name in ('tab_change', 'preview_prop_update', 'smooth_mod_update',
-                 'offset_group_influence_update', 'offset_group_name_update'):
+    for name in ("preview_prop_update", "smooth_mod_update", "offset_group_influence_update", "offset_group_name_update"):
         state.unregister_handler(name)
     if _efit_session_cleanup_on_load in bpy.app.handlers.load_post:
         bpy.app.handlers.load_post.remove(_efit_session_cleanup_on_load)

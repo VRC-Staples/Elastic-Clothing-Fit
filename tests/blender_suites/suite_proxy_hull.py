@@ -1,9 +1,6 @@
-# suite_proxy_hull.py
 # Run via: blender --background --python tests/blender_suites/suite_proxy_hull.py -- --blend-root <repo_root>
-#
 # REQUIRES: elastic_fit addon installed and enabled.
 #           tests/ECF_Test.blend with Body and Outfit objects.
-#
 # Exit codes:
 #   0 — all assertions passed
 #   1 — one or more [FAIL] lines were printed
@@ -21,8 +18,7 @@ from _programmatic_geometry import (
     make_icosphere,
 )
 
-# ---- parse CLI args ----
-_argv = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
+_argv = sys.argv[sys.argv.index("--") + 1 :] if "--" in sys.argv else []
 _blend_root = None
 _programmatic = False
 _i = 0
@@ -44,11 +40,9 @@ BLEND_PATH = os.path.join(_blend_root, "tests", "ECF_Test.blend") if _blend_root
 BODY_NAME = "Body"
 CLOTHING_NAME = "Outfit"
 
-# ---- failure counter ----
 _failed = 0
 
 
-# ---- test helpers ----
 def _assert_true(condition, label):
     global _failed
     status = "PASS" if condition else "FAIL"
@@ -69,7 +63,6 @@ def _assert_equal(actual, expected, label):
     return ok
 
 
-# ---- import bpy (Blender's Python API) ----
 import bpy
 import mathutils
 import elastic_fit.pipeline as pipeline
@@ -77,12 +70,9 @@ from elastic_fit import fit_session
 
 
 def _setup_scene_for_fit():
-    """Create/reset test geometry and bind efit mesh pickers for one fit pass."""
     if _programmatic:
         clear_programmatic_objects()
         body = make_concave_body("ECF_Body")
-        # Radius 1.2 intentionally increases contact with concave regions so
-        # STEP 4 produces measurable hull/no-hull divergence.
         cloth = make_icosphere("ECF_Clothing", radius=1.2)
         print("[INFO] programmatic geometry: concave body + sphere clothing")
     else:
@@ -134,24 +124,16 @@ def _assert_clean_failure(stage):
     _assert_equal(_scene_ids(), previous_ids, f"{stage} failure leaves no temporary object or mesh")
     _assert_true(_mesh_coordinates(body) == original_body, f"{stage} failure leaves body unchanged")
     _assert_true(_mesh_coordinates(cloth) == original_cloth, f"{stage} failure leaves cloth unchanged")
-    _assert_equal(tuple(mod.name for mod in cloth.modifiers), original_modifiers,
-                  f"{stage} failure adds no modifiers")
+    _assert_equal(tuple(mod.name for mod in cloth.modifiers), original_modifiers, f"{stage} failure adds no modifiers")
     _assert_true("_efit_originals" not in cloth, f"{stage} failure publishes no saved originals")
 
 
-# ============================================================
-# STEP 1: Property exists with correct default
-# ============================================================
 print("\n=== STEP 1: use_proxy_hull property default ===")
 p = bpy.context.scene.efit_props
 _assert_true(hasattr(p, "use_proxy_hull"), "use_proxy_hull property exists")
 _assert_equal(p.use_proxy_hull, False, "use_proxy_hull defaults to False")
 print("\n=== STEP 1 COMPLETE ===")
 
-# ============================================================
-# STEP 2: Hull disabled -- fit produces same result as baseline
-#         (toggle=False must not change pipeline behaviour)
-# ============================================================
 print("\n=== STEP 2: hull=False fit runs without error ===")
 _body, cloth, _win, _area, _region = _setup_scene_for_fit()
 p = bpy.context.scene.efit_props
@@ -166,16 +148,12 @@ _assert_true(bpy.ops.efit.preview_cancel.poll(), "preview can be cancelled after
 
 _assert_equal(_scene_ids(), previous_ids, "hull=False leaves no temporary object or mesh")
 
-# Cancel preview so the clothing is restored before the hull test.
 with bpy.context.temp_override(window=_win, area=_area, region=_region):
     bpy.ops.efit.preview_cancel()
 
 _assert_true(not bpy.ops.efit.preview_cancel.poll(), "preview closes after cancel")
 print("\n=== STEP 2 COMPLETE ===")
 
-# ============================================================
-# STEP 3: Hull enabled -- fit runs without error, no hull leaks
-# ============================================================
 print("\n=== STEP 3: hull=True fit runs, no hull leaks ===")
 _body, cloth, _win, _area, _region = _setup_scene_for_fit()
 p = bpy.context.scene.efit_props
@@ -190,7 +168,6 @@ _assert_true(bpy.ops.efit.preview_cancel.poll(), "preview can be cancelled after
 
 _assert_equal(_scene_ids(), previous_ids, "hull=True leaves no temporary object or mesh")
 
-# Fitted vertices must have actually moved from their original positions.
 _, live = fit_session.current(bpy.context)
 prepared = live.prepared
 originals = prepared.originals
@@ -205,23 +182,16 @@ for vi in fitted:
 
 _assert_true(moved > 0, f"at least one fitted vertex moved with hull=True ({moved} moved)")
 
-# Apply and confirm hull still absent after apply.
 with bpy.context.temp_override(window=_win, area=_area, region=_region):
     bpy.ops.efit.preview_apply()
 hull_after_apply = [o for o in bpy.data.objects if "HullProxy" in o.name]
 _assert_equal(len(hull_after_apply), 0, "no EFit_HullProxy after apply")
 
-# Reset.
 p.use_proxy_hull = False
 print("\n=== STEP 3 COMPLETE ===")
 
-# ============================================================
-# STEP 4: Hull produces different vertex positions than no-hull
-#         (verifies the hull actually changes the shrinkwrap target)
-# ============================================================
 print("\n=== STEP 4: hull produces different positions than no-hull ===")
 
-# Fit WITHOUT hull and record applied positions.
 _body, cloth, _win, _area, _region = _setup_scene_for_fit()
 p = bpy.context.scene.efit_props
 p.use_proxy_hull = False
@@ -231,7 +201,6 @@ no_hull_positions = [v.co.copy() for v in cloth.data.vertices]
 with bpy.context.temp_override(window=_win, area=_area, region=_region):
     bpy.ops.efit.preview_cancel()
 
-# Fit WITH hull and record applied positions.
 _body, cloth, _win, _area, _region = _setup_scene_for_fit()
 p = bpy.context.scene.efit_props
 p.use_proxy_hull = True
@@ -241,17 +210,8 @@ hull_positions = [v.co.copy() for v in cloth.data.vertices]
 with bpy.context.temp_override(window=_win, area=_area, region=_region):
     bpy.ops.efit.preview_cancel()
 
-# At least some vertices must differ between the two fits.
-# On a body with concave regions the hull fills those areas, so the
-# shrinkwrap displaces clothing vertices differently.
-differing = sum(
-    1 for a, b in zip(no_hull_positions, hull_positions)
-    if (a - b).length > 1e-5
-)
-_assert_true(
-    differing > 0,
-    f"hull=True produces different vertex positions than hull=False ({differing} vertices differ)"
-)
+differing = sum(1 for a, b in zip(no_hull_positions, hull_positions) if (a - b).length > 1e-5)
+_assert_true(differing > 0, f"hull=True produces different vertex positions than hull=False ({differing} vertices differ)")
 print(f"  differing_verts: {differing}")
 print(f"  {differing}/{len(hull_positions)} vertices differ between hull and no-hull fits")
 
@@ -278,8 +238,7 @@ if _programmatic:
         with bpy.context.temp_override(window=_win, area=_area, region=_region):
             result = bpy.ops.efit.fit()
     _assert_equal(result, {"FINISHED"}, "unavailable hull still produces a fit")
-    _assert_true(_mesh_coordinates(cloth) == tuple(tuple(co) for co in no_hull_positions),
-                 "hull fallback fits against the real body")
+    _assert_true(_mesh_coordinates(cloth) == tuple(tuple(co) for co in no_hull_positions), "hull fallback fits against the real body")
     _assert_equal(_scene_ids(), previous_ids, "hull fallback leaves no temporary object or mesh")
     _assert_true(_mesh_coordinates(body) == original_body, "hull fallback leaves body unchanged")
     with bpy.context.temp_override(window=_win, area=_area, region=_region):
@@ -301,17 +260,12 @@ if _programmatic:
         hull_bmeshes.append(bm)
         raise RuntimeError("injected convex hull failure")
 
-    hull_bmesh = SimpleNamespace(
-        new=pipeline.bmesh.new, ops=SimpleNamespace(convex_hull=fail_convex_hull))
+    hull_bmesh = SimpleNamespace(new=pipeline.bmesh.new, ops=SimpleNamespace(convex_hull=fail_convex_hull))
     with patch.object(pipeline, "bmesh", hull_bmesh):
         _assert_clean_failure("convex hull")
-    _assert_equal([bm.is_valid for bm in hull_bmeshes], [False],
-                  "convex hull failure frees its bmesh")
+    _assert_equal([bm.is_valid for bm in hull_bmeshes], [False], "convex hull failure frees its bmesh")
 
 print("\n=== ALL PROXY HULL TESTS COMPLETE ===")
 
-# ============================================================
-# Exit
-# ============================================================
 print(f"\n=== PROXY HULL SUITE {'PASSED' if _failed == 0 else 'FAILED'} ({_failed} failure(s)) ===")
 sys.exit(0 if _failed == 0 else 1)

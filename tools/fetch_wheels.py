@@ -19,6 +19,7 @@ Supported platforms (Blender 3.2 – 5.x range):
     macOS Apple Silicon (macosx_14_0_arm64)
     Linux x86_64 (manylinux2014_x86_64)
 """
+
 import argparse
 import json
 import pathlib
@@ -27,7 +28,6 @@ import urllib.request
 _ROOT = pathlib.Path(__file__).parent.parent
 _WHEELS_DIR = _ROOT / "elastic_fit" / "wheels"
 
-# Platform tag substrings to match against wheel filenames.
 _PLATFORM_TAGS = [
     "win_amd64",
     "macosx_13_0_x86_64",
@@ -35,12 +35,10 @@ _PLATFORM_TAGS = [
     "manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64",
 ]
 
-# CPython ABI tags to include.
 _PY_TAGS = ["cp310", "cp311"]
 
 
 def _fetch_pypi_meta(package: str, version: str | None) -> tuple[str, list[dict]]:
-    """Return (resolved_version, list_of_file_info_dicts) from PyPI."""
     if version:
         url = f"https://pypi.org/pypi/{package}/{version}/json"
     else:
@@ -53,11 +51,7 @@ def _fetch_pypi_meta(package: str, version: str | None) -> tuple[str, list[dict]
 
 
 def _matches(filename: str) -> bool:
-    """Return True if the wheel filename matches our target py + platform tags."""
-    return (
-        any(pt in filename for pt in _PY_TAGS)
-        and any(pl in filename for pl in _PLATFORM_TAGS)
-    )
+    return any(pt in filename for pt in _PY_TAGS) and any(pl in filename for pl in _PLATFORM_TAGS)
 
 
 def main() -> None:
@@ -71,7 +65,6 @@ def main() -> None:
     print(f"pykdtree version: {version}")
     print()
 
-    # Remove any previously downloaded wheels for a different version.
     for old in _WHEELS_DIR.glob("pykdtree-*.whl"):
         if not old.name.startswith(f"pykdtree-{version}-"):
             print(f"  removing stale: {old.name}")
