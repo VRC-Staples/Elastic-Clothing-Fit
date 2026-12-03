@@ -1,19 +1,18 @@
 #!/usr/bin/env python3
 """
-fetch_wheels.py — download pykdtree wheels for all supported platforms.
+Fetch the pykdtree wheels bundled with Elastic Clothing Fit.
 
 Run this when bumping the pykdtree version, then commit the updated .whl files.
 
 Usage:
     python tools/fetch_wheels.py [--version X.Y.Z]
 
-The downloaded wheels land in elastic_fit/wheels/ and are committed to git so
-the release zip always includes them.  No internet access is needed at build
-time or at user install time — the addon installs the matching wheel silently
-on first launch.
+The download directory is elastic_fit/wheels/. Commit the wheels so the
+release ZIP includes them. The add-on can install a matching bundled wheel
+without fetching it. It uses mathutils.KDTree when pykdtree is unavailable.
 
-Supported platforms (Blender 3.2 – 5.x range):
-    Python 3.10 (Blender 3.2-3.6) and 3.11 (Blender 4.0+)
+Wheel targets:
+    CPython 3.10 and 3.11
     Windows x86_64 (win_amd64)
     macOS Intel (macosx_13_0_x86_64)
     macOS Apple Silicon (macosx_14_0_arm64)

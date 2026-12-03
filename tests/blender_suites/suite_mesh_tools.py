@@ -32,6 +32,15 @@ def _assert_equal(actual, expected, label):
 
 import bpy
 
+
+def _scene_meshes():
+    return {obj for obj in bpy.context.scene.objects if obj.type == "MESH"}
+
+
+def _coordinates(mesh, indices):
+    return frozenset(tuple(mesh.vertices[index].co) for index in indices)
+
+
 print("\n=== STEP 1: mesh tools properties exist with correct defaults ===")
 
 p = bpy.context.scene.efit_props
@@ -104,7 +113,7 @@ for o in bpy.context.view_layer.objects:
 obj.select_set(True)
 bpy.context.view_layer.objects.active = obj
 
-count_before = len([o for o in bpy.context.scene.objects if o.type == "MESH"])
+before = _scene_meshes()
 
 p = bpy.context.scene.efit_props
 p.mesh_split_mode = "BY_MATERIAL"
@@ -112,8 +121,18 @@ p.mesh_split_mode = "BY_MATERIAL"
 result = bpy.ops.efit.mesh_split()
 _assert_equal(result, {"FINISHED"}, "efit.mesh_split returned FINISHED")
 
-count_after = len([o for o in bpy.context.scene.objects if o.type == "MESH"])
-_assert_equal(count_after, count_before + 1, f"scene has one more mesh object after material split (before={count_before}, after={count_after})")
+outputs = (_scene_meshes() - before) | {obj}
+expected_faces = {
+    (mat_a, frozenset({(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0)})),
+    (mat_b, frozenset({(1, 0, 0), (2, 0, 0), (2, 1, 0), (1, 1, 0)})),
+}
+if _assert_equal(sorted(len(output.data.polygons) for output in outputs), [1, 1], "material split puts one quad in each output"):
+    faces = set()
+    for output in outputs:
+        mesh = output.data
+        face = mesh.polygons[0]
+        faces.add((mesh.materials[face.material_index], _coordinates(mesh, face.vertices)))
+    _assert_equal(faces, expected_faces, "each material quad keeps its geometry and material")
 
 for o in list(bpy.context.scene.objects):
     if o.name.startswith("ECF_Split_Mat"):
@@ -131,21 +150,21 @@ print("\n=== STEP 4: split by vertex group ===")
 
 mesh_data = bpy.data.meshes.new("ECF_Split_VGData")
 mesh_data.from_pydata(
-    [(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0)],
+    [(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0), (2, 0, 0), (2, 1, 0)],
     [],
-    [(0, 1, 2, 3)],
+    [(0, 1, 2, 3), (1, 4, 5, 2)],
 )
 obj = bpy.data.objects.new("ECF_Split_VGObj", mesh_data)
 bpy.context.scene.collection.objects.link(obj)
 vg = obj.vertex_groups.new(name="ECF_TestGroup")
-vg.add([0, 3], 1.0, "ADD")
+vg.add([0, 1, 2, 3], 1.0, "ADD")
 
 for o in bpy.context.view_layer.objects:
     o.select_set(False)
 obj.select_set(True)
 bpy.context.view_layer.objects.active = obj
 
-count_before = len([o for o in bpy.context.scene.objects if o.type == "MESH"])
+before = _scene_meshes()
 
 p = bpy.context.scene.efit_props
 p.mesh_split_mode = "BY_VERTEX_GROUP"
@@ -154,8 +173,22 @@ p.mesh_split_group = "ECF_TestGroup"
 result = bpy.ops.efit.mesh_split()
 _assert_equal(result, {"FINISHED"}, "efit.mesh_split returned FINISHED")
 
-count_after = len([o for o in bpy.context.scene.objects if o.type == "MESH"])
-_assert_equal(count_after, count_before + 1, f"scene has one more object after vertex group split (before={count_before}, after={count_after})")
+outputs = _scene_meshes() - before
+if _assert_equal(len(outputs), 1, "vertex-group split creates one output"):
+    (separated,) = outputs
+    mesh = separated.data
+    if _assert_equal(len(mesh.polygons), 1, "the group output has one face"):
+        _assert_equal(
+            _coordinates(mesh, mesh.polygons[0].vertices),
+            frozenset({(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0)}),
+            "the group output contains the selected quad",
+        )
+if _assert_equal(len(obj.data.polygons), 1, "the original mesh retains one face"):
+    _assert_equal(
+        _coordinates(obj.data, obj.data.polygons[0].vertices),
+        frozenset({(1, 0, 0), (2, 0, 0), (2, 1, 0), (1, 1, 0)}),
+        "the original retains the other quad and its shared edge",
+    )
 
 p.mesh_split_group = ""
 poll_result = bpy.ops.efit.mesh_split.poll()

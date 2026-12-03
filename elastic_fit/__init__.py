@@ -95,7 +95,6 @@ def _collapse_all_panels():
 @bpy.app.handlers.persistent
 def _efit_session_cleanup_on_load(_):
     fit_session.retire()
-    state._bvh_cache.clear()
     _collapse_all_panels()
 
 
@@ -136,20 +135,14 @@ _classes = (
 
 
 def _efit_start_mcp_server():
-    """Deferred callback: start the blender-mcp socket server if not already running.
+    """Start the optional Blender MCP server once after add-on registration.
 
-    Called via bpy.app.timers shortly after addon registration so the Blender
-    session is fully initialised before we touch the server object. Silently
-    skips if the blender-mcp addon is not installed.
-
-    Returns None to tell the timer system not to reschedule.
+    Reuse the shared server or look for a compatible module. If neither is
+    available, do nothing. Returning None removes the timer.
     """
     try:
-        # The blender-mcp addon stores its server instance on bpy.types.
-        # If the attribute does not exist the addon is not installed -- skip.
         server = getattr(bpy.types, "blendermcp_server", None)
         if server is None:
-            # BlenderMCPServer is defined in the blender-mcp addon module.
             try:
                 import addon_utils
 
@@ -168,7 +161,6 @@ def _efit_start_mcp_server():
 
         if not server.running:
             server.start()
-            # Mirror the scene flag the blender-mcp UI panel reads.
             for scene in bpy.data.scenes:
                 if hasattr(scene, "blendermcp_server_running"):
                     scene.blendermcp_server_running = True
@@ -176,7 +168,7 @@ def _efit_start_mcp_server():
     except Exception as e:
         print(f"[ECF] MCP server auto-start skipped: {e}")
 
-    return None  # do not reschedule
+    return None
 
 
 _MIN_BLENDER = (3, 2, 0)
@@ -219,14 +211,11 @@ def register():
 
     _panels._refresh_nightly_content()
 
-    # Start the blender-mcp socket server after a short delay so the session
-    # is fully ready. 0.5 s is enough for Blender's startup sequence to finish.
     bpy.app.timers.register(_efit_start_mcp_server, first_interval=0.5)
 
 
 def unregister():
     updater.shutdown()
-    state._bvh_cache.clear()
     for name in ("preview_prop_update", "smooth_mod_update", "offset_group_influence_update", "offset_group_name_update"):
         state.unregister_handler(name)
     if _efit_session_cleanup_on_load in bpy.app.handlers.load_post:

@@ -8,6 +8,7 @@ from . import fit_session
 from . import updater
 from .state import _has_blockers_cached, PANEL_CATEGORY
 from .properties import _resolve_vg_name
+from .preview_smoothing import SmoothingOwnershipError
 
 _nightly_path = pathlib.Path(__file__).parent / "_nightly.txt"
 
@@ -19,16 +20,10 @@ _cached_developer_mode: bool = False
 
 
 def _refresh_nightly_content() -> None:
-    """Re-read _nightly.txt and update the module-level cache.
+    """Cache the installed nightly marker, or None if it cannot be read.
 
-    Called once at addon registration (via __init__.register()) and again
-    whenever a download completes (via updater._download_thread).
-    Safe to call from any thread — the GIL makes the single-name rebind atomic.
-
-    Observability: After this function runs, ``panels._nightly_content`` holds
-    the current file contents (or None).  Inspect it in a Python REPL or
-    Blender's Python console to confirm the cache is populated:
-        from elastic_fit import panels; print(panels._nightly_content)
+    The read and assignment are not synchronized. The last refresh to assign
+    its result wins, even if it read the file before another refresh.
     """
     global _nightly_content
     try:
@@ -93,12 +88,13 @@ def _draw_blocker_warnings(layout, p):
     warn_box.operator("efit.clear_blockers", icon="TRASH")
 
 
-def _draw_action_buttons(layout, p, in_preview):
+def _draw_action_buttons(layout, p, in_preview, *, smoothing_conflict=False):
     layout.separator()
     if in_preview:
         box = layout.box()
         box.label(text="Preview Active", icon="HIDE_OFF")
-        box.label(text="Adjust sliders to see changes live.")
+        if not smoothing_conflict:
+            box.label(text="Adjust sliders to see changes live.")
         row = box.row(align=True)
         row.scale_y = 1.5
         row.operator("efit.preview_apply", icon="CHECKMARK", text="Apply")
@@ -412,23 +408,27 @@ def _draw_exclusive_mode_warning(layout):
     warn.label(text="will be moved by the fit.")
 
 
-def _full_tab(layout, p, in_preview):
-    _draw_mesh_pickers(layout, p, in_preview)
-    _draw_blocker_warnings(layout, p)
+def _full_tab(layout, p, in_preview, *, smoothing_conflict=False):
+    setup = layout.column()
+    setup.enabled = not smoothing_conflict
+    _draw_mesh_pickers(setup, p, in_preview)
+    _draw_blocker_warnings(setup, p)
 
-    layout.separator()
-    row = layout.row(align=True)
+    setup.separator()
+    row = setup.row(align=True)
     row.enabled = not in_preview
     row.prop(p, "use_exclusive_mode", toggle=True, icon="GROUP_VERTEX")
 
     is_exclusive = p.fit_mode == "EXCLUSIVE"
 
     if is_exclusive:
-        _draw_exclusive_mode_warning(layout)
-        _draw_exclusive_groups(layout, p, in_preview)
+        _draw_exclusive_mode_warning(setup)
+        _draw_exclusive_groups(setup, p, in_preview)
 
-    _draw_action_buttons(layout, p, in_preview)
+    _draw_action_buttons(layout, p, in_preview, smoothing_conflict=smoothing_conflict)
 
+    layout = layout.column()
+    layout.enabled = not smoothing_conflict
     layout.separator()
 
     _section(layout, p, "show_fit_settings", _draw_fit_settings, p, in_preview)
@@ -455,15 +455,29 @@ class SVRC_PT_elastic_fit(Panel):
     def draw(self, context):
         layout = self.layout
         p = context.scene.efit_props
-        in_preview = fit_session.current(context) is not None
+        live = fit_session.current(context)
+        in_preview = live is not None
+        smoothing_conflict = False
 
-        if in_preview:
-            alert_row = layout.row()
-            alert_row.alert = True
-            alert_row.label(
-                text="Preview Mode — Adjust sliders, then Apply or Cancel",
-                icon="HIDE_OFF",
-            )
+        if live is not None:
+            cloth, preview = live
+            try:
+                preview.smoothing.resolve(cloth)
+            except SmoothingOwnershipError:
+                smoothing_conflict = True
+                box = layout.box()
+                box.alert = True
+                box.label(text="Preview smoothing changed.", icon="ERROR")
+                box.label(text="If renamed, free and restore its name.")
+                box.label(text="If lost, undo back to before Fit.")
+                box.label(text="Apply or Cancel shows the expected name.")
+            else:
+                alert_row = layout.row()
+                alert_row.alert = True
+                alert_row.label(
+                    text="Preview Mode — Adjust sliders, then Apply or Cancel",
+                    icon="HIDE_OFF",
+                )
 
         row = layout.row(align=True)
         row.enabled = not in_preview
@@ -472,7 +486,7 @@ class SVRC_PT_elastic_fit(Panel):
         layout.separator()
 
         if p.ui_tab == "FULL":
-            _full_tab(layout, p, in_preview)
+            _full_tab(layout, p, in_preview, smoothing_conflict=smoothing_conflict)
         elif p.ui_tab == "TOOLS":
             _tools_tab(layout, p)
         elif p.ui_tab == "UPDATE":

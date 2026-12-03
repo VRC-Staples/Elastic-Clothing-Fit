@@ -6,6 +6,7 @@ from . import fit_session, updater
 from .state import EFIT_PREFIX, _has_blockers
 from .properties import _resolve_vg_name
 from .preview import _efit_preview_update
+from .preview_smoothing import SmoothingOwnershipError
 
 
 class EFIT_OT_fit(Operator):
@@ -31,9 +32,6 @@ class EFIT_OT_fit(Operator):
         p = context.scene.efit_props
         cloth = p.clothing_obj
         body = p.body_obj
-
-        p.show_advanced = True
-        p.show_fit_settings = True
 
         if not cloth or cloth.type != "MESH":
             self.report({"ERROR"}, "Select a valid clothing mesh.")
@@ -72,6 +70,8 @@ class EFIT_OT_fit(Operator):
         except Exception as exc:
             self.report({"ERROR"}, f"Could not prepare fit: {exc}")
             return {"CANCELLED"}
+        p.show_advanced = True
+        p.show_fit_settings = True
         for warning in preparation.warnings:
             self.report({"WARNING"}, warning)
 
@@ -94,7 +94,12 @@ class EFIT_OT_preview_apply(Operator):
         return fit_session.current(context) is not None
 
     def execute(self, context):
-        if not fit_session.apply(context):
+        try:
+            applied = fit_session.apply(context)
+        except (SmoothingOwnershipError, fit_session.PreviewBakeError) as exc:
+            self.report({"WARNING"}, str(exc))
+            return {"CANCELLED"}
+        if not applied:
             self.report({"WARNING"}, "No preview to apply.")
             return {"CANCELLED"}
         self.report({"INFO"}, "Fit applied.")
@@ -114,7 +119,12 @@ class EFIT_OT_preview_cancel(Operator):
         return fit_session.current(context) is not None
 
     def execute(self, context):
-        if not fit_session.cancel(context):
+        try:
+            cancelled = fit_session.cancel(context)
+        except SmoothingOwnershipError as exc:
+            self.report({"WARNING"}, str(exc))
+            return {"CANCELLED"}
+        if not cancelled:
             self.report({"WARNING"}, "No preview to cancel.")
             return {"CANCELLED"}
         self.report({"INFO"}, "Fit cancelled. Clothing restored.")

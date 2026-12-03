@@ -1,8 +1,16 @@
 import time
 
 from . import deps, fit_session, state
+from .preview_smoothing import SmoothingOwnershipError
 
 _last_tick_timings: "dict | None" = None
+
+
+def _report_smoothing_conflict(exc: SmoothingOwnershipError) -> None:
+    message = str(exc)
+    if state._efit_last_error != message:
+        state._efit_last_error = message
+        print(f"[ECF] {message}")
 
 
 def _efit_preview_update(context):
@@ -24,6 +32,7 @@ def _efit_preview_update(context):
             total_start = time.perf_counter()
         p = context.scene.efit_props
         cloth, session = live
+        session.smoothing.resolve(cloth)
         prepared = session.prepared
         if developer_mode:
             start = time.perf_counter()
@@ -47,6 +56,8 @@ def _efit_preview_update(context):
             for area in context.screen.areas:
                 if area.type == "VIEW_3D":
                     area.tag_redraw()
+    except SmoothingOwnershipError as exc:
+        _report_smoothing_conflict(exc)
     except Exception as exc:
         import traceback
 
@@ -66,7 +77,10 @@ def _on_smooth_mod_update(self, context):
     if live is None:
         return
     cloth, session = live
-    fit_session.sync_smoothing(cloth, context.scene.efit_props, session.preserve_name)
+    try:
+        session.smoothing.sync(cloth, context.scene.efit_props)
+    except SmoothingOwnershipError as exc:
+        _report_smoothing_conflict(exc)
     if context.screen:
         for area in context.screen.areas:
             if area.type == "VIEW_3D":
@@ -82,6 +96,11 @@ def _on_offset_group_name_update(self, context):
     if live is None:
         return
     cloth, session = live
+    try:
+        session.smoothing.resolve(cloth)
+    except SmoothingOwnershipError as exc:
+        _report_smoothing_conflict(exc)
+        return
     prepared = session.prepared
     membership = {}
     for vertex in cloth.data.vertices:

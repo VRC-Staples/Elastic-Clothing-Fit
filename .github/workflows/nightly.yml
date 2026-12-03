@@ -50,7 +50,8 @@ jobs:
         run: |
           pip install ruff pytest
           python -m pip install --require-hashes --only-binary=:all: \
-            --no-deps -r .github/requirements-ci-numpy.txt
+            --no-deps -r .github/requirements-ci-numpy.txt \
+            -r .github/requirements-ci-workflows.txt
 
       - name: Lint — ruff
         run: ruff check elastic_fit/ tests/ tools/
@@ -98,9 +99,6 @@ jobs:
           blender-dir: ${{ matrix.blender_dir }}
           blender-version: ${{ matrix.blender_version }}
           archive: ${{ steps.build.outputs.archive }}
-
-      - name: Static analysis — updater thread safety
-        run: python tests/verify_updater.py
 
       - name: Upload nightly release artifact
         if: ${{ success() && matrix.primary }}

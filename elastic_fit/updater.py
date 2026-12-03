@@ -15,15 +15,7 @@ from typing import TypedDict
 
 import bpy
 
-
-@dataclass(frozen=True)
-class _Release:
-    tag: str = ""
-    version: tuple | None = None
-    url: str = ""
-    expected_sha256: str | None = None
-    blender_min: tuple | None = None
-    blender_blocked: bool = False
+from ._release import _Release, _ReleaseError, _interpret_release
 
 
 @dataclass(frozen=True)
@@ -236,11 +228,7 @@ def _get_current_version():
 
 
 def _schedule_redraw():
-    """Tag all VIEW_3D areas for redraw from a background thread.
-
-    Uses bpy.app.timers so the actual tag_redraw() call runs on the
-    main thread (Blender's UI is not thread-safe).
-    """
+    """Schedule 3D View redraws on Blender's main thread."""
 
     def _do_redraw():
         for window in bpy.context.window_manager.windows:
@@ -255,18 +243,7 @@ def _schedule_redraw():
         print(f"[ECF] redraw schedule failed: {exc}")
 
 
-def _parse_version(tag):
-    tag = tag.lstrip("vV").strip()
-    parts = tag.split(".")
-    try:
-        return tuple(int(p) for p in parts)
-    except (ValueError, AttributeError):
-        return None
-
-
-# Capture the installed version once at import time on the main thread.
-# Background threads cannot reliably query sys.modules or bpy.context, so
-# we resolve the version here where the module environment is fully loaded.
+# Read the installed version once so discovery workers use a fixed baseline.
 def _read_installed_version():
     pkg = sys.modules.get(__package__)
     if pkg and hasattr(pkg, "bl_info"):
@@ -297,10 +274,6 @@ _VALID_DOWNLOAD_DOMAINS = (
     "https://github-releases.githubusercontent.com/",
 )
 
-_NIGHTLY_RE = re.compile(r"v(\d+)\.(\d+)\.(\d+)-nightly-(\d{8,12})\.zip$")
-
-_SHA256_RE = re.compile(r"\bSHA256:\s*([0-9a-fA-F]{64})\b")
-
 #   - Literal 'nightly': the static GitHub release tag used by the nightly
 #     channel.  The nightly release is always published under this fixed tag
 #     and fetched via NIGHTLY_URL (/releases/tags/nightly).  Without this
@@ -316,15 +289,6 @@ def _installed_channel():
     return "nightly" if os.path.exists(_NIGHTLY_MARKER) else "stable"
 
 
-def _parse_nightly_asset(assets):
-    for asset in assets:
-        m = _NIGHTLY_RE.search(asset.get("name", ""))
-        if m:
-            ver = (int(m.group(1)), int(m.group(2)), int(m.group(3)))
-            return ver, asset["browser_download_url"], m.group(4)
-    return None, None, ""
-
-
 def _installed_nightly_ts():
     try:
         with open(_NIGHTLY_MARKER, "r", encoding="utf-8") as fh:
@@ -333,22 +297,11 @@ def _installed_nightly_ts():
         return ""
 
 
-def _parse_blender_min(body):
-    if not body:
-        return None
-    m = re.search(r"BLENDER_MIN=(\d+)\.(\d+)\.(\d+)", body)
-    if m:
-        return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
-    return None
-
-
 def _validate_dev_url(url):
-    """Validate dev_update_url against a localhost-only allowlist.
+    """Require HTTP or HTTPS and an allowed development hostname.
 
-    Only http/https scheme is accepted, and the host must be localhost,
-    127.0.0.1, or a *.local mDNS hostname — never a public internet address.
-
-    Raises ValueError with a descriptive message on any mismatch.
+    Accept localhost, 127.0.0.1, or a hostname ending in .local. This check
+    does not resolve the hostname.
     """
     from urllib.parse import urlparse
 
@@ -361,12 +314,7 @@ def _validate_dev_url(url):
 
 
 class _AllowlistRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Reject HTTP redirects that point outside _VALID_DOWNLOAD_DOMAINS.
-
-    GitHub's CDN (objects.githubusercontent.com, github-releases.githubusercontent.com)
-    is the only expected redirect target.  Any other domain indicates a potential
-    redirect attack and should fail loudly rather than silently following.
-    """
+    """Reject redirects that do not match a configured download URL prefix."""
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         if not any(newurl.startswith(d) for d in _VALID_DOWNLOAD_DOMAINS):
@@ -391,13 +339,10 @@ def _urlopen_with_retry(req_or_opener, req=None, timeout=10, max_retries=3, *, c
 
 
 def check_for_update():
-    """Spawn a background thread that queries the GitHub releases API.
+    """Start a release check if none is in flight for this registration.
 
-    Updates _state and schedules a panel redraw when done.
-    Re-entry guarded: a second call while a check is in-flight is a no-op.
-    No-op in headless/background mode: bpy.ops.wm.open_mainfile() discards the
-    Python environment while the thread is live, causing a use-after-free crash
-    in CPython's GC. Background Blender has no update panel to show anyway.
+    Redraw when the check publishes its result. Skip background Blender,
+    which has no update panel.
     """
     if bpy.app.background:
         return
@@ -458,78 +403,24 @@ def _check_thread(use_nightly=False, dev_url_base="", blender_version=(0, 0, 0),
             nightly_url = NIGHTLY_URL
 
         installed_channel = _installed_channel()
-        remote_ts = ""
-
-        if use_nightly:
-            data = _fetch(nightly_url)
-            assets = data.get("assets", [])
-            remote_version, zip_url, remote_ts = _parse_nightly_asset(assets)
-            if remote_version is None or not zip_url:
-                if _owner.check_failed(lifetime, "No nightly zip asset found"):
-                    _schedule_redraw()
-                return
-            blender_min = _parse_blender_min(data.get("body", ""))
-            tag_name = data.get("tag_name", "nightly")
-        else:
-            data = _fetch(releases_url)
-            tag_name = data.get("tag_name", "")
-            if not tag_name:
-                if _owner.check_failed(lifetime, "No releases found"):
-                    _schedule_redraw()
-                return
-            remote_version = _parse_version(tag_name)
-            if remote_version is None:
-                if _owner.check_failed(lifetime, f"Could not parse version: {tag_name}"):
-                    _schedule_redraw()
-                return
-            assets = data.get("assets", [])
-            zip_url = ""
-            for asset in assets:
-                name = asset.get("name", "")
-                if name.endswith(".zip"):
-                    zip_url = asset.get("browser_download_url", "")
-                    break
-            blender_min = _parse_blender_min(data.get("body", ""))
-
-        if not zip_url:
-            if _owner.check_failed(lifetime, "No zip asset in release"):
-                _schedule_redraw()
-            return
-
-        valid_domains = _VALID_DOWNLOAD_DOMAINS + (("http://localhost",) if _is_dev_mode() else ())
-        if not any(zip_url.startswith(d) for d in valid_domains):
-            if _owner.check_failed(lifetime, "Unexpected download URL domain"):
-                _schedule_redraw()
-            return
-
-        body = data.get("body", "") or ""
-        sha256_match = _SHA256_RE.search(body)
-
-        if use_nightly:
-            if remote_version > current:
-                status = "available"
-            elif remote_version == current and installed_channel == "nightly":
-                installed_ts = _installed_nightly_ts()
-                status = "available" if remote_ts > installed_ts else "up_to_date"
-            else:
-                status = "available" if remote_version >= current else "up_to_date"
-        else:
-            if installed_channel == "nightly" and remote_version >= current:
-                status = "available"
-            elif remote_version > current:
-                status = "available"
-            else:
-                status = "up_to_date"
-
-        release = _Release(
-            tag=tag_name,
-            version=remote_version,
-            url=zip_url,
-            expected_sha256=sha256_match.group(1).lower() if sha256_match else None,
-            blender_min=blender_min,
-            blender_blocked=bool(blender_min and blender_version < blender_min),
+        data = _fetch(nightly_url if use_nightly else releases_url)
+        decision = _interpret_release(
+            data,
+            use_nightly=use_nightly,
+            current_version=current,
+            installed_channel=installed_channel,
+            blender_version=blender_version,
         )
-        published = _owner.publish_check(lifetime, release, status)
+
+        release = decision.release
+        valid_domains = _VALID_DOWNLOAD_DOMAINS + (("http://localhost",) if _is_dev_mode() else ())
+        if any(release.url.startswith(d) for d in valid_domains):
+            installed_ts = _installed_nightly_ts() if decision.nightly_timestamp_to_compare is not None else ""
+            published = _owner.publish_check(lifetime, release, decision.status(installed_ts))
+        else:
+            published = _owner.check_failed(lifetime, "Unexpected download URL domain")
+    except _ReleaseError as exc:
+        published = _owner.check_failed(lifetime, str(exc))
     except Exception as exc:
         published = _owner.check_failed(lifetime, str(exc)[:120])
 
@@ -538,12 +429,10 @@ def _check_thread(use_nightly=False, dev_url_base="", blender_version=(0, 0, 0),
 
 
 def download_and_prepare():
-    """Spawn a background thread that streams the release zip to disk.
+    """Start the selected release download when the updater can accept it.
 
-    Updates _state['progress'] as the download proceeds and schedules
-    panel redraws so the user sees a live percentage.
-    Re-entry guarded: a second call while a download is in-flight is a no-op.
-    No-op in headless/background mode for the same reason as check_for_update.
+    Skip background Blender. Report download progress through the updater
+    state and request panel redraws.
     """
     if not can_download():
         return
@@ -672,18 +561,11 @@ def _cleanup_install_files(script_path="", sidecar_path=""):
 
 
 def install_and_restart(reopen_filepath=""):
-    """Write a one-shot startup script and relaunch Blender.
+    """Stage a one-shot update script and relaunch Blender from the main thread.
 
-    The startup script installs the downloaded zip.
-    If reopen_filepath is provided the startup script will reopen that
-    .blend file after the addon is installed.
-
-    Paths are serialised via a JSON sidecar file (_efit_update_paths.json)
-    written atomically with os.replace() — no path embedding in the script
-    source string.  The static template script reads the sidecar at timer
-    callback time (deferred), not at import time.
-
-    Called on the main thread from the operator.
+    Pass paths and the expected digest in JSON rather than generated source.
+    The timer callback in the new process verifies a staged copy before
+    installation and optionally reopens the .blend file after the attempt.
     """
     ready = _owner.ready_archive()
     if ready is None or not os.path.isfile(ready.path):
@@ -724,8 +606,7 @@ def install_and_restart(reopen_filepath=""):
         _cleanup_install_files(script_path, sidecar_path)
         return
 
-    # On Windows, DETACHED_PROCESS + CREATE_NEW_PROCESS_GROUP prevent the child
-    # from being killed when the parent process exits via quit_blender().
+    # On Windows, launch without the parent's console and in a new process group.
     try:
         kwargs = {}
         if sys.platform == "win32":

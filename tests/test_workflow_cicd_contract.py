@@ -1,44 +1,110 @@
-import pathlib
+import ast
+from pathlib import Path
+import shlex
+
+import pytest
+import yaml
 
 
-_WORKFLOWS_DIR = pathlib.Path(__file__).parent.parent / ".github" / "workflows"
-_RELEASE = _WORKFLOWS_DIR / "release.yml"
-_CI = _WORKFLOWS_DIR / "ci.yml"
+_ROOT = Path(__file__).resolve().parents[1]
 
 
-def _text(path: pathlib.Path) -> str:
-    return path.read_text(encoding="utf-8")
+def _read_workflow(path: str) -> dict:
+    workflow = yaml.safe_load((_ROOT / path).read_text(encoding="utf-8"))
+    assert isinstance(workflow, dict), f"{path} must contain a workflow mapping"
+    return workflow
 
 
-def test_release_triggers_on_ci_completion_on_main():
-    text = _text(_RELEASE)
-    assert "workflow_run:" in text
-    assert 'workflows: ["CI"]' in text
-    assert "types: [completed]" in text
-    assert "branches: [main]" in text
+def _triggers(workflow):
+    # PyYAML's YAML 1.1 loader reads an unquoted `on` key as True.
+    return workflow["on"] if "on" in workflow else workflow[True]
 
 
-def test_release_triggers_on_workflow_dispatch_with_hotfix_input():
-    text = _text(_RELEASE)
-    assert "workflow_dispatch:" in text
-    assert "hotfix:" in text
+def _evaluate(node, context):
+    if isinstance(node, ast.BoolOp):
+        combine = all if isinstance(node.op, ast.And) else any
+        return combine(_evaluate(value, context) for value in node.values)
+    if isinstance(node, ast.Compare) and len(node.ops) == 1 and isinstance(node.ops[0], ast.Eq):
+        left = _evaluate(node.left, context)
+        right = _evaluate(node.comparators[0], context)
+        return left.casefold() == right.casefold()
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+        return not _evaluate(node.operand, context)
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.Name):
+        if node.id in {"true", "false"}:
+            return node.id == "true"
+        return context[node.id]
+    if isinstance(node, ast.Attribute):
+        return _evaluate(node.value, context)[node.attr]
+    raise AssertionError(f"Unsupported release condition: {ast.unparse(node)}")
 
 
-def test_release_skips_when_ci_failed():
-    text = _text(_RELEASE)
-    assert "workflow_run.conclusion == 'success'" in text
+def _setup_runs(workflow, github):
+    condition = workflow["jobs"]["setup"]["if"].strip()
+    condition = condition.removeprefix("${{").removesuffix("}}").strip()
+    # The release condition uses comparisons and boolean operators. Parse without executing it.
+    expression = condition.replace("&&", " and ").replace("||", " or ")
+    return _evaluate(ast.parse(f"({expression})", mode="eval").body, {"github": github})
 
 
-def test_ci_triggers_on_push_to_main_and_prs():
-    text = _text(_CI)
-    assert "push:" in text
-    assert "- main" in text
-    assert "pull_request:" in text
+@pytest.fixture(scope="module")
+def release():
+    return _read_workflow(".github/workflows/release.yml")
 
 
-def test_ci_runs_full_blender_matrix():
-    text = _text(_CI)
-    assert 'blender_version: "3.6.23"' in text
-    assert 'blender_version: "4.2.19"' in text
-    assert 'blender_version: "5.1.0"' in text
-    assert "xvfb" in text
+def test_release_triggers_on_ci_completion_on_main(release):
+    trigger = _triggers(release)["workflow_run"]
+    assert trigger["workflows"] == ["CI"]
+    assert trigger["types"] == ["completed"]
+    assert trigger["branches"] == ["main"]
+
+
+def test_release_can_be_dispatched_with_an_opt_in_hotfix(release):
+    hotfix = _triggers(release)["workflow_dispatch"]["inputs"]["hotfix"]
+    assert hotfix["type"] == "boolean"
+    assert hotfix["default"] is False
+
+
+@pytest.mark.parametrize(
+    ("changes", "expected"),
+    [
+        pytest.param({}, True, id="main-push-passed"),
+        pytest.param({"conclusion": "failure"}, False, id="main-push-failed"),
+        pytest.param({"conclusion": "cancelled"}, False, id="main-push-cancelled"),
+        pytest.param({"event": "pull_request"}, False, id="pr-run"),
+        pytest.param({"head_repository": {"full_name": "example/fork"}}, False, id="foreign-run"),
+        pytest.param({"head_branch": "dev"}, False, id="dev-branch"),
+    ],
+)
+def test_automatic_release_requires_successful_main_push_in_this_repository(release, changes, expected):
+    repository = "example/project"
+    run = {"conclusion": "success", "event": "push", "head_repository": {"full_name": repository}, "head_branch": "main"} | changes
+    github = {"event_name": "workflow_run", "ref": "refs/heads/main", "repository": repository, "event": {"workflow_run": run}}
+    assert _setup_runs(release, github) is expected
+
+
+@pytest.mark.parametrize(("ref", "expected"), [("refs/heads/main", True), ("refs/heads/dev", False), ("refs/tags/v1.0.0", False)])
+def test_manual_release_only_runs_on_main(release, ref, expected):
+    assert _setup_runs(release, {"event_name": "workflow_dispatch", "ref": ref}) is expected
+
+
+def test_ci_triggers_on_main_pushes_and_pull_requests():
+    triggers = _triggers(_read_workflow(".github/workflows/ci.yml"))
+    assert triggers["push"]["branches"] == ["main"]
+    assert triggers["pull_request"]["branches"] == ["main"]
+
+
+def test_ci_runs_the_blender_matrix_and_functional_gate_under_xvfb():
+    ci = _read_workflow(".github/workflows/ci.yml")["jobs"]["ci"]
+    matrix = ci["strategy"]["matrix"]["include"]
+    assert {entry["blender_version"] for entry in matrix} == {"3.6.23", "4.2.19", "5.1.0"}
+    gate_path = "./.github/actions/functional-regression"
+    (gate,) = [step for step in ci["steps"] if step.get("uses") == gate_path]
+    assert gate["with"]["blender-version"].replace(" ", "") == "${{matrix.blender_version}}"
+    action = _read_workflow(f"{gate_path}/action.yml")
+    xvfb_commands = [
+        shlex.split(line) for step in action["runs"]["steps"] for line in step.get("run", "").splitlines() if line.split(maxsplit=1)[:1] == ["xvfb-run"]
+    ]
+    assert any("tests/run_all.py" in command for command in xvfb_commands)

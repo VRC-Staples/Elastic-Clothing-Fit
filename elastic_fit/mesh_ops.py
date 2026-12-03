@@ -13,11 +13,7 @@ def _get_view3d_context(context):
 
 
 def _merge_by_distance(threshold):
-    """Merge coincident vertices within threshold using bmesh directly.
-
-    Uses bmesh.ops.remove_doubles which works reliably across Blender versions
-    without requiring an operator context or Edit mode.
-    """
+    """Merge vertices within the threshold on the active mesh in Edit Mode."""
     import bmesh as _bmesh
 
     obj = bpy.context.view_layer.objects.active

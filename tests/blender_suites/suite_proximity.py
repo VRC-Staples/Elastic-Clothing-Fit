@@ -112,14 +112,24 @@ _assert_equal(p.body_obj.name, BODY_NAME_LOCAL, "body_obj set correctly")
 _assert_equal(p.clothing_obj.name, CLOTHING_NAME_LOCAL, "clothing_obj set correctly")
 
 print("\n=== STEP 2: Enable proximity falloff and run fit ===")
+_win = bpy.context.window_manager.windows[0]
+_area = next(a for a in _win.screen.areas if a.type == "VIEW_3D")
+
+p.fit_mode = "FULL"
+p.use_exclusive_mode = False
+p.use_proximity_falloff = False
+p.use_proximity_group_tuning = False
+with bpy.context.temp_override(window=_win, area=_area):
+    _assert_equal(bpy.ops.efit.fit(), {"FINISHED"}, "full fit without falloff starts")
+    full_fit = [vertex.co.copy() for vertex in cloth.data.vertices]
+    _assert_equal(bpy.ops.efit.preview_cancel(), {"FINISHED"}, "full-fit reference preview cancels")
+
 p.use_proximity_falloff = True
 p.proximity_mode = "PRE_FIT"
 p.proximity_start = 0.0
 p.proximity_end = 0.05
 p.proximity_curve = "SMOOTH"
 
-_win = bpy.context.window_manager.windows[0]
-_area = next(a for a in _win.screen.areas if a.type == "VIEW_3D")
 with bpy.context.temp_override(window=_win, area=_area):
     result = bpy.ops.efit.fit()
 _assert_equal(result, {"FINISHED"}, "efit.fit returned FINISHED")
@@ -198,23 +208,19 @@ else:
 
 print("\n=== STEP 6: Disable proximity falloff, verify behavior reverts ===")
 
-before = [v.co.copy() for v in cloth.data.vertices] if cloth else []
+if cloth is None:
+    raise AssertionError("The preview has no clothing mesh")
+before = [v.co.copy() for v in cloth.data.vertices]
+_assert_true(any((a - b).length > 1e-6 for a, b in zip(before, full_fit)), "falloff changes the fit before it is disabled")
 
 p.use_proximity_falloff = False
 
-_assert_true(prepared.body_distances.shape == (len(prepared.fitted_indices),), "body distances still cover fitted rows after disable")
+after = [v.co.copy() for v in cloth.data.vertices]
+_assert_true(
+    len(after) == len(full_fit) and all((a - b).length <= 1e-6 for a, b in zip(after, full_fit)),
+    "disabling falloff restores the full-fit coordinates",
+)
 
-pw = prepared.proximity_weights
-if pw is None:
-    _assert_true(True, "proximity_weights is None after disable")
-else:
-    _assert_true(len(pw) > 0, f"proximity_weights retained after disable ({len(pw)} entries)")
-    _assert_all_in_range(pw, 0.0, 1.0, "retained proximity_weights remain in [0, 1] after disable")
-
-if cloth:
-    after = [v.co.copy() for v in cloth.data.vertices]
-    changed = sum(1 for a, b in zip(before, after) if (a - b).length > 1e-6)
-    _assert_true(changed > 0, f"vertices moved after disabling falloff ({changed} changed)")
 
 with bpy.context.temp_override(window=_win, area=_area):
     bpy.ops.efit.preview_cancel()
@@ -434,6 +440,112 @@ def check_falloff_modes():
 
 
 check_falloff_modes()
+
+
+def _fit_coordinates(cloth, label):
+    _assert_equal(bpy.ops.efit.fit(), {"FINISHED"}, f"{label}: fit starts")
+    fitted = np.array([vertex.co[:] for vertex in cloth.data.vertices])
+    _assert_equal(bpy.ops.efit.preview_cancel(), {"FINISHED"}, f"{label}: fit cancels")
+    return fitted
+
+
+def check_post_shrinkwrap_origin():
+    from mathutils import Vector
+
+    reference = make_icosphere("ECF_OriginReference")
+    shift = Vector((8.0, -4.0, 2.0))
+    shifted = make_icosphere("ECF_OriginShifted", location=shift)
+    for vertex in shifted.data.vertices:
+        vertex.co -= shift
+    shifted.data.update()
+    cloth = make_icosphere("ECF_OriginClothing", radius=1.2)
+    p.clothing_obj = cloth
+    p.offset = 0.05
+    p.proximity_mode = "POST_SHRINKWRAP"
+    p.proximity_start = 0.025
+    p.proximity_end = 0.075
+    p.proximity_curve = "LINEAR"
+    p.use_proximity_group_tuning = False
+    p.proxy_triangles = 10000
+    original = np.array([vertex.co[:] for vertex in cloth.data.vertices])
+
+    results = []
+    for body in (reference, shifted):
+        p.body_obj = body
+        p.use_proximity_falloff = False
+        full = _fit_coordinates(cloth, f"{body.name} falloff off")
+        p.use_proximity_falloff = True
+        attenuated = _fit_coordinates(cloth, f"{body.name} Post Shrinkwrap")
+        full_move = np.linalg.norm(full - original, axis=1)
+        attenuated_move = np.linalg.norm(attenuated - original, axis=1)
+        _assert_true(np.all((attenuated_move > 0.02) & (attenuated_move < full_move - 0.02)), f"{body.name}: falloff partially attenuates every vertex")
+        results.append((full, attenuated))
+
+    (reference_full, reference_active), (shifted_full, shifted_active) = results
+    _assert_true(np.allclose(reference_full, shifted_full, rtol=0, atol=3e-5), "equivalent world surfaces give the same fit with falloff off")
+    _assert_true(np.allclose(reference_active, shifted_active, rtol=0, atol=3e-5), "compensating the body origin preserves active Post Shrinkwrap fit")
+
+
+def check_body_surface_transforms():
+    from mathutils import Matrix, Vector
+
+    def triangle(name, vertices):
+        mesh = bpy.data.meshes.new(name)
+        mesh.from_pydata(vertices, [], [(0, 1, 2)])
+        obj = bpy.data.objects.new(name, mesh)
+        bpy.context.collection.objects.link(obj)
+        return obj
+
+    # The body plane is x + z = 0 in clothing space. Reverse its vertex order
+    # when authoring it in the reflected body space to keep its outward side.
+    normal = Vector((1, 0, 1)).normalized()
+    clothing_world = Matrix.Translation((2, 3, -1)) @ Matrix.Rotation(0.5, 4, "Z") @ Matrix.Diagonal((2, 1, 3, 1))
+    body_world = Matrix.Translation((-1, 1, 2)) @ Matrix.Rotation(0.8, 4, "Y") @ Matrix.Diagonal((-1, 3, 2, 1))
+    clothing_to_body = body_world.inverted() @ clothing_world
+    body = triangle("ECF_TransformedBody", [clothing_to_body @ Vector(co) for co in [(-2, -2, 2), (0, 2, 0), (2, -2, -2)]])
+    cloth = triangle("ECF_TransformedClothing", [Vector(co) + 0.20 * normal for co in [(-0.2, -0.2, 0.2), (0.2, -0.2, -0.2), (0, 0.2, 0)]])
+    body.matrix_world = body_world
+    cloth.matrix_world = clothing_world
+    p.body_obj = body
+    p.clothing_obj = cloth
+    p.offset = 0.0
+    p.use_proximity_falloff = False
+    original = np.array([vertex.co[:] for vertex in cloth.data.vertices])
+    _assert_equal(bpy.ops.efit.fit(), {"FINISHED"}, "transformed meshes fit")
+    before_offset = np.array([vertex.co[:] for vertex in cloth.data.vertices])
+    p.offset = 0.125
+    after_offset = np.array([vertex.co[:] for vertex in cloth.data.vertices])
+    _assert_true(
+        np.allclose(after_offset - before_offset, np.array(normal) * 0.125, rtol=0, atol=1e-5),
+        "preview offset follows the outward unit normal in clothing space",
+    )
+    bpy.ops.efit.preview_cancel()
+
+    p.offset = 0.0
+    p.proximity_mode = "PRE_FIT"
+    # The near gap is 0.050 in clothing space but about 0.054 in body space.
+    p.proximity_start = 0.052
+    p.proximity_end = 0.053
+    p.use_proximity_falloff = True
+    far = _fit_coordinates(cloth, "body 0.20 clothing units away")
+    _assert_true(np.array_equal(far, original), "Pre-Fit suppresses a surface beyond End in clothing space")
+
+    # Move the surface to 0.05 clothing units from the garment, with unchanged topology.
+    body.location += clothing_world.to_3x3() @ (0.15 * normal)
+    near = _fit_coordinates(cloth, "body moved by its object transform")
+    _assert_true(np.all(np.linalg.norm(near - original, axis=1) > 0.03), "the moved body is closer than falloff End only in clothing units")
+
+    for vertex in body.data.vertices:
+        vertex.co -= clothing_to_body.to_3x3() @ (0.15 * normal)
+    body.data.update()
+    far_again = _fit_coordinates(cloth, "body moved by same-topology vertex edits")
+    _assert_true(np.array_equal(far_again, original), "same-topology body edits take effect on the next fit")
+
+
+if _programmatic:
+    with bpy.context.temp_override(window=_win, area=_area):
+        check_post_shrinkwrap_origin()
+        check_body_surface_transforms()
 
 p.use_proximity_falloff = False
 p.use_proximity_group_tuning = False

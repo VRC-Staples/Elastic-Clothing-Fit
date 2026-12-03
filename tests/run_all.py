@@ -22,16 +22,7 @@ _SUITES_DIR = _ROOT / "tests" / "blender_suites"
 sys.path.insert(0, str(_ROOT))
 from tools import deploy
 from tools.blender_outcome import evaluate_blender_output
-
-SUITES = [
-    ("UX Tabs", "suite_ux_tabs.py", False),
-    ("Fit Pipeline", "suite_fit_pipeline.py", True),
-    ("Proximity", "suite_proximity.py", True),
-    ("Armature Tools", "suite_armature_tools.py", True),
-    ("Mesh Tools", "suite_mesh_tools.py", False),
-    ("Proxy Hull", "suite_proxy_hull.py", True),
-    ("VG Stability", "suite_vg_stability.py", True),
-]
+from tools.functional_regression import REQUIRED_SUITES
 
 
 def _run_suite(blender, script_path, blend_root, extra_args=None):
@@ -152,10 +143,10 @@ def main():
 
     if not install_ok:
         print("\n[ERROR] Addon install failed — skipping all functional suites.")
-        for name, _script, _needs_blend in SUITES:
+        for suite in REQUIRED_SUITES:
             suite_results.append(
                 {
-                    "name": name,
+                    "name": suite.name,
                     "passed": 0,
                     "failed": 0,
                     "skipped": True,
@@ -175,7 +166,7 @@ def main():
 
         fit_pipeline_failed = False
 
-        for name, script_file, needs_blend_root in SUITES:
+        for name, script_file, needs_blend_root in REQUIRED_SUITES:
             script_path = _SUITES_DIR / script_file
             print("\n" + "=" * 60)
             print(f"SUITE: {name}")

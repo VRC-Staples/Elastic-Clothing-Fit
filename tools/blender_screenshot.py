@@ -182,7 +182,7 @@ def _setup_lights(scene, center, size):
     for spec in light_specs:
         light_data = bpy.data.lights.new(name=spec["name"], type=spec["type"])
         light_data.energy = spec["energy"]
-        # AREA lights use size to control spread; scale with scene
+        # Scale the emitter size with the scene without changing its angular spread.
         light_data.size = max_dim * 0.5
 
         light_obj = bpy.data.objects.new(name=spec["name"], object_data=light_data)

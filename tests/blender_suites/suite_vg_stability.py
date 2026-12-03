@@ -4,11 +4,8 @@
 # Exit codes:
 #   0 — all assertions passed
 #   1 — one or more [FAIL] lines were printed
-# What this suite protects against:
-#   Previously group_name fields used dynamic EnumProperty, which stores selections
-#   as integer indices. When a vertex group was added or removed from the clothing mesh
-#   the stored integer remapped to a different group (index-drift). All group_name fields
-#   now use StringProperty, which stores the identifier string directly.
+# A dynamic enum with implicit values can remap the selection when another group
+# is removed. These fields store group names so list changes do not remap them.
 
 import sys
 import os
@@ -176,13 +173,19 @@ _assert_equal(_resolve_vg_name(p.preserve_group), "", "STEP 6: _resolve_vg_name 
 
 p.offset_groups.clear()
 
-print("\n=== STEP 7: stale group_name (group deleted) returns string, not error ===")
+print("\n=== STEP 7: Deleting a selected vertex group does not retarget the reference ===")
 p.offset_groups.clear()
+deleted_group = cloth_obj.vertex_groups.new(name="ECF_SelectedGroupToDelete")
+surviving_group = cloth_obj.vertex_groups.new(name="ECF_GroupAfterDeleted")
+deleted_name = deleted_group.name
+surviving_name = surviving_group.name
 og_stale = p.offset_groups.add()
-og_stale.group_name = "DeletedGroup"
-_assert_equal(_resolve_vg_name(og_stale.group_name), "DeletedGroup", "STEP 7: _resolve_vg_name returns stale name without error")
-_assert_true(cloth_obj.vertex_groups.get("DeletedGroup") is None, "STEP 7: stale group correctly absent from vertex_groups")
+og_stale.group_name = deleted_name
+cloth_obj.vertex_groups.remove(deleted_group)
+_assert_true(cloth_obj.vertex_groups.get(surviving_name) is not None, "STEP 7: another vertex group remains selectable")
+_assert_equal(_resolve_vg_name(og_stale.group_name), deleted_name, "STEP 7: the reference retains the deleted group's name")
 p.offset_groups.clear()
+cloth_obj.vertex_groups.remove(surviving_group)
 
 print(f"\n{'=' * 50}")
 if _failed == 0:

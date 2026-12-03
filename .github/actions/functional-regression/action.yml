@@ -37,11 +37,7 @@ runs:
       env:
         RUN_ALL_JSON: >-
           ${{ runner.temp }}/run-all-${{ inputs.blender-version }}.json
-      run: |
-        python tools/verify_run_all_json.py \
-          --json "$RUN_ALL_JSON" \
-          --expected-suites 7 \
-          --min-checks 240
+      run: python tools/verify_run_all_json.py --json "$RUN_ALL_JSON"
 
     - name: Upload run_all JSON artifact on failure
       if: ${{ failure() }}

@@ -1,6 +1,4 @@
-# pykdtree is a fast KD-tree with OpenMP-enabled batch queries (~66 KB wheel on Windows,
-# ~350 KB on macOS/Linux). It replaces the sequential mathutils.KDTree.find_n loop in the
-# preserve-follow section, cutting ~60-130ms per preview tick down to ~1-2ms on ECF_Test scale.
+# Preserve-follow uses batch queries when pykdtree is available.
 #   - Check `deps.PYKDTREE_AVAILABLE` before using `deps.BatchKDTree`.
 #   - When unavailable (unsupported platform / install failed), fall back to mathutils.KDTree.
 
@@ -53,7 +51,6 @@ def _platform_tag() -> str:
     machine = platform.machine().lower()
 
     if system == "Windows":
-        # Blender only ships 64-bit; ARM Windows is uncommon but handled.
         if machine in ("amd64", "x86_64"):
             return "win_amd64"
         if machine == "arm64":
@@ -92,12 +89,7 @@ def _find_bundled_wheel() -> "pathlib.Path | None":
 
 
 def _install_bundled_wheel(modules_path: str) -> bool:
-    """Install the bundled pykdtree wheel into *modules_path*.
-
-    Uses ``pip install --no-deps --target`` so only pykdtree itself is installed
-    (numpy is already available in Blender's bundled Python). Returns True on
-    success, False on any failure.
-    """
+    """Install a matching bundled wheel without installing its dependencies."""
     wheel = _find_bundled_wheel()
     if wheel is None:
         print("[ECF] deps: no bundled wheel for this platform — skipping install.")
@@ -129,17 +121,10 @@ def _install_bundled_wheel(modules_path: str) -> bool:
 
 
 def attempt_import() -> bool:
-    """Try to import pykdtree, installing the bundled wheel if needed.
+    """Try an existing pykdtree import before installing a matching wheel.
 
-    Called once during addon registration. The sequence is:
-      1. Add the user modules directory to sys.path.
-      2. Try importing pykdtree — succeeds on second+ Blender launches after
-         a prior install.
-      3. If import fails, install the bundled wheel and retry once.
-      4. If still unavailable (unsupported platform, pip absent), log a warning
-         and return False. The caller falls back to mathutils.KDTree.
-
-    Returns True if pykdtree is now available.
+    Return False if neither path loads the backend. Preserve-follow can then
+    use mathutils.KDTree.
     """
     modules_path = _modules_path()
     _ensure_sys_path(modules_path)

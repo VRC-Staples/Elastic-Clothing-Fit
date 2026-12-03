@@ -2,6 +2,7 @@ import hashlib
 import struct
 from uuid import uuid4
 
+import bpy
 import numpy as np
 
 _ORIGINALS = "_efit_originals"
@@ -64,6 +65,16 @@ def can_restore(cloth):
     mesh = cloth.data
     original = cloth.get(_ORIGINALS)
     return original is not None and len(original) == 3 * len(mesh.vertices)
+
+
+def shared_saved_fit_clothing(cloth: bpy.types.Object) -> bpy.types.Object | None:
+    mesh = cloth.data
+    if mesh.users < 2:
+        return None
+    for other in bpy.data.objects:
+        if other != cloth and other.data == mesh and can_restore(other) and _topology(mesh) == other.get(_TOPOLOGY):
+            return other
+    return None
 
 
 def restore_coordinates(cloth):

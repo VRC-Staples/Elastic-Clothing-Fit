@@ -6,7 +6,7 @@ import runpy
 from pathlib import Path
 import sys
 import threading
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 
 import pytest
 
@@ -72,12 +72,14 @@ class Transport:
         self.resume = threading.Event()
         self.resume.set()
         self.download_requests = 0
+        self.check_urls = []
         self.check_started = threading.Event()
         self.check_resume = threading.Event()
         self.check_resume.set()
 
     def open(self, _opener, *, req, timeout, cancellation=None):
         if req.full_url.startswith("https://api.github.com/"):
+            self.check_urls.append(req.full_url)
             self.check_started.set()
             assert self.check_resume.wait(10), "Controlled discovery was not released"
             return Response(json.dumps(self.release).encode())
@@ -95,15 +97,27 @@ def finished(thread):
 def subject(monkeypatch, tmp_path):
     scripts = tmp_path / "scripts"
     scripts.mkdir()
-    bpy = SimpleNamespace(
+    worker_bpy_accesses = []
+
+    class MainThreadBlender(SimpleNamespace):
+        def __getattribute__(self, name):
+            if threading.current_thread() is not threading.main_thread():
+                worker_bpy_accesses.append(name)
+            return super().__getattribute__(name)
+
+    bpy = MainThreadBlender(
         app=SimpleNamespace(background=False, version=(5, 1, 0), binary_path=sys.executable),
         utils=SimpleNamespace(user_resource=lambda kind: str(scripts)),
         context=SimpleNamespace(scene=SimpleNamespace(efit_props=SimpleNamespace(use_nightly_channel=False, dev_update_url=""))),
         ops=SimpleNamespace(wm=SimpleNamespace(quit_blender=lambda: pytest.fail("Unexpected quit"))),
     )
     monkeypatch.setitem(sys.modules, "bpy", bpy)
-    source = Path(__file__).resolve().parents[1] / "elastic_fit" / "updater.py"
-    spec = importlib.util.spec_from_file_location("ecf_updater_subject", source)
+    addon_dir = Path(__file__).resolve().parents[1] / "elastic_fit"
+    package = ModuleType("ecf_updater_subject")
+    package.__path__ = [str(addon_dir)]
+    monkeypatch.setitem(sys.modules, package.__name__, package)
+    monkeypatch.setitem(sys.modules, package.__name__ + ".panels", SimpleNamespace(_refresh_nightly_content=lambda: None))
+    spec = importlib.util.spec_from_file_location(package.__name__ + ".updater", addon_dir / "updater.py")
     assert spec is not None and spec.loader is not None
     updater = importlib.util.module_from_spec(spec)
     monkeypatch.setitem(sys.modules, spec.name, updater)
@@ -119,6 +133,8 @@ def subject(monkeypatch, tmp_path):
         for thread in [updater._owner.check_thread, updater._owner.download_thread]:
             if thread is not None:
                 finished(thread)
+        sys.modules.pop(package.__name__ + "._release", None)
+        assert not worker_bpy_accesses, f"Updater worker accessed bpy: {worker_bpy_accesses}"
 
 
 def discover(updater):
@@ -216,14 +232,41 @@ def test_missing_or_wrong_digest_never_publishes_readiness(subject, digest, monk
     assert state["status"] == "error"
     assert not state["transfer_tag"]
     assert state["zip_path"] == ""
-    assert "SHA-256" in state["error"]
+    expected_error = "Release has no SHA-256 hash" if digest is None else "SHA-256 mismatch"
+    assert expected_error in state["error"]
     launches = []
+
     monkeypatch.setattr(updater.subprocess, "Popen", lambda *args, **kwargs: launches.append(args))
     updater.install_and_restart()
     assert not launches
     assert updater.get_status() == "error"
     assert not (subject[2] / "startup").exists()
     assert not updater.can_install() and not state["install_tag"]
+
+
+@pytest.mark.parametrize(
+    ("url", "reason"),
+    [("ftp://localhost", "scheme must be http or https"), ("https://example.invalid", "host must be localhost")],
+)
+def test_discovery_rejects_disallowed_dev_urls_before_transport(subject, monkeypatch, url, reason):
+    updater, _, _ = subject
+    updater.bpy.context.scene.efit_props.dev_update_url = url
+    monkeypatch.setattr(updater, "_is_dev_mode", lambda: True)
+    requests = []
+
+    def record_request(*args, **kwargs):
+        requests.append((args, kwargs))
+        raise OSError("Test transport does not make requests")
+
+    monkeypatch.setattr(updater, "_urlopen_with_retry", record_request)
+    updater.check_for_update()
+    if (worker := updater._owner.check_thread) is not None:
+        finished(worker)
+
+    state = updater.get_state()
+    assert state["status"] == "error"
+    assert reason in state["error"]
+    assert not requests
 
 
 def test_repeated_request_during_download_does_not_start_another_transfer(subject):
@@ -659,35 +702,55 @@ def test_success_after_discovery_error_preserves_legacy_error_text(subject):
 
 
 @pytest.mark.parametrize(
-    "nightly,installed,version,remote_stamp,installed_stamp,expected",
+    ("payload", "error"),
     [
-        (False, "stable", "1.0.5", "", "", "available"),
-        (False, "stable", "1.0.4", "", "", "up_to_date"),
-        (False, "stable", "1.0.3", "", "", "up_to_date"),
-        (False, "nightly", "1.0.4", "", "", "available"),
-        (False, "nightly", "1.0.3", "", "", "up_to_date"),
-        (True, "stable", "1.0.4", "202611011200", "", "available"),
-        (True, "stable", "1.0.3", "202611011200", "", "up_to_date"),
-        (True, "nightly", "1.0.4", "202611011200", "202610301200", "available"),
-        (True, "nightly", "1.0.4", "202611011200", "202611011200", "up_to_date"),
-        (True, "nightly", "1.0.4", "202611011200", "202611021200", "up_to_date"),
-        (True, "nightly", "1.0.5", "202610301200", "202611021200", "available"),
-        (True, "nightly", "1.0.3", "202611021200", "202610301200", "up_to_date"),
+        ({"tag_name": "v9.1.0", "assets": []}, "No zip asset in release"),
+        ([], "'list' object has no attribute 'get'"),
+        (
+            {"tag_name": "v9.1.0", "assets": [{"name": "release.zip", "browser_download_url": "https://example.invalid/release.zip"}]},
+            "Unexpected download URL domain",
+        ),
     ],
+    ids=["no-zip", "malformed", "untrusted"],
 )
-def test_discovery_keeps_channel_and_version_comparison_policy(subject, monkeypatch, nightly, installed, version, remote_stamp, installed_stamp, expected):
+def test_discovery_failure_keeps_a_verified_archive(subject, payload, error):
     updater, transport, _ = subject
-    monkeypatch.setattr(updater, "_CURRENT_VERSION", (1, 0, 4))
-    monkeypatch.setattr(updater, "_installed_channel", lambda: installed)
-    monkeypatch.setattr(updater, "_installed_nightly_ts", lambda: installed_stamp)
-    updater.bpy.context.scene.efit_props.use_nightly_channel = nightly
-    tag = "nightly" if nightly else "v" + version
-    transport.release = release(tag, ARCHIVE_A)
-    if nightly:
-        transport.release["assets"][0]["name"] = f"ElasticClothingFit-v{version}-nightly-{remote_stamp}.zip"
+    discover(updater)
+    download(updater)
+    verified_path = updater.get_state()["zip_path"]
+
+    transport.release = payload
     updater.check_for_update()
     finished(updater._owner.check_thread)
+
     state = updater.get_state()
-    assert state["status"] == expected
-    assert state["tag"] == tag
+    assert state["status"] == "error" and state["error"] == error
+    assert {key: state[key] for key in RELEASE_A} == RELEASE_A
+    assert state["zip_path"] == verified_path and Path(verified_path).read_bytes() == ARCHIVE_A
+    assert state["install_tag"] == "v9.0.0" and updater.can_install()
+    assert not updater.can_download()
+
+
+@pytest.mark.parametrize("nightly", [False, True], ids=["stable", "nightly"])
+def test_discovery_publishes_current_release_on_each_channel(subject, monkeypatch, tmp_path, nightly):
+    updater, transport, _ = subject
+    marker = tmp_path / "_nightly.txt"
+    monkeypatch.setattr(updater, "_NIGHTLY_MARKER", str(marker))
+    monkeypatch.setattr(updater, "_CURRENT_VERSION", (1, 0, 4))
+    updater.bpy.context.scene.efit_props.use_nightly_channel = nightly
+    tag = "nightly" if nightly else "v1.0.4"
+    transport.release = release(tag, ARCHIVE_A)
+    if nightly:
+        marker.write_text("202611011200\n", encoding="utf-8")
+        transport.release["assets"][0]["name"] = "ElasticClothingFit-v1.0.4-nightly-202611011200.zip"
+
+    updater.check_for_update()
+    finished(updater._owner.check_thread)
+
+    endpoint = "tags/nightly" if nightly else "latest"
+    assert transport.check_urls == [f"https://api.github.com/repos/VRC-Staples/Elastic-Clothing-Fit/releases/{endpoint}"]
+    state = updater.get_state()
+    assert state["status"] == "up_to_date"
+    assert state["tag"] == tag and state["version"] == (1, 0, 4)
     assert state["expected_sha256"] == hashlib.sha256(ARCHIVE_A).hexdigest()
+    assert not updater.can_download()

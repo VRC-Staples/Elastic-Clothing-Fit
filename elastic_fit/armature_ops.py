@@ -80,9 +80,7 @@ class EFIT_OT_merge_armatures(Operator):
                     self.report({"WARNING"}, f"Align skipped: {msg}")
 
         if p.merge_bones:
-            # bpy.ops.object.join() does not commit reliably when called from within
-            # another operator's execute. Implement the merge manually instead:
-            # read donor edit_bones (including roll), write to base, then remove donor.
+            # Merge bone names case-insensitively and preserve child mesh transforms.
             win = context.window_manager.windows[0]
             area = next((a for a in win.screen.areas if a.type == "VIEW_3D"), None)
             if area is None:
@@ -90,9 +88,8 @@ class EFIT_OT_merge_armatures(Operator):
                 return {"CANCELLED"}
             region = next((r for r in area.regions if r.type == "WINDOW"), None)
 
-            # Pass 1: read all bone data from donor edit_bones (roll only exists there).
-            # active_object= must be passed directly to temp_override so that
-            # mode_set.poll() can resolve it inside the overridden context.
+            # Make the donor the active view-layer object so mode_set edits it.
+            # Read roll from EditBone because Bone and PoseBone do not expose it.
             for obj in context.view_layer.objects:
                 obj.select_set(False)
             donor.select_set(True)

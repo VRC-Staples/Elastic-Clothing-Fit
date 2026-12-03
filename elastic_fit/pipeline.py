@@ -100,10 +100,8 @@ def _prepare_clothing_proxy(context, proxy, cloth_name, p):
     proxy.data.polygons.foreach_get("loop_total", _lt2)
     actual_tris = int(np.sum(np.maximum(0, _lt2 - 2)))
 
-    # Repair any invalid geometry from the source mesh before downstream
-    # stages depend on stable topology.  validate() is a no-op on clean
-    # meshes; on broken imports it fixes winding, duplicate vertices, and
-    # other defects that can cause Blender's native BVH builder to crash.
+    # Validate the proxy before building the surface map. Validation can remove
+    # duplicate faces, but it does not merge coincident vertices.
     if proxy.data.validate(verbose=False):
         proxy.data.update()
         print(f"[ECF] proxy geometry corrected by validate() on {cloth_name!r} -- source mesh may have invalid geometry")
@@ -229,24 +227,39 @@ def _efit_shrinkwrap_proxy(context, proxy, body, all_originals, fitted_indices, 
     return proxy_pre, proxy_post
 
 
-def _distance_to_body_zero_inside(bvh, position, nearest):
-    loc, normal, _, distance = nearest
+def _build_body_bvh(cloth: bpy.types.Object, body: bpy.types.Object) -> tuple[BVHTree, float]:
+    # Measure in clothing space so falloff thresholds and offsets use clothing units.
+    try:
+        body_to_clothing = np.linalg.solve(np.asarray(cloth.matrix_world, dtype=np.float64), np.asarray(body.matrix_world, dtype=np.float64))
+    except np.linalg.LinAlgError as exc:
+        raise ValueError("The clothing transform cannot be inverted. Set its scale to nonzero values before fitting.") from exc
+    linear = body_to_clothing[:3, :3]
+    body_verts = _read_coordinates(body.data) @ linear.T + body_to_clothing[:3, 3]
+    body_faces = [tuple(poly.vertices) for poly in body.data.polygons]
+    try:
+        bvh = BVHTree.FromPolygons(body_verts, body_faces)
+    except Exception as exc:
+        raise RuntimeError("Could not build the surface map for the body mesh. The body mesh may have invalid geometry.") from exc
+    # A reflection reverses polygon normals but does not change which side is outside.
+    normal_sign = -1.0 if np.linalg.det(linear) < 0.0 else 1.0
+    return bvh, normal_sign
+
+
+def _measure_body_surface(bvh: BVHTree, position: mathutils.Vector, normal_sign: float) -> tuple[float, mathutils.Vector | None]:
+    loc, normal, _, distance = bvh.find_nearest(position)
     if distance is None:
-        return 0.0
+        return 0.0, None
     if loc is None or normal is None:
-        return distance
-    outward = normal.normalized()
+        return distance, None
+    outward = normal.normalized() * normal_sign
     outward_hit, _, _, _ = bvh.ray_cast(position + outward * 0.0001, outward)
-    return 0.0 if outward_hit is not None else distance
+    return (0.0 if outward_hit is not None else distance), outward
 
 
 def _efit_transfer_displacements(cloth, proxy, proxy_pre, proxy_post, body, originals, fitted_indices, preserved_indices, p):
-    # Use plain Python indices at this BVH boundary for compatibility with Blender versions.
     proxy_faces = [tuple(int(v) for v in poly.vertices) for poly in proxy.data.polygons]
 
-    # Preflight: verify all face indices are within the vertex array bounds.
-    # Blender 4.0 can crash natively on an out-of-bounds index; raising here
-    # converts that silent crash into a readable operator error.
+    # Reject invalid topology with a readable error before the native BVH call.
     n_proxy_verts = len(proxy_pre)
     for face in proxy_faces:
         for idx in face:
@@ -291,33 +304,17 @@ def _efit_transfer_displacements(cloth, proxy, proxy_pre, proxy_post, body, orig
 
         cloth_displacements[pos_i] = [avg_disp.x, avg_disp.y, avg_disp.z]
 
-    body_key = (body.name, len(body.data.vertices), len(body.data.polygons))
-    bvh_body = state._bvh_cache.get(body_key)
-    if bvh_body is None:
-        body_faces = [tuple(int(v) for v in poly.vertices) for poly in body.data.polygons]
-        _bv_n = len(body.data.vertices)
-        _bv_buf = np.empty(_bv_n * 3, dtype=np.float64)
-        body.data.vertices.foreach_get("co", _bv_buf)
-        body_verts = [(_bv_buf[i * 3], _bv_buf[i * 3 + 1], _bv_buf[i * 3 + 2]) for i in range(_bv_n)]
-        try:
-            bvh_body = BVHTree.FromPolygons(body_verts, body_faces)
-        except Exception as exc:
-            raise RuntimeError("Could not build the surface map for the body mesh. The body mesh may have invalid geometry.") from exc
-        state._bvh_cache.clear()
-        state._bvh_cache[body_key] = bvh_body
-
+    bvh_body, normal_sign = _build_body_bvh(cloth, body)
     cloth_body_normals = np.zeros((N_fitted, 3), dtype=np.float64)
     cloth_body_distances = np.zeros(N_fitted, dtype=np.float64)
     post_wrap_distances = np.zeros(N_fitted, dtype=np.float64)
     for pos_i, vi in enumerate(fitted_indices):
         original = mathutils.Vector(originals[vi])
-        nearest = bvh_body.find_nearest(original)
-        normal = nearest[1]
+        cloth_body_distances[pos_i], normal = _measure_body_surface(bvh_body, original, normal_sign)
         if normal is not None:
-            cloth_body_normals[pos_i] = normal.normalized()
-        cloth_body_distances[pos_i] = _distance_to_body_zero_inside(bvh_body, original, nearest)
+            cloth_body_normals[pos_i] = normal
         unattenuated_wrap = mathutils.Vector(originals[vi] + cloth_displacements[pos_i])
-        post_wrap_distances[pos_i] = _distance_to_body_zero_inside(bvh_body, unattenuated_wrap, bvh_body.find_nearest(unattenuated_wrap))
+        post_wrap_distances[pos_i], _ = _measure_body_surface(bvh_body, unattenuated_wrap, normal_sign)
 
     fitted_set_vg = set(fitted_indices)
     vg_membership = {}

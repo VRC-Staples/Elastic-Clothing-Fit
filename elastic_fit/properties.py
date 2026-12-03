@@ -49,14 +49,9 @@ def _on_show_merge_armatures(self, context):
         self.merge_target_armature = armatures[1]
 
 
-# StringProperty stores the name directly — immune to index-drift when groups
-# are added, removed, or reordered on the clothing mesh.
-
-
 def _preserve_group_search(self, context, edit_text):
-    # Reversed so the list appears bottom-to-top relative to Blender's
-    # internal vertex-group order.  StringProperty stores the name, so
-    # display order has no effect on the stored value or on index drift.
+    # Return results in reverse vertex-group order. The picker stores the name,
+    # so changing the order does not change the selection.
     if self.clothing_obj and self.clothing_obj.type == "MESH":
         return [vg.name for vg in reversed(self.clothing_obj.vertex_groups) if edit_text.lower() in vg.name.lower()]
     return []

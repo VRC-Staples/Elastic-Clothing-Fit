@@ -5,15 +5,11 @@ PANEL_CATEGORY = ".Staples. ECF"
 
 EFIT_PREFIX = "EFit_"
 
-# Guard flag to prevent _efit_preview_update from re-entering itself when it
-# writes vertex positions back to the mesh (which can retrigger update callbacks).
 _efit_updating = False
 
 _efit_last_error = ""
 
 _blocker_cache = {}
-
-_bvh_cache = {}
 
 
 def _mesh_poll(self, obj):
@@ -31,11 +27,10 @@ def _has_blockers(obj):
 
 
 def _has_blockers_cached(obj):
-    """Cached wrapper around _has_blockers for use in panel draw() calls.
+    """Cache blocker checks for panel redraws.
 
-    Blender calls draw() up to 60 times per second.  This caches the result
-    keyed by (name, modifier count, shape key count) and clears on any miss
-    so stale entries never accumulate.
+    The name and counts key does not detect modifier renames or replacements
+    that leave the counts unchanged.
     """
     n_mods = len(obj.modifiers)
     n_sk = len(obj.data.shape_keys.key_blocks) if obj.data.shape_keys else 0
@@ -47,10 +42,10 @@ def _has_blockers_cached(obj):
 
 
 def _calc_subdivisions(current_tris, target_tris):
-    """Return the number of subdivision levels needed to reach target_tris.
+    """Estimate the Simple Subdivision level for a target triangle count.
 
-    Each subdivision level multiplies the triangle count by roughly 4.
-    Returns at least 1 if the mesh needs to grow, 0 if it is already large enough.
+    Use fourfold growth per level as a quad-mesh estimate. Rounding the level
+    can leave the result below the target.
     """
     if current_tris <= 0:
         return 1

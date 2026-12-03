@@ -35,9 +35,10 @@ def _get_zip_path():
 
 
 def _uninstall_addon(module_name):
-    """
-    Remove the addon directory from the user addon path.
-    Used instead of bpy.ops.preferences.addon_remove which requires UI context.
+    """Remove the add-on directory without an operator area for redraw.
+
+    On Blender 5.2.4, addon_remove can delete the files before raising if
+    context.area is missing.
     """
     import addon_utils
     import shutil

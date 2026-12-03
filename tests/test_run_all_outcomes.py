@@ -62,6 +62,15 @@ def test_incomplete_suite_fails_despite_other_suites_exceeding_minimum(runner, o
     assert verify_payload(payload, expected_suites=7, min_checks=240, required_suite_names=DEFAULT_REQUIRED_SUITES)
 
 
+def test_programmatic_mode_passes_geometry_flag_to_suites_that_need_blends(runner):
+    code, _payload, _text, calls = runner()
+    assert code == 0
+    commands_by_script = {Path(command[command.index("--python") + 1]).name: command for command in calls}
+    assert "--programmatic" in commands_by_script["suite_fit_pipeline.py"]
+    assert "--blend-root" not in commands_by_script["suite_fit_pipeline.py"]
+    assert "--programmatic" not in commands_by_script["suite_mesh_tools.py"]
+
+
 def test_supplied_archive_reaches_install_without_rebuilding(runner, monkeypatch, tmp_path):
     archive = tmp_path / "nightly artifact.zip"
     archive.write_bytes(b"archive selected by the caller")

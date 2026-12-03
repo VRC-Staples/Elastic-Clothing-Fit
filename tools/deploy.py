@@ -221,9 +221,7 @@ def _run_install(blender, zip_path):
     print(f"\nBlender : {blender}")
     print(f"Zip     : {zip_path}")
 
-    # UNINSTALL: load user prefs so the addon can be properly disabled in
-    # preferences before its files are deleted. This prevents the INSTALL
-    # step from encountering a startup ImportError for elastic_fit.
+    # Load saved preferences so uninstall can disable the add-on before deleting its files.
     print("\n--- UNINSTALL ---")
     result_u = subprocess.run(
         [blender, "--background", "--python-exit-code", "1", "--python", str(_UNINSTALL_SCRIPT)],
@@ -237,9 +235,8 @@ def _run_install(blender, zip_path):
         print(f"  [FAIL] Uninstall subprocess exited with code {result_u.returncode}")
     r_u = evaluate_blender_output(out_u, result_u.returncode)
 
-    # INSTALL: elastic_fit is now cleanly absent from both files and prefs,
-    # so no --python-expr MCP workaround is needed. User prefs still load
-    # normally so wm.save_userpref() persists the addon enable.
+    # Load saved preferences so the install script can persist the enabled add-on.
+    # The install step runs even if the uninstall step reported failure.
     print("\n--- INSTALL ---")
     result_i = subprocess.run(
         [blender, "--background", "--python-exit-code", "1", "--python", str(_INSTALL_SCRIPT), "--", "--zip", str(zip_path)],
@@ -253,8 +250,8 @@ def _run_install(blender, zip_path):
         print(f"  [FAIL] Install subprocess exited with code {result_i.returncode}")
     r_i = evaluate_blender_output(out_i, result_i.returncode)
 
-    # Invalidate __pycache__ in the installed addon so Blender uses the fresh
-    # .py source on next reload rather than stale compiled bytecode.
+    # Try to remove stale bytecode. Timestamp-based caches can appear valid
+    # when replacement source files have the same timestamp and size.
     import shutil as _shutil
 
     addons_dir = pathlib.Path.home() / "AppData" / "Roaming" / "Blender Foundation" / "Blender"
