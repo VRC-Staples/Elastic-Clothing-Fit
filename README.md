@@ -34,6 +34,7 @@ For developer documentation, see the [Wiki](../../wiki).
 - **Hull Fit.** Optional convex-hull proxy of the body fills concave regions (crotch, inner thigh, armpits) so clothing conforms to the body center instead of being pulled toward individual limbs.
 - **Advanced controls.** Smoothing passes, crease sensitivity, blend ranges, proximity falloff, and follow parameters under Advanced Settings. Preserve-follow is accelerated with a pykdtree-backed KDTree when available, and automatically falls back to Blender's KDTree on platforms where pykdtree is not installed.
 - **Undo support.** Remove Fit restores the original coordinates on the matching clothing mesh, including after you save and reopen the file. It rejects replacement meshes, changed topology, and older saved fits that lack a mesh binding. If you rename the mesh data-block, restore its original name before using Remove Fit.
+- **Preserve-follow performance.** Live adjustments reuse the neighbor lookup for the current Preview. A change to the effective neighbor count or search backend rebuilds the lookup. The add-on tries Rust first, then `pykdtree`, then Blender's KDTree.
 - **Reset Defaults.** One-click reset of all sliders to default values.
 - **Auto update checker.** Checks for new releases on load and lets you download and install updates without leaving Blender. Offers to save your file and reopen it automatically after the update installs. Supports a nightly dev channel (toggle in the Update tab under Developer Mode) with automatic fallback to stable if needed.
 - **Mesh and armature tools.** Utilities for splitting meshes (by loose parts, material, or vertex group), joining meshes, displaying armature settings, and merging armature hierarchies.
@@ -46,6 +47,8 @@ For developer documentation, see the [Wiki](../../wiki).
 4. Enable **Elastic Clothing Fit** in the add-on list
 
 The panel appears in **View3D > Sidebar (N) > .Staples. ECF**.
+
+The release ZIP includes native Preserve-follow libraries for Windows x64, Linux x64, and Intel and Apple silicon Macs. You do not need to install Rust. If the native library cannot load, the add-on can still use `pykdtree` during the transition. The bundled Python wheels are deprecated. Leave existing installations in place because other add-ons can use them.
 
 ## Usage
 

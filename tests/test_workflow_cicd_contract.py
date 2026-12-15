@@ -96,15 +96,19 @@ def test_ci_triggers_on_main_pushes_and_pull_requests():
     assert triggers["pull_request"]["branches"] == ["main"]
 
 
-def test_ci_runs_the_blender_matrix_and_functional_gate_under_xvfb():
-    ci = _read_workflow(".github/workflows/ci.yml")["jobs"]["ci"]
-    matrix = ci["strategy"]["matrix"]["include"]
-    assert {entry["blender_version"] for entry in matrix} == {"3.6.23", "4.2.19", "5.1.0"}
+@pytest.mark.parametrize(("workflow", "job"), [("ci", "ci"), ("nightly", "nightly"), ("release", "build")])
+def test_blender_matrix_runs_the_functional_gate_on_the_packaged_archive(workflow, job):
+    build = _read_workflow(f".github/workflows/{workflow}.yml")["jobs"][job]
+    blender = _read_workflow(build["uses"])["jobs"]["blender"]
+    matrix = blender["strategy"]["matrix"]["include"]
+    assert {entry["blender_version"] for entry in matrix} == {"3.6.23", "4.2.19", "5.1.0", "5.2.5"}
     gate_path = "./.github/actions/functional-regression"
-    (gate,) = [step for step in ci["steps"] if step.get("uses") == gate_path]
+    (gate,) = [step for step in blender["steps"] if step.get("uses") == gate_path]
     assert gate["with"]["blender-version"].replace(" ", "") == "${{matrix.blender_version}}"
     action = _read_workflow(f"{gate_path}/action.yml")
     xvfb_commands = [
         shlex.split(line) for step in action["runs"]["steps"] for line in step.get("run", "").splitlines() if line.split(maxsplit=1)[:1] == ["xvfb-run"]
     ]
     assert any("tests/run_all.py" in command for command in xvfb_commands)
+    assert gate["with"]["archive"].replace(" ", "") == "${{env.ADDON_ARCHIVE}}"
+    assert blender["env"]["ADDON_ARCHIVE"].replace(" ", "") == "${{github.workspace}}/dist/${{needs.package.outputs.archive}}"

@@ -115,7 +115,7 @@ if _preview._last_tick_timings is None:
 print("\n=== STEP 3: Measure with preserve ON (follow_strength=1.0, K=32) ===")
 p.follow_strength = 1.0
 p.follow_neighbors = 32
-live.prepared.follow_tree = None
+live.prepared.clear_follow_cache()
 p.fit_amount = max(0.0, min(1.0, p.fit_amount + 0.01))
 
 _results_with_preserve = _measure_ticks(5, "follow_strength=1.0, K=32 (preserve ON)")

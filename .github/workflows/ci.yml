@@ -8,74 +8,11 @@ on:
     branches:
       - main
 
+permissions:
+  contents: read
+
 jobs:
   ci:
-    runs-on: ubuntu-latest
-
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - blender_version: "5.1.0"
-            blender_dir: "blender-5.1.0-linux-x64"
-            url_subdir: "Blender5.1"
-          - blender_version: "4.2.19"
-            blender_dir: "blender-4.2.19-linux-x64"
-            url_subdir: "Blender4.2"
-          - blender_version: "3.6.23"
-            blender_dir: "blender-3.6.23-linux-x64"
-            url_subdir: "Blender3.6"
-
-    env:
-      BLENDER_VERSION: ${{ matrix.blender_version }}
-      BLENDER_DIR: ${{ matrix.blender_dir }}
-
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-
-      - name: Install dev tools
-        run: |
-          pip install ruff pytest
-          python -m pip install --require-hashes --only-binary=:all: --no-deps \
-            -r .github/requirements-ci-numpy.txt \
-            -r .github/requirements-ci-workflows.txt
-
-      - name: Lint — ruff
-        run: ruff check elastic_fit/ tests/ tools/
-
-      - name: Pytest
-        run: pytest tests/
-
-      - name: Cache Blender
-        id: cache-blender
-        uses: actions/cache@v4
-        with:
-          path: ~/blender-cache
-          key: blender-${{ env.BLENDER_VERSION }}-linux-x64
-
-      - name: Download Blender
-        if: steps.cache-blender.outputs.cache-hit != 'true'
-        run: |
-          mkdir -p ~/blender-cache
-          cd ~/blender-cache
-          curl -L -O "https://download.blender.org/release/${{ matrix.url_subdir }}/blender-${{ env.BLENDER_VERSION }}-linux-x64.tar.xz"
-          tar -xJf "blender-${{ env.BLENDER_VERSION }}-linux-x64.tar.xz"
-          rm "blender-${{ env.BLENDER_VERSION }}-linux-x64.tar.xz"
-
-      - name: Install xvfb
-        run: sudo apt-get install -y xvfb
-
-      - name: Build and test
-        run: |
-          BLENDER_BIN="$HOME/blender-cache/${{ env.BLENDER_DIR }}/blender"
-          xvfb-run python tools/deploy.py --blender "$BLENDER_BIN" build
-
-      - name: Functional regression gate
-        uses: ./.github/actions/functional-regression
-        with:
-          blender-dir: ${{ matrix.blender_dir }}
-          blender-version: ${{ matrix.blender_version }}
+    uses: ./.github/workflows/build.yml
+    with:
+      source_sha: ${{ github.sha }}

@@ -165,7 +165,7 @@ def test_matching_bytes_are_ready_for_the_selected_release(subject):
 
 @pytest.mark.parametrize("nightly", [False, True], ids=["stable", "nightly"])
 @pytest.mark.parametrize("scenario", ["matching", "changed", "unsupported"])
-def test_update_attempt_uses_generated_archive_metadata(subject, monkeypatch, tmp_path, nightly, scenario):
+def test_update_attempt_uses_generated_archive_metadata(subject, monkeypatch, tmp_path, nightly, scenario, native_artifacts):
     updater, transport, _ = subject
     addon = tmp_path / "elastic_fit"
     addon.mkdir()
@@ -179,7 +179,7 @@ def test_update_attempt_uses_generated_archive_metadata(subject, monkeypatch, tm
     monkeypatch.setattr(deploy, "_ADDON_DIR", addon)
     monkeypatch.setattr(deploy, "_INIT_PY", init_file)
     metadata_path = tmp_path / "archive-metadata.txt"
-    argv = ["deploy.py", "build", "--skip-test", "--release-metadata", str(metadata_path)]
+    argv = ["deploy.py", "build", "--skip-test", "--native-dir", str(native_artifacts), "--release-metadata", str(metadata_path)]
     if nightly:
         argv.append("--nightly")
     monkeypatch.setattr(sys, "argv", argv)

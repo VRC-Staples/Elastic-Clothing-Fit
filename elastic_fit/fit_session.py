@@ -7,7 +7,7 @@ import bpy
 import numpy as np
 from bpy.props import PointerProperty
 
-from . import deps, saved_fit, state
+from . import saved_fit, state
 from .deformation import PreparedFit
 from .preview_smoothing import PreviewSmoothing, startup_cleanup
 from .state import EFIT_PREFIX, _restore_uvs, _save_uvs
@@ -70,7 +70,7 @@ def start(context, cloth, body, settings) -> "FitPreparation":
         preparation = prepare_fit(context, cloth, body, settings)
         prepared = preparation.prepared
         weights = state._get_proximity_weights(cloth, settings, prepared, initial_fit=True)
-        coordinates = prepared.evaluate(settings, proximity_weights=weights, initial_fit=True, batch_tree=deps.BatchKDTree if deps.PYKDTREE_AVAILABLE else None)
+        coordinates = prepared.evaluate(settings, proximity_weights=weights, initial_fit=True)
 
         saved_fit.stage(cloth, prepared.originals, rollback)
         rollback.callback(_write_coordinates, mesh, prepared.originals, saved_uvs)

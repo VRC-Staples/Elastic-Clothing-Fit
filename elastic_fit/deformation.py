@@ -8,8 +8,111 @@ Blender access and mesh writes belong to the callers.
 """
 
 import time
+from typing import NamedTuple
 
 import numpy as np
+
+
+_FOLLOW_BATCH_SIZE = 1024
+_USE_CONFIGURED_BACKEND = object()
+
+
+class _FollowNeighbors(NamedTuple):
+    rows: np.ndarray
+    weights: np.ndarray
+    totals: np.ndarray
+    rest: np.ndarray
+
+
+class _MathutilsFollow:
+    def __init__(self, fitted):
+        from mathutils.kdtree import KDTree
+
+        self.tree = KDTree(len(fitted))
+        for start in range(0, len(fitted), _FOLLOW_BATCH_SIZE):
+            points = fitted[start : start + _FOLLOW_BATCH_SIZE].tolist()
+            for row, point in enumerate(points, start):
+                self.tree.insert(point, row)
+        self.tree.balance()
+
+    def neighbors(self, rest, count):
+        shape = (len(rest), count)
+        rows = np.empty(shape, dtype=np.int32)
+        distances = np.empty(shape, dtype=np.float64)
+        find = self.tree.find_n
+        for start in range(0, len(rest), _FOLLOW_BATCH_SIZE):
+            stop = min(start + _FOLLOW_BATCH_SIZE, len(rest))
+            batch_rows = []
+            batch_distances = []
+            for point in rest[start:stop].tolist():
+                for _, row, distance in find(point, count):
+                    batch_rows.append(row)
+                    batch_distances.append(distance)
+            rows[start:stop].flat[:] = batch_rows
+            distances[start:stop].flat[:] = batch_distances
+        weights = 1.0 / np.maximum(distances, 0.0001)
+        totals = np.zeros((len(rows), 1), dtype=np.float64)
+        for column in weights.T:
+            totals[:, 0] += column
+        return _FollowNeighbors(rows, weights, totals, rest)
+
+    def apply(self, coordinates, targets, neighbors, fitted_disp, strength):
+        rows, weights, totals, rest = neighbors
+        dtype = np.result_type(fitted_disp[0, 0], 1.0)
+        weighted = np.zeros((len(rows), 3), dtype=dtype)
+        # Sum in native neighbor order to preserve the scalar backend's rounding.
+        for indices, column in zip(rows.T, weights.T):
+            weighted += fitted_disp[indices] * column.astype(dtype, copy=False)[:, None]
+        valid = totals > 0.0
+        weighted *= np.divide(1.0, totals, out=np.zeros_like(totals), where=valid).astype(dtype, copy=False)
+        dx, dy, dz = np.abs(weighted).T
+        mask = valid[:, 0] & (dx + dy + dz >= 1e-7)
+        coordinates[targets[mask]] = rest[mask] + weighted[mask] * strength
+
+
+class _BatchFollow:
+    def __init__(self, fitted, factory):
+        self.tree = factory(fitted.astype(np.float32))
+
+    def neighbors(self, rest, count):
+        rest = rest.astype(np.float32)
+        distances, rows = self.tree.query(rest, k=count)
+        shape = (len(rest), count)
+        weights = 1.0 / np.maximum(distances.reshape(shape), np.float32(1e-4))
+        return _FollowNeighbors(rows.reshape(shape), weights, weights.sum(axis=1, keepdims=True), rest)
+
+    def apply(self, coordinates, targets, neighbors, fitted_disp, strength):
+        rows, weights, totals, rest = neighbors
+        neighbor_disp = fitted_disp.astype(np.float32)[rows]
+        weighted = (neighbor_disp * weights[:, :, None]).sum(axis=1) / totals
+        mask = np.abs(weighted).sum(axis=1) >= 1e-7
+        if mask.any():
+            coordinates[targets[mask]] = rest[mask] + weighted[mask] * np.float32(strength)
+
+
+class _PreserveFollow:
+    def __init__(self, originals, fitted, targets):
+        self.originals = originals
+        self.fitted = fitted
+        self.targets = np.asarray(targets, dtype=np.int64)
+        self.factory = None
+        self.adapter: _MathutilsFollow | _BatchFollow | None = None
+        self.table: _FollowNeighbors | None = None
+
+    def clear(self):
+        self.factory = None
+        self.adapter = None
+        self.table = None
+
+    def apply(self, coordinates, fitted_positions, strength, count, factory):
+        count = min(count, len(self.fitted))
+        if self.adapter is None or self.factory is not factory:
+            self.adapter = _MathutilsFollow(self.fitted) if factory is None else _BatchFollow(self.fitted, factory)
+            self.factory = factory
+            self.table = None
+        if self.table is None or self.table.rows.shape[1] != count:
+            self.table = self.adapter.neighbors(self.originals[self.targets], count)
+        self.adapter.apply(coordinates, self.targets, self.table, fitted_positions - self.fitted, strength)
 
 
 def compute_proximity_weights(distances, start, end, curve_key):
@@ -32,9 +135,8 @@ class PreparedFit:
     """Own one fit's aligned inputs, topology and derived caches.
 
     Preserved indices are eligible follow targets. Other non-fitted vertices stay fixed.
-    Property values are read without modifying them. A batch_tree class selects
-    the real batch backend. None selects the existing mathutils backend, imported
-    only when preserve-follow needs it. Output buffers never alias the inputs.
+    Property values are read without modifying them. The optional follow_backend
+    supplies the current batch factory, or None for mathutils. Output buffers never alias the inputs.
     """
 
     def __init__(
@@ -50,6 +152,8 @@ class PreparedFit:
         offset_group_weights=None,
         vg_membership=None,
         post_wrap_distances=None,
+        *,
+        follow_backend=None,
     ):
         self.originals = originals
         self.displacements = displacements
@@ -71,7 +175,6 @@ class PreparedFit:
         if any(vi < 0 or vi >= len(originals) for vi in (*self.fitted_indices, *self.preserved_indices)):
             raise ValueError("Fit indices must refer to original vertices")
         self.fitted_array = np.array(self.fitted_indices, dtype=np.int32)
-        self.preserved_array = np.array(self.preserved_indices, dtype=np.int64)
         self.fitted_originals = originals[self.fitted_array]
         self.row_of_vertex = {vi: row for row, vi in enumerate(self.fitted_indices)}
         vertex_rows = np.full(len(originals), -1, dtype=np.int32)
@@ -85,9 +188,8 @@ class PreparedFit:
         np.add.at(degree, self.destination_rows, 1.0)
         self.degree = np.where(degree > 0.0, degree, 1.0)
         self.has_neighbors = degree > 0.0
-        self.follow_tree = None
-        self._follow_factory = None
-        self._preserved_batch_originals = None
+        self._follow_backend = follow_backend
+        self._preserve_follow = _PreserveFollow(originals, self.fitted_originals, self.preserved_indices) if count and self.preserved_indices else None
         self.proximity_key = None
         self.proximity_weights = None
         self.last_timings = {}
@@ -141,65 +243,29 @@ class PreparedFit:
             buf_a, buf_b = buf_b, buf_a
         return buf_a
 
-    def _follow(self, coordinates, pre_offset, p, batch_tree):
-        if p.follow_strength <= 0.0 or not self.preserved_indices or not self.fitted_indices:
+    def clear_follow_cache(self):
+        """Discard derived Preserve-follow data so a benchmark can measure a cold evaluation."""
+        if self._preserve_follow is not None:
+            self._preserve_follow.clear()
+
+    def _apply_follow(self, coordinates, fitted_positions, p, batch_tree):
+        if self._preserve_follow is None or p.follow_strength <= 0.0:
             return
-        count = min(p.follow_neighbors, len(self.fitted_indices))
-        fitted_disp = pre_offset - self.fitted_originals
-        if self.follow_tree is None or self._follow_factory is not batch_tree:
-            if batch_tree is not None:
-                self.follow_tree = batch_tree(self.fitted_originals.astype(np.float32))
-                self._preserved_batch_originals = self.originals[self.preserved_array].astype(np.float32)
-            else:
-                from mathutils.kdtree import KDTree
+        if batch_tree is _USE_CONFIGURED_BACKEND:
+            batch_tree = self._follow_backend() if self._follow_backend is not None else None
+        self._preserve_follow.apply(coordinates, fitted_positions, p.follow_strength, p.follow_neighbors, batch_tree)
 
-                self.follow_tree = KDTree(len(self.fitted_indices))
-                for row, vi in enumerate(self.fitted_indices):
-                    self.follow_tree.insert(self.originals[vi], row)
-                self.follow_tree.balance()
-            self._follow_factory = batch_tree
-        if batch_tree is not None:
-            rest = self._preserved_batch_originals
-            dists, indices = self.follow_tree.query(rest, k=count)
-            inv_d = 1.0 / np.maximum(dists, np.float32(1e-4))
-            weight_sum = inv_d.sum(axis=1, keepdims=True)
-            neighbor_disp = fitted_disp.astype(np.float32)[indices]
-            weighted = (neighbor_disp * inv_d[:, :, None]).sum(axis=1) / weight_sum
-            mask = np.abs(weighted).sum(axis=1) >= 1e-7
-            if mask.any():
-                coordinates[self.preserved_array[mask]] = rest[mask] + weighted[mask] * np.float32(p.follow_strength)
-        else:
-            from mathutils import Vector
-
-            for vi in self.preserved_indices:
-                rest = self.originals[vi]
-                neighbors = self.follow_tree.find_n(Vector(rest), count)
-                tx = ty = tz = total_weight = 0.0
-                for _co, row, distance in neighbors:
-                    displacement = fitted_disp[row]
-                    weight = 1.0 / max(distance, 0.0001)
-                    tx += displacement[0] * weight
-                    ty += displacement[1] * weight
-                    tz += displacement[2] * weight
-                    total_weight += weight
-                if total_weight > 0.0:
-                    inv_weight = 1.0 / total_weight
-                    dx, dy, dz = tx * inv_weight, ty * inv_weight, tz * inv_weight
-                    if abs(dx) + abs(dy) + abs(dz) >= 1e-7:
-                        coordinates[vi] = (rest[0] + dx * p.follow_strength, rest[1] + dy * p.follow_strength, rest[2] + dz * p.follow_strength)
-
-    def evaluate(self, p, proximity_weights=None, batch_tree=None, profile=False, initial_fit=False):
-        """Evaluate the fit, retaining initial-only mesh rounding when requested."""
+    def evaluate(self, p, proximity_weights=None, batch_tree=_USE_CONFIGURED_BACKEND, profile=False, initial_fit=False):
+        """Evaluate the fit. An explicit batch_tree overrides the configured backend."""
         timings = {} if profile else None
-        if profile:
-            start = time.perf_counter()
+        start = time.perf_counter() if timings is not None else 0.0
         offset_delta = p.offset - self.original_offset
         adjusted = self.displacements + self.body_normals * offset_delta if offset_delta != 0.0 else self.displacements
-        if profile:
+        if timings is not None:
             timings["adj"] = time.perf_counter() - start
             start = time.perf_counter()
         smoothed = self._smooth(adjusted, p)
-        if profile:
+        if timings is not None:
             timings["smooth"] = time.perf_counter() - start
             start = time.perf_counter()
         coordinates = self.originals.copy()
@@ -210,7 +276,7 @@ class PreparedFit:
         if initial_fit:
             fitted_positions = fitted_positions.astype(np.float32).astype(np.float64)
         coordinates[self.fitted_array] = fitted_positions
-        if profile:
+        if timings is not None:
             timings["cobuf"] = time.perf_counter() - start
             start = time.perf_counter()
         if self.offset_group_weights and self.original_offset != 0.0:
@@ -225,13 +291,13 @@ class PreparedFit:
                 vertices, normals, weights = self._offset_arrays[name]
                 deltas = normals * (self.original_offset * multiplier * weights[:, None])
                 np.add.at(coordinates, vertices, deltas)
-        if profile:
+        if timings is not None:
             timings["offgrp"] = time.perf_counter() - start
             start = time.perf_counter()
         if initial_fit:
             coordinates[self.fitted_array] = coordinates[self.fitted_array].astype(np.float32)
-        self._follow(coordinates, fitted_positions, p, batch_tree)
-        if profile:
+        self._apply_follow(coordinates, fitted_positions, p, batch_tree)
+        if timings is not None:
             timings["preserve"] = time.perf_counter() - start
             self.last_timings = timings
         return coordinates

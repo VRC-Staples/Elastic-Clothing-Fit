@@ -1,6 +1,6 @@
 import time
 
-from . import deps, fit_session, state
+from . import fit_session, state
 from .preview_smoothing import SmoothingOwnershipError
 
 _last_tick_timings: "dict | None" = None
@@ -37,11 +37,9 @@ def _efit_preview_update(context):
         if developer_mode:
             start = time.perf_counter()
         weights = state._get_proximity_weights(cloth, p, prepared)
-        if developer_mode:
-            proximity_time = time.perf_counter() - start
-        coordinates = prepared.evaluate(p, proximity_weights=weights, batch_tree=deps.BatchKDTree if deps.PYKDTREE_AVAILABLE else None, profile=developer_mode)
-        if developer_mode:
-            start = time.perf_counter()
+        proximity_time = time.perf_counter() - start if developer_mode else 0.0
+        coordinates = prepared.evaluate(p, proximity_weights=weights, profile=developer_mode)
+        start = time.perf_counter() if developer_mode else 0.0
         cloth.data.vertices.foreach_set("co", coordinates.ravel())
         cloth.data.update()
         if developer_mode:

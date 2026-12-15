@@ -35,6 +35,47 @@ def settings(**changes):
     return SimpleNamespace(**values)
 
 
+def test_prepared_fit_reuses_follow_queries_until_count_or_backend_changes(numeric):
+    calls = []
+
+    class BatchTree:
+        def __init__(self, _points):
+            calls.append("build")
+
+        def query(self, _points, k):
+            calls.append(k)
+            if k == 1:
+                return np.array([1], dtype=np.float32), np.array([0])
+            return np.array([[1, 3]], dtype=np.float32), np.array([[0, 1]])
+
+    class OtherBatchTree(BatchTree):
+        pass
+
+    original = np.array([[0.0, 0.0, 0.0], [4.0, 0.0, 0.0], [1.0, 0.0, 0.0]])
+    args = (original, np.array([[0.0, 0.0, 4.0], [0.0, 0.0, 8.0]]), [0, 1], np.empty((0, 2), dtype=np.int32), np.zeros((2, 3)))
+    backend = BatchTree
+    prepared = numeric.PreparedFit(*args, preserved_indices=[2], follow_backend=lambda: backend)
+
+    full = settings(fit_amount=1.0, follow_strength=1.0, follow_neighbors=8)
+    half = settings(fit_amount=0.5, follow_strength=0.5, follow_neighbors=2)
+    one = settings(fit_amount=1.0, follow_strength=1.0, follow_neighbors=1)
+    assert prepared.evaluate(full)[2, 2] == pytest.approx(5.0)
+    assert prepared.evaluate(half)[2, 2] == pytest.approx(1.25)
+    assert calls == ["build", 2]
+
+    assert prepared.evaluate(one)[2, 2] == 4.0
+    backend = OtherBatchTree
+    assert prepared.evaluate(one)[2, 2] == 4.0
+    other = numeric.PreparedFit(*args, preserved_indices=[2], follow_backend=lambda: backend)
+    assert other.evaluate(one)[2, 2] == 4.0
+    assert calls == ["build", 2, 1, "build", 1, "build", 1]
+
+    calls.clear()
+    prepared.clear_follow_cache()
+    assert prepared.evaluate(one)[2, 2] == 4.0
+    assert calls == ["build", 1]
+
+
 def test_sparse_fitted_rows_scatter_to_their_vertices_without_mutating_inputs(numeric):
     original = np.arange(27, dtype=np.float64).reshape(9, 3)
     displacement = np.array([[2.0, 0.0, 0.0], [0.0, 4.0, 0.0]])

@@ -1,6 +1,4 @@
-# Preserve-follow uses batch queries when pykdtree is available.
-#   - Check `deps.PYKDTREE_AVAILABLE` before using `deps.BatchKDTree`.
-#   - When unavailable (unsupported platform / install failed), fall back to mathutils.KDTree.
+"""Select the Preserve-follow backend once per add-on registration."""
 
 import pathlib
 import platform
@@ -11,11 +9,25 @@ import sys
 import bpy
 
 
-#: True once pykdtree has been successfully imported.
-PYKDTREE_AVAILABLE: bool = False
 
-#: The pykdtree.kdtree.KDTree class, or None when not available.
+# None selects Blender's KDTree. Keep the factory identity stable for PreparedFit.
 BatchKDTree = None
+
+
+def follow_backend():
+    return BatchKDTree
+
+
+def shutdown():
+    global BatchKDTree
+    BatchKDTree = None
+
+
+def _windows_cache() -> pathlib.Path:
+    folder = bpy.utils.user_resource("CONFIG", path="elastic_fit/native", create=True)
+    if not folder:
+        raise OSError("Blender could not create the Preserve-follow library cache")
+    return pathlib.Path(folder)
 
 
 def _modules_path() -> str:
@@ -29,14 +41,13 @@ def _ensure_sys_path(modules_path: str) -> None:
 
 
 def _try_import() -> bool:
-    global PYKDTREE_AVAILABLE, BatchKDTree
+    global BatchKDTree
     try:
         from pykdtree.kdtree import KDTree as _pyKDTree
 
         BatchKDTree = _pyKDTree
-        PYKDTREE_AVAILABLE = True
         return True
-    except ImportError:
+    except (ImportError, OSError, ValueError):
         return False
 
 
@@ -102,6 +113,8 @@ def _install_bundled_wheel(modules_path: str) -> bool:
                 "-m",
                 "pip",
                 "install",
+                "--no-index",
+                "--disable-pip-version-check",
                 "--no-deps",
                 "--upgrade",
                 "--target",
@@ -121,11 +134,18 @@ def _install_bundled_wheel(modules_path: str) -> bool:
 
 
 def attempt_import() -> bool:
-    """Try an existing pykdtree import before installing a matching wheel.
+    """Prefer Rust, then the transition wheel, then Blender's KDTree."""
+    global BatchKDTree
+    shutdown()
+    try:
+        from ._native_tree import load_backend
 
-    Return False if neither path loads the backend. Preserve-follow can then
-    use mathutils.KDTree.
-    """
+        BatchKDTree = load_backend(pathlib.Path(__file__).resolve().parent / "native", _windows_cache)
+    except (ImportError, OSError, ValueError, AttributeError, RuntimeError) as exc:
+        print(f"[ECF] Cannot load native Preserve-follow: {exc}. Trying pykdtree.")
+    if BatchKDTree is not None:
+        return True
+
     modules_path = _modules_path()
     _ensure_sys_path(modules_path)
 

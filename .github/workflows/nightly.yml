@@ -8,135 +8,57 @@ on:
       - dev
   workflow_dispatch:
 
+permissions: {}
+
 jobs:
-  nightly:
-    runs-on: ubuntu-latest
+  source:
+    # Scheduled runs start on the default branch. Resolve dev once for the entire run.
+    if: github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
-
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - blender_version: "5.1.0"
-            blender_dir: "blender-5.1.0-linux-x64"
-            url_subdir: "Blender5.1"
-            primary: true
-          - blender_version: "4.2.19"
-            blender_dir: "blender-4.2.19-linux-x64"
-            url_subdir: "Blender4.2"
-            primary: false
-          - blender_version: "3.6.23"
-            blender_dir: "blender-3.6.23-linux-x64"
-            url_subdir: "Blender3.6"
-            primary: false
-
-    env:
-      BLENDER_VERSION: ${{ matrix.blender_version }}
-      BLENDER_DIR: ${{ matrix.blender_dir }}
-
+    outputs:
+      sha: ${{ steps.checkout.outputs.commit }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - id: checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
+          ref: ${{ github.ref == 'refs/heads/dev' && github.sha || 'refs/heads/dev' }}
           persist-credentials: false
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-
-      - name: Install dev tools
-        run: |
-          pip install ruff pytest
-          python -m pip install --require-hashes --only-binary=:all: \
-            --no-deps -r .github/requirements-ci-numpy.txt \
-            -r .github/requirements-ci-workflows.txt
-
-      - name: Lint — ruff
-        run: ruff check elastic_fit/ tests/ tools/
-
-      - name: Pytest
-        run: pytest tests/
-
-      - name: Cache Blender
-        id: cache-blender
-        uses: actions/cache@v4
-        with:
-          path: ~/blender-cache
-          key: blender-${{ env.BLENDER_VERSION }}-linux-x64
-
-      - name: Download Blender
-        if: steps.cache-blender.outputs.cache-hit != 'true'
-        run: |
-          mkdir -p ~/blender-cache
-          cd ~/blender-cache
-          release_dir="https://download.blender.org/release"
-          release_dir="$release_dir/${{ matrix.url_subdir }}"
-          curl -L -O "$release_dir/$BLENDER_DIR.tar.xz"
-          tar -xJf "$BLENDER_DIR.tar.xz"
-          rm "blender-${{ env.BLENDER_VERSION }}-linux-x64.tar.xz"
-
-      - name: Install xvfb
-        run: sudo apt-get install -y xvfb
-
-      - name: Build and test
-        id: build
-        run: |
-          BLENDER_BIN="$HOME/blender-cache/${{ env.BLENDER_DIR }}/blender"
-          xvfb-run python tools/deploy.py --blender "$BLENDER_BIN" \
-            build --nightly --release-metadata archive-metadata.txt
-          archives=(ElasticClothingFit-v*-nightly-*.zip)
-          if [[ ${#archives[@]} -ne 1 || ! -f "${archives[0]}" ]]; then
-            echo '::error::Expected exactly one nightly archive'
-            exit 1
-          fi
-          printf 'archive=%s\n' "${archives[0]}" >> "$GITHUB_OUTPUT"
-
-      - name: Functional regression gate
-        uses: ./.github/actions/functional-regression
-        with:
-          blender-dir: ${{ matrix.blender_dir }}
-          blender-version: ${{ matrix.blender_version }}
-          archive: ${{ steps.build.outputs.archive }}
-
-      - name: Upload nightly release artifact
-        if: ${{ success() && matrix.primary }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: nightly-zip
-          path: |
-            ${{ steps.build.outputs.archive }}
-            archive-metadata.txt
-          if-no-files-found: error
-          retention-days: 1
+  nightly:
+    needs: source
+    permissions:
+      contents: read
+    uses: ./.github/workflows/build.yml
+    with:
+      source_sha: ${{ needs.source.outputs.sha }}
+      nightly: true
 
   publish-nightly:
     runs-on: ubuntu-latest
-    needs: [nightly]
+    needs: [source, nightly]
     permissions:
       contents: write
 
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
       - name: Checkout nightly verifier
-        uses: actions/checkout@v4
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ needs.source.outputs.sha }}
           fetch-depth: 5
           persist-credentials: false
 
       - name: Download nightly release artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          name: nightly-zip
+          artifact-ids: ${{ needs.nightly.outputs.archive_id }}
           path: dist
 
       - name: Publish rolling nightly release
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SOURCE_SHA: ${{ needs.source.outputs.sha }}
         run: |
           shopt -s nullglob
           zips=(dist/ElasticClothingFit-v*-nightly-*.zip)
@@ -161,7 +83,7 @@ jobs:
           > [!WARNING]
           > $warning
 
-          Auto-built from \`dev\` @ $GITHUB_SHA
+          Auto-built from \`dev\` @ $SOURCE_SHA
 
           Auto-build Run Status: $run_url/$GITHUB_RUN_ID
 
@@ -178,4 +100,4 @@ jobs:
             --title "Nightly Dev Build $(date -u '+%Y-%m-%d')" \
             --notes "$NOTES" \
             --prerelease \
-            --target dev
+            --target "$SOURCE_SHA"

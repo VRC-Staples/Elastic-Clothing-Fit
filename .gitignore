@@ -8,6 +8,7 @@ wiki/
 docs/
 *.blend*
 elastic_fit/_dev_mode
+/elastic_fit/native/
 artifacts/
 mock-update-server.ps1
 dev-install.ps1

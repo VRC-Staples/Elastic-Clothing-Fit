@@ -118,7 +118,7 @@ def _find_blender(cli_override=None):
     return None
 
 
-def _build_zip(version, nightly=False):
+def _build_zip(version, nightly=False, *, native_members=None):
     """
     Build the release zip from the elastic_fit/ directory.
     Excludes .pyc files and __pycache__ directories.
@@ -133,11 +133,14 @@ def _build_zip(version, nightly=False):
     zip_path = _ROOT / zip_name
     with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
         for f in _ADDON_DIR.rglob("*"):
-            if f.suffix == ".pyc" or "__pycache__" in f.parts:
+            if f.suffix == ".pyc" or "__pycache__" in f.parts or f.relative_to(_ADDON_DIR).parts[0] == "native":
                 continue
             if f.name in {"_dev_mode", "_nightly.txt"}:
                 continue
             zf.write(f, f.relative_to(_ROOT))
+        if native_members:
+            for name, data in native_members.items():
+                zf.writestr(name, data)
         if nightly_stamp is not None:
             try:
                 result = subprocess.run(
@@ -276,7 +279,20 @@ def cmd_build(args):
             "         then commit the downloaded .whl files before building."
         )
 
-    zip_path = _build_zip(version, nightly=nightly)
+    members = None
+    if args.native_dir:
+        if __package__:
+            from .build_native import archive_members
+        else:
+            from build_native import archive_members
+        try:
+            members = archive_members(args.native_dir, host_only=args.host_only)
+        except (OSError, ValueError) as exc:
+            print(f"ERROR: Cannot package Preserve-follow: {exc}", file=sys.stderr)
+            return 1
+    if args.host_only:
+        version += "-local"
+    zip_path = _build_zip(version, nightly=nightly, native_members=members)
     print(f"Built: {zip_path}")
     if args.release_metadata is None:
         print(f"SHA256: {_sha256_file(zip_path)}")
@@ -383,6 +399,8 @@ def main():
     sub = parser.add_subparsers(dest="command", required=True)
 
     build_p = sub.add_parser("build", help="Build zip from source and run deployment test")
+    build_p.add_argument("--native-dir", type=pathlib.Path, help="Directory with verified Preserve-follow artifacts for all four targets")
+    build_p.add_argument("--host-only", action="store_true", help="Build a local test ZIP with only this host's native library")
     build_p.add_argument("--skip-test", action="store_true", dest="skip_test", help="Build zip only, skip deployment test")
     build_p.add_argument("--nightly", action="store_true", help="Name zip with nightly timestamp suffix (ElasticClothingFit-vX.Y.Z-nightly-YYYYMMDDHHMM.zip)")
     build_p.add_argument(
@@ -419,6 +437,10 @@ def main():
     args = parser.parse_args()
 
     if args.command == "build":
+        if (args.nightly or args.release_metadata) and (not args.native_dir or args.host_only):
+            parser.error("Release and nightly builds require --native-dir with all four targets")
+        if args.host_only and not args.native_dir:
+            parser.error("--host-only requires --native-dir")
         sys.exit(cmd_build(args))
     elif args.command == "select":
         sys.exit(cmd_select(args))

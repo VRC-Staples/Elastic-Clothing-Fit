@@ -376,13 +376,13 @@ def _check_native_preserve_follow(backend_name, batch_tree):
     epsilon = 3 * 2.0**-21
     original = np.array([[32.0, 1.0, 0.0], [32.0, -1.0, 0.0], [0.0, 0.0, 0.0]])
     previous_error = state._efit_last_error
-    previous_backend_available = deps.PYKDTREE_AVAILABLE
+    previous_backend = deps.follow_backend()
     mesh = bpy.data.meshes.new("ECF_FollowPrecision")
     mesh.from_pydata(original.tolist(), [], [])
     precision_cloth = bpy.data.objects.new("ECF_FollowPrecision", mesh)
     bpy.context.collection.objects.link(precision_cloth)
     try:
-        deps.PYKDTREE_AVAILABLE = batch_tree is not None
+        deps.BatchKDTree = batch_tree
         for group_offsets in (False, True):
             groups = [SimpleNamespace(group_name="A", influence=200)] if group_offsets else []
             settings = SimpleNamespace(
@@ -404,6 +404,7 @@ def _check_native_preserve_follow(backend_name, batch_tree):
                 preserved_indices=[2],
                 original_offset=epsilon,
                 offset_group_weights={"A": {0: 1.0, 1: 1.0}} if group_offsets else {},
+                follow_backend=deps.follow_backend,
             )
             initial = prepared.evaluate(settings, batch_tree=batch_tree, initial_fit=True)
             mesh.vertices.foreach_set("co", initial.ravel())
@@ -437,17 +438,17 @@ def _check_native_preserve_follow(backend_name, batch_tree):
     finally:
         fit_session.retire()
         state._efit_last_error = previous_error
-        deps.PYKDTREE_AVAILABLE = previous_backend_available
+        deps.BatchKDTree = previous_backend
         bpy.data.objects.remove(precision_cloth, do_unlink=True)
         bpy.data.meshes.remove(mesh)
 
 
 print("\n=== Native preserve-follow contracts ===")
 _check_native_preserve_follow("mathutils", None)
-if deps.PYKDTREE_AVAILABLE:
-    _check_native_preserve_follow("pykdtree", deps.BatchKDTree)
+if deps.follow_backend() is not None:
+    _check_native_preserve_follow("batch", deps.follow_backend())
 else:
-    print("[SKIP] Native preserve-follow batch checks: pykdtree is unavailable")
+    print("[SKIP] Native preserve-follow batch checks: no batch backend is available")
 
 
 def check_linked_saved_fit():

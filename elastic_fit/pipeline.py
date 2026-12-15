@@ -9,7 +9,7 @@ from mathutils.bvhtree import BVHTree
 import bmesh
 import bpy
 
-from . import state
+from . import deps, state
 from .deformation import PreparedFit
 from .state import EFIT_PREFIX, _calc_subdivisions
 from .properties import _resolve_vg_name
@@ -345,4 +345,5 @@ def _efit_transfer_displacements(cloth, proxy, proxy_pre, proxy_post, body, orig
         offset_group_weights=offset_group_weights,
         vg_membership=vg_membership,
         post_wrap_distances=post_wrap_distances,
+        follow_backend=deps.follow_backend,
     )

@@ -223,6 +223,7 @@ def unregister():
     bpy.app.handlers.undo_post.remove(_efit_retire_preview_after_undo)
     bpy.app.handlers.redo_post.remove(_efit_retire_preview_after_undo)
     fit_session.unregister()
+    deps.shutdown()
     del bpy.types.Scene.efit_props
     for c in reversed(_classes):
         bpy.utils.unregister_class(c)

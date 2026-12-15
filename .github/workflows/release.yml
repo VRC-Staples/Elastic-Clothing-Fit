@@ -32,17 +32,18 @@ jobs:
       version: ${{ steps.resolve.outputs.version }}
       should_release: ${{ steps.decide.outputs.should_release }}
       publish_mode: ${{ steps.decide.outputs.publish_mode }}
-      head_sha: ${{ steps.resolve.outputs.head_sha }}
+      head_sha: ${{ steps.checkout.outputs.commit }}
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        id: checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
           persist-credentials: false
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.11'
 
@@ -54,10 +55,8 @@ jobs:
             echo "::error::Could not resolve a numeric version from bl_info"
             exit 1
           fi
-          HEAD_SHA="${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "head_sha=$HEAD_SHA" >> "$GITHUB_OUTPUT"
-          echo "::notice::Resolved version $VERSION at $HEAD_SHA"
+          echo "::notice::Resolved version $VERSION at ${{ steps.checkout.outputs.commit }}"
 
       - name: Decide if we should release
         id: decide
@@ -149,37 +148,11 @@ jobs:
     name: Build release
     needs: [setup]
     if: needs.setup.outputs.should_release == 'true'
-    runs-on: ubuntu-latest
     permissions:
       contents: read
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.setup.outputs.head_sha }}
-          persist-credentials: false
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-
-      - name: Build release zip
-        env:
-          VERSION: ${{ needs.setup.outputs.version }}
-        run: |
-          python tools/deploy.py build --skip-test --release-metadata archive-metadata.txt
-          test -f "ElasticClothingFit-v${VERSION}.zip"
-
-      - name: Store the release zip
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: stable-release
-          path: |
-            ElasticClothingFit-v${{ needs.setup.outputs.version }}.zip
-            archive-metadata.txt
-          if-no-files-found: error
+    uses: ./.github/workflows/build.yml
+    with:
+      source_sha: ${{ needs.setup.outputs.head_sha }}
 
   publish:
     name: Publish release
@@ -199,15 +172,15 @@ jobs:
 
     steps:
       - name: Checkout release verifier
-        uses: actions/checkout@v4
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           ref: ${{ needs.setup.outputs.head_sha }}
           persist-credentials: false
 
       - name: Download this run's release zip
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          name: stable-release
+          artifact-ids: ${{ needs.build.outputs.archive_id }}
           path: dist
 
       - name: Verify and publish stable archive

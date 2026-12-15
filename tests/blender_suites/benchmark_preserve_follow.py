@@ -142,7 +142,7 @@ results_by_k = {}
 
 for K in [4, 8, 16, 32]:
     p.follow_neighbors = K
-    live.prepared.follow_tree = None
+    live.prepared.clear_follow_cache()
     p.fit_amount = max(0.0, min(1.0, p.fit_amount + 0.01))
 
     times_k = _measure_ticks(3, f"K={K:3d}")

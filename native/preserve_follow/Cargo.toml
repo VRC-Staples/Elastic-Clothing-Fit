@@ -1,0 +1,12 @@
+[package]
+name = "preserve-follow"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+name = "ecf_tree"
+crate-type = ["cdylib"]
+
+[dependencies]
+rayon = "1.12"

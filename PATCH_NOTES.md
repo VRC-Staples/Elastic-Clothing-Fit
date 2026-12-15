@@ -10,6 +10,7 @@
 - Failed fits no longer leave temporary proxy geometry behind.
 - Renaming clothing during preview no longer disconnects the fit or lets another mesh inherit it.
 
+- Preserve-follow tries the bundled Rust library first. The same library works across Python versions on each platform. The `pykdtree` wheels are deprecated but remain available for Python 3.10 and 3.11 during the transition. Blender's KDTree remains the fallback if neither backend loads. The add-on does not uninstall existing packages.
 ## v1.0.6
 
 ### Bug fixes
