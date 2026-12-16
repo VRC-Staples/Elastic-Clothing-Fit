@@ -8,7 +8,8 @@ def factories(names, directory: Path):
     result = {}
     if "pykdtree" in names:
         module = import_module("pykdtree.kdtree")
-        if not module.__file__ or Path(module.__file__).resolve().parent != directory / "pykdtree":
+        # Windows runners can reach the temporary directory through a junction.
+        if not module.__file__ or Path(module.__file__).resolve().parent != directory.resolve() / "pykdtree":
             raise RuntimeError("Expected the unpacked reference wheel")
         result["pykdtree"] = module.KDTree
     if "rust" in names:
