@@ -20,8 +20,9 @@ BACKENDS = ("pykdtree", "rust")
 
 def reference_wheel() -> Path:
     tag = f"cp{sys.version_info.major}{sys.version_info.minor}"
-    mac = "macosx*arm64" if platform.machine().lower() in ("arm64", "aarch64") else "macosx*x86_64"
-    suffix = {"win32": "win_amd64", "linux": "manylinux*x86_64", "darwin": mac}[sys.platform]
+    suffix = {"win32": "win_amd64", "linux": "manylinux*x86_64"}.get(sys.platform)
+    if suffix is None or platform.machine().lower() not in ("amd64", "x86_64"):
+        raise SystemExit("The reference wheel comparison requires Windows x64 or Linux x64.")
     pattern = f"pykdtree-*-{tag}-{tag}-{suffix}.whl"
     wheels = list((HERE.parents[1] / "elastic_fit" / "wheels").glob(pattern))
     if len(wheels) != 1:

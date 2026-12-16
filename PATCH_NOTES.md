@@ -15,6 +15,7 @@ These changes are in the development checkout. They are not part of the publishe
 
 ### Performance and compatibility
 
+- The next release supports Windows x64 and Linux x64 only. It no longer includes native libraries or Python wheels for Intel or Apple silicon Macs.
 - Initial Fit and live Preview share the same calculation. Each Preview reuses its own Preserve-follow neighbor lookup until the effective neighbor count or backend changes. Frozen vertices stay fixed, and per-group offset changes do not feed Preserve-follow.
 - The Blender KDTree fallback batches setup and queries. In earlier paired tests on a synthetic 10,242-vertex garment with eight neighbors, caching lowered median warm Preview time from 79.0 to 51.2 ms. A separate test measured cold Preserve-follow at 56.2 ms before batching and 26.8 ms after. Neither result establishes a whole-Fit speedup on real garments.
 - Proxy transfer reuses face indices and coordinate buffers. When fitted and preserved points tie, the fitted point still wins.

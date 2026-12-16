@@ -18,8 +18,6 @@ def native_artifacts(tmp_path):
     root = tmp_path / "native"
     for target, name in (
         ("windows-x64", "ecf_tree.dll"),
-        ("macos-arm64", "libecf_tree.dylib"),
-        ("macos-x64", "libecf_tree.dylib"),
         ("linux-x64", "libecf_tree.so"),
     ):
         directory = root / target

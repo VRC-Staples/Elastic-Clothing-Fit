@@ -14,8 +14,6 @@ without fetching it. It uses mathutils.KDTree when pykdtree is unavailable.
 Wheel targets:
     CPython 3.10, 3.11, and 3.13
     Windows x86_64 (win_amd64)
-    macOS Intel (macosx_13_0_x86_64)
-    macOS Apple Silicon (macosx_14_0_arm64)
     Linux x86_64 (manylinux2014_x86_64)
 """
 
@@ -43,8 +41,6 @@ _wheel_tags = _load_wheel_tags()
 
 _PLATFORM_TAGS = [
     "win_amd64",
-    "macosx_13_0_x86_64",
-    "macosx_14_0_arm64",
     "manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64",
 ]
 

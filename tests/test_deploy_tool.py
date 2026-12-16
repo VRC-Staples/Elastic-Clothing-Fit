@@ -1,3 +1,4 @@
+import json
 import pathlib
 import subprocess
 import sys
@@ -146,16 +147,17 @@ def test_incomplete_release_cannot_replace_archive(monkeypatch, tmp_path, native
     monkeypatch.setattr(deploy, "_ADDON_DIR", tmp_path / "elastic_fit")
     archive = tmp_path / f"ElasticClothingFit-v{deploy._read_version()}.zip"
     archive.write_bytes(b"previous release")
-    directory = native_artifacts / "macos-arm64"
-    library = directory / "libecf_tree.dylib"
+    directory = native_artifacts / "linux-x64"
+    library = directory / "libecf_tree.so"
     if damage == "missing":
         library.unlink()
     elif damage == "changed":
         library.write_bytes(b"wrong data")
     elif damage == "wrong-platform":
-        directory.rename(tmp_path / "wrong")
-        (native_artifacts / "macos-x64").rename(directory)
-        (tmp_path / "wrong").rename(native_artifacts / "macos-x64")
+        manifest = directory / "manifest.json"
+        info = json.loads(manifest.read_bytes())
+        info["target"] = "windows-x64"
+        manifest.write_text(json.dumps(info), encoding="utf-8")
     else:
         (directory / "licenses.txt").unlink()
     monkeypatch.setattr(sys, "argv", ["deploy.py", "build", "--skip-test", "--native-dir", str(native_artifacts)])
@@ -177,17 +179,17 @@ def test_universal_zip_contains_only_verified_native_members(monkeypatch, tmp_pa
         deploy.main()
     assert result.value.code == 0
     with zipfile.ZipFile(next(tmp_path.glob("*.zip"))) as archive:
-        assert len(archive.namelist()) == 12
-        for directory in native_artifacts.iterdir():
-            for entry in directory.iterdir():
-                if entry.suffix != ".npz":
-                    name = f"elastic_fit/native/{directory.name}/{entry.name}"
-                    if entry.suffix == ".json":
-                        import json
-
-                        assert json.loads(archive.read(name)) == json.loads(entry.read_bytes())
-                    else:
-                        assert archive.read(name) == entry.read_bytes()
+        expected = {
+            f"elastic_fit/native/{entry.relative_to(native_artifacts).as_posix()}": entry
+            for entry in native_artifacts.glob("*/*")
+            if entry.suffix != ".npz"
+        }
+        assert sorted(archive.namelist()) == sorted(expected)
+        for name, entry in expected.items():
+            if entry.suffix == ".json":
+                assert json.loads(archive.read(name)) == json.loads(entry.read_bytes())
+            else:
+                assert archive.read(name) == entry.read_bytes()
 
 
 def test_archive_metadata_requires_a_blender_minimum_in_bl_info(tmp_path):

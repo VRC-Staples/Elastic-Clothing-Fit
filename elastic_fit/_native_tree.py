@@ -13,20 +13,14 @@ ABI = 1
 LIBRARIES = {
     "windows-x64": "ecf_tree.dll",
     "linux-x64": "libecf_tree.so",
-    "macos-x64": "libecf_tree.dylib",
-    "macos-arm64": "libecf_tree.dylib",
 }
 
 
 def host_target():
     machine = platform.machine().lower()
-    if ct.sizeof(ct.c_void_p) != 8:
+    if ct.sizeof(ct.c_void_p) != 8 or machine not in ("amd64", "x86_64"):
         return None
-    if machine in ("amd64", "x86_64"):
-        return {"win32": "windows-x64", "linux": "linux-x64", "darwin": "macos-x64"}.get(sys.platform)
-    if sys.platform == "darwin" and machine in ("arm64", "aarch64"):
-        return "macos-arm64"
-    return None
+    return {"win32": "windows-x64", "linux": "linux-x64"}.get(sys.platform)
 
 
 def manifest(target, binary):

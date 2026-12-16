@@ -39,6 +39,8 @@ For developer documentation, see the [Wiki](../../wiki).
 
 ## Installation
 
+Starting with the next release, Elastic Clothing Fit supports Windows x64 and Linux x64 only. It no longer supports macOS.
+
 1. Download the `ElasticClothingFit-v<version>.zip` asset from [Releases](../../releases).
 2. In Blender, open **Edit > Preferences > Add-ons**.
 3. Use **Install from Disk** (called **Install** in older versions) and select the ZIP.
@@ -46,7 +48,7 @@ For developer documentation, see the [Wiki](../../wiki).
 
 The panel appears in **View3D > Sidebar (N) > .Staples. ECF**.
 
-The release ZIP includes native Preserve-follow libraries for Windows x64, Linux x64, and Intel and Apple silicon Macs. You do not need to install Rust. If the native library cannot load, the add-on can still use `pykdtree` during the transition. The bundled Python wheels are deprecated. Leave existing installations in place because other add-ons can use them.
+The release ZIP includes native Preserve-follow libraries for both platforms. You do not need to install Rust. If the native library cannot load, the add-on can still use `pykdtree` during the transition. The bundled Python wheels are deprecated. Leave existing installations in place because other add-ons can use them.
 
 ## Usage
 

@@ -30,12 +30,6 @@ jobs:
           - platform: windows-x64
             runner: windows-2022
             numpy_sha256: 77e76d932c49a75617c6d13464e41203cd410956614d0a0e999b25e9e8d27eec
-          - platform: macos-x64
-            runner: macos-26-intel
-            numpy_sha256: 23b46bb6d8ecb68b58c09944483c135ae5f0e9b8d8858ece5e4ead783771d2a9
-          - platform: macos-arm64
-            runner: macos-26
-            numpy_sha256: a1988292870c7cb9d0ebb4cc96b4d447513a9644801de54606dc7aabf2b7d920
     env:
       RUSTUP_TOOLCHAIN: '1.95.0'
     defaults:

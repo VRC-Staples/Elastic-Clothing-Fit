@@ -69,11 +69,6 @@ def _platform_tag() -> str:
         if machine == "arm64":
             return "win_arm64"
 
-    if system == "Darwin":
-        if machine == "arm64":
-            return "macosx_14_0_arm64"
-        return "macosx_13_0_x86_64"
-
     if system == "Linux":
         if machine in ("x86_64", "amd64"):
             return "manylinux2014_x86_64"

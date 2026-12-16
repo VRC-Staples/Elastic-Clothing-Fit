@@ -13,12 +13,12 @@ from tools import fetch_wheels
 def test_fetch_wheels_includes_standard_python_313_and_preserves_older_targets(monkeypatch, tmp_path):
     platforms = (
         "win_amd64",
-        "macosx_13_0_x86_64",
-        "macosx_14_0_arm64",
         "manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64",
     )
     expected = {f"pykdtree-1.4.3-{python}-{python}-{platform}.whl" for python in ("cp310", "cp311", "cp313") for platform in platforms}
     excluded = {
+        "pykdtree-1.4.3-cp311-cp311-macosx_13_0_x86_64.whl",
+        "pykdtree-1.4.3-cp311-cp311-macosx_14_0_arm64.whl",
         "pykdtree-1.4.3-cp313-cp313t-win_amd64.whl",
         "pykdtree-1.4.3-cp313-cp313-win_arm64.whl",
         "pykdtree-1.4.3-cp312-cp312-win_amd64.whl",

@@ -1,4 +1,4 @@
-"""Build one host's Preserve-follow artifact. Combine the four target directories before deployment."""
+"""Build one host's Preserve-follow artifact. Combine the Windows and Linux directories before deployment."""
 
 import argparse
 from importlib.util import module_from_spec, spec_from_file_location

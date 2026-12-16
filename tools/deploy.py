@@ -399,7 +399,7 @@ def main():
     sub = parser.add_subparsers(dest="command", required=True)
 
     build_p = sub.add_parser("build", help="Build zip from source and run deployment test")
-    build_p.add_argument("--native-dir", type=pathlib.Path, help="Directory with verified Preserve-follow artifacts for all four targets")
+    build_p.add_argument("--native-dir", type=pathlib.Path, help="Directory with verified Preserve-follow artifacts for Windows x64 and Linux x64")
     build_p.add_argument("--host-only", action="store_true", help="Build a local test ZIP with only this host's native library")
     build_p.add_argument("--skip-test", action="store_true", dest="skip_test", help="Build zip only, skip deployment test")
     build_p.add_argument("--nightly", action="store_true", help="Name zip with nightly timestamp suffix (ElasticClothingFit-vX.Y.Z-nightly-YYYYMMDDHHMM.zip)")
@@ -438,7 +438,7 @@ def main():
 
     if args.command == "build":
         if (args.nightly or args.release_metadata) and (not args.native_dir or args.host_only):
-            parser.error("Release and nightly builds require --native-dir with all four targets")
+            parser.error("Release and nightly builds require --native-dir with Windows x64 and Linux x64 artifacts")
         if args.host_only and not args.native_dir:
             parser.error("--host-only requires --native-dir")
         sys.exit(cmd_build(args))
