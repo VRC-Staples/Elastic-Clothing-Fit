@@ -75,7 +75,10 @@ if result != {"FINISHED"}:
     print(f"[ERROR] efit.fit returned {result}")
     sys.exit(1)
 
-_, live = fit_session.current(bpy.context)
+session = fit_session.current(bpy.context)
+if session is None:
+    raise RuntimeError("Fit did not leave a live Preview for the benchmark.")
+_, live = session
 fitted_indices = live.prepared.fitted_indices
 print(f"  fitted_indices: {len(fitted_indices)}")
 print(f"  Total vertices: {len(cloth.data.vertices)}")

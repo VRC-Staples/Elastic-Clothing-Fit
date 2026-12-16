@@ -204,27 +204,28 @@ def _efit_shrinkwrap_proxy(context, proxy, body, all_originals, fitted_indices, 
         )
 
     proxy_pre = [mathutils.Vector(row) for row in pre]
-    proxy_post = [mathutils.Vector(row) for row in post]
-
     if has_preserve and preserved_indices:
-        kd_preserve = KDTree(len(preserved_indices))
-        for i, vi in enumerate(preserved_indices):
-            kd_preserve.insert(all_originals[vi], i)
-        kd_preserve.balance()
+        _pin_preserved_proxy_vertices(proxy_pre, post, all_originals, fitted_indices, preserved_indices)
 
-        kd_fitted = KDTree(len(fitted_indices))
-        for i, vi in enumerate(fitted_indices):
-            kd_fitted.insert(all_originals[vi], i)
-        kd_fitted.balance()
+    return proxy_pre, post
 
-        for pi in range(len(proxy_pre)):
-            pos = proxy_pre[pi]
-            _, _, d_pres = kd_preserve.find(pos)
-            _, _, d_fit = kd_fitted.find(pos)
-            if d_pres < d_fit:
-                proxy_post[pi] = proxy_pre[pi].copy()
 
-    return proxy_pre, proxy_post
+def _pin_preserved_proxy_vertices(proxy_pre, proxy_post, originals, fitted_indices, preserved_indices):
+    nearest = KDTree(len(fitted_indices) + len(preserved_indices))
+    fitted = KDTree(len(fitted_indices))
+    for vi in fitted_indices:
+        nearest.insert(originals[vi], 0)
+        fitted.insert(originals[vi], 0)
+    for vi in preserved_indices:
+        nearest.insert(originals[vi], 1)
+    nearest.balance()
+    fitted.balance()
+
+    for i, position in enumerate(proxy_pre):
+        _, is_preserved, distance = nearest.find(position)
+        # The fitted point wins ties, including distances rounded by Blender.
+        if is_preserved and distance < fitted.find(position)[2]:
+            proxy_post[i] = position.copy()
 
 
 def _build_body_bvh(cloth: bpy.types.Object, body: bpy.types.Object) -> tuple[BVHTree, float]:
@@ -252,8 +253,13 @@ def _measure_body_surface(bvh: BVHTree, position: mathutils.Vector, normal_sign:
     if loc is None or normal is None:
         return distance, None
     outward = normal.normalized() * normal_sign
-    outward_hit, _, _, _ = bvh.ray_cast(position + outward * 0.0001, outward)
-    return (0.0 if outward_hit is not None else distance), outward
+    if distance == 0.0:
+        return 0.0, outward
+    # Cast from the sample itself. The first hit can enter an opposite wall rather than exit the body.
+    _, hit_normal, _, _ = bvh.ray_cast(position, outward)
+    if hit_normal is not None and hit_normal.dot(outward) * normal_sign > 0.0:
+        return 0.0, outward
+    return distance, outward
 
 
 def _efit_transfer_displacements(cloth, proxy, proxy_pre, proxy_post, body, originals, fitted_indices, preserved_indices, p):
@@ -281,8 +287,6 @@ def _efit_transfer_displacements(cloth, proxy, proxy_pre, proxy_post, body, orig
             "or update to a newer Blender version."
         ) from exc
 
-    proxy_polys = proxy.data.polygons
-
     N_fitted = len(fitted_indices)
     cloth_displacements = np.zeros((N_fitted, 3), dtype=np.float64)
     for pos_i, vi in enumerate(fitted_indices):
@@ -292,15 +296,13 @@ def _efit_transfer_displacements(cloth, proxy, proxy_pre, proxy_post, body, orig
         if face_idx is None:
             continue
 
-        face = proxy_polys[face_idx]
-        fv = list(face.vertices)
-
+        fv = proxy_faces[face_idx]
         weights = [1.0 / max((_vi_co - proxy_pre[fi]).length, 0.00001) for fi in fv]
         w_sum = sum(weights)
 
         avg_disp = mathutils.Vector((0.0, 0.0, 0.0))
         for fi, w in zip(fv, weights):
-            avg_disp += (proxy_post[fi] - proxy_pre[fi]) * (w / w_sum)
+            avg_disp += (mathutils.Vector(proxy_post[fi]) - proxy_pre[fi]) * (w / w_sum)
 
         cloth_displacements[pos_i] = [avg_disp.x, avg_disp.y, avg_disp.z]
 

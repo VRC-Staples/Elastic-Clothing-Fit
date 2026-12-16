@@ -121,7 +121,7 @@ class EFIT_OT_preview_cancel(Operator):
     def execute(self, context):
         try:
             cancelled = fit_session.cancel(context)
-        except SmoothingOwnershipError as exc:
+        except (SmoothingOwnershipError, fit_session.PreviewBakeError) as exc:
             self.report({"WARNING"}, str(exc))
             return {"CANCELLED"}
         if not cancelled:

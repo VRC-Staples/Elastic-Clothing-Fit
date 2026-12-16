@@ -31,6 +31,13 @@ class _Preview:
     smoothing: PreviewSmoothing
     saved_uvs: dict | None
     mesh_identity: int
+    layout: saved_fit.PreviewLayout
+
+    def require_layout(self, mesh, *, restore_uvs=False, live=False):
+        try:
+            self.layout.require(mesh, restore_uvs=restore_uvs, live=live)
+        except ValueError as exc:
+            raise PreviewBakeError(str(exc)) from exc
 
 
 _active: _Preview | None = None
@@ -72,16 +79,16 @@ def start(context, cloth, body, settings) -> "FitPreparation":
         weights = state._get_proximity_weights(cloth, settings, prepared, initial_fit=True)
         coordinates = prepared.evaluate(settings, proximity_weights=weights, initial_fit=True)
 
-        saved_fit.stage(cloth, prepared.originals, rollback)
-        rollback.callback(_write_coordinates, mesh, prepared.originals, saved_uvs)
-        _write_coordinates(mesh, coordinates, saved_uvs)
-        _restore_selection(context, (cloth,), cloth, "OBJECT")
-        smoothing = PreviewSmoothing(preparation.preserve_name)
-        owned, obsolete = smoothing.stage(cloth, settings, rollback)
-        rollback.callback(retire)
-        _publish(context, cloth, prepared, smoothing=smoothing, saved_uvs=saved_uvs)
-        smoothing.finish(cloth, owned, previous_modifiers + obsolete)
-        rollback.pop_all()
+        with saved_fit.stage_preview(cloth, prepared.originals, rollback, track_uvs=bool(saved_uvs)) as layout:
+            rollback.callback(_write_coordinates, mesh, prepared.originals, saved_uvs)
+            _write_coordinates(mesh, coordinates, saved_uvs)
+            _restore_selection(context, (cloth,), cloth, "OBJECT")
+            smoothing = PreviewSmoothing(preparation.preserve_name)
+            owned, obsolete = smoothing.stage(cloth, settings, rollback)
+            rollback.callback(retire)
+            _publish(context, cloth, prepared, layout=layout, smoothing=smoothing, saved_uvs=saved_uvs)
+            smoothing.finish(cloth, owned, previous_modifiers + obsolete)
+            rollback.pop_all()
     return preparation
 
 
@@ -101,13 +108,20 @@ def _write_coordinates(mesh, coordinates, saved_uvs):
         _restore_uvs(mesh, saved_uvs)
 
 
-def _publish(context, cloth, prepared, *, smoothing: PreviewSmoothing | None = None, saved_uvs=None):
+def _publish(context, cloth, prepared, *, layout: saved_fit.PreviewLayout, smoothing: PreviewSmoothing | None = None, saved_uvs=None):
     global _active
     retire()
     manager = context.window_manager
     manager.efit_preview_scene = context.scene
     manager.efit_preview_clothing = cloth
-    _active = _Preview(prepared, smoothing if smoothing is not None else PreviewSmoothing(), saved_uvs, _mesh_identity(cloth.data))
+    mesh = cloth.data
+    _active = _Preview(
+        prepared,
+        smoothing if smoothing is not None else PreviewSmoothing(),
+        saved_uvs,
+        _mesh_identity(mesh),
+        layout,
+    )
 
 
 def retire():
@@ -194,7 +208,7 @@ def _apply_smoothing_modifier(staged, name: str, kind: str) -> None:
         raise PreviewBakeError(f"Blender did not bake '{name}'.")
 
 
-def _bake_smoothing(context, cloth, modifiers: tuple[tuple[str, str], ...]) -> np.ndarray:
+def _bake_smoothing(context, cloth, modifiers: tuple[tuple[str, str], ...], preview: _Preview) -> np.ndarray:
     mesh = cloth.data
     if mesh.users - mesh.use_fake_user > 1:
         raise PreviewBakeError("The clothing shares its mesh. Make it single-user before applying smoothing.")
@@ -210,6 +224,7 @@ def _bake_smoothing(context, cloth, modifiers: tuple[tuple[str, str], ...]) -> n
         with context.temp_override(object=staged, active_object=staged):
             for name, kind in modifiers:
                 _apply_smoothing_modifier(staged, name, kind)
+        preview.require_layout(baked_mesh)
         return _mesh_coordinates(baked_mesh)
 
 
@@ -259,22 +274,34 @@ def apply(context):
     modifiers = tuple(preview.smoothing.resolve(cloth).values())
     if cloth.name not in context.view_layer.objects:
         raise PreviewBakeError("The clothing is not in the active View Layer. Switch to its View Layer, then try again.")
-    _validate_saved_uvs(cloth.data, preview.saved_uvs)
+    mesh = cloth.data
+    _validate_saved_uvs(mesh, preview.saved_uvs)
+    preview.require_layout(mesh, restore_uvs=True)
     with ExitStack() as rollback:
-        active = context.active_object
-        if active is not None and active.mode != "OBJECT":
-            mode = active.mode
-            bpy.ops.object.mode_set(mode="OBJECT")
-            rollback.callback(bpy.ops.object.mode_set, mode=mode)
-        coordinates = _bake_smoothing(context, cloth, tuple((modifier.name, modifier.type) for modifier in modifiers)) if modifiers else None
-        _commit_preview_mesh(cloth.data, coordinates, preview.saved_uvs)
+        if _enter_object_mode(context, rollback):
+            preview.require_layout(mesh, restore_uvs=True)
+        coordinates = _bake_smoothing(context, cloth, tuple((modifier.name, modifier.type) for modifier in modifiers), preview) if modifiers else None
+        _commit_preview_mesh(mesh, coordinates, preview.saved_uvs)
         for modifier in modifiers:
             cloth.modifiers.remove(modifier)
         rollback.pop_all()
+    preview.layout.finish_apply(mesh)
     _finish(context)
     bpy.ops.object.select_all(action="DESELECT")
     cloth.select_set(True)
     context.view_layer.objects.active = cloth
+    return True
+
+
+def _enter_object_mode(context, rollback):
+    active = context.active_object
+    if active is None or active.mode == "OBJECT":
+        return False
+    mode = active.mode
+    result = bpy.ops.object.mode_set(mode="OBJECT")
+    if result != {"FINISHED"} or active.mode != "OBJECT":
+        raise PreviewBakeError("Switch the active object to Object Mode before finishing the Preview.")
+    rollback.callback(bpy.ops.object.mode_set, mode=mode)
     return True
 
 
@@ -283,9 +310,15 @@ def cancel(context):
     if live is None:
         return False
     cloth, preview = live
-    for modifier in preview.smoothing.resolve(cloth).values():
-        cloth.modifiers.remove(modifier)
-    _write_originals(cloth, preview.prepared.originals.ravel())
+    preview.require_layout(cloth.data)
+    modifiers = tuple(preview.smoothing.resolve(cloth).values())
+    with ExitStack() as rollback:
+        if _enter_object_mode(context, rollback):
+            preview.require_layout(cloth.data)
+        for modifier in modifiers:
+            cloth.modifiers.remove(modifier)
+        _write_originals(cloth, preview.prepared.originals.ravel())
+        rollback.pop_all()
     _finish(context)
     return True
 

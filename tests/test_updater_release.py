@@ -63,6 +63,24 @@ def test_interpret_nightly_release_uses_first_matching_zip_and_reports_blocked_b
     assert release.blender_blocked
 
 
+@pytest.mark.parametrize("width", range(17))
+def test_nightly_timestamp_width_preserves_the_legacy_asset_contract(interpret_release, width):
+    timestamp = "0123456789" * 2
+    timestamp = timestamp[:width]
+    payload = {"assets": [{"name": f"Addon-v1.0.4-nightly-{timestamp}.zip", "browser_download_url": FIRST_URL}]}
+
+    if width not in {8, 9, 10, 11, 12}:
+        with pytest.raises(ValueError, match="No nightly zip asset found"):
+            interpret_release(payload, use_nightly=True, installed_channel="nightly")
+        return
+
+    decision = interpret_release(payload, use_nightly=True, installed_channel="nightly")
+    assert decision.release.url == FIRST_URL
+    assert decision.status("") == "available"
+    assert decision.status(timestamp[:-1]) == "available"
+    assert decision.status(timestamp) == "up_to_date"
+
+
 @pytest.mark.parametrize("body", [None, "SHA256: 0123456789abcdef\nBLENDER_MIN=4.2"], ids=["absent", "invalid"])
 def test_interpret_release_keeps_missing_digest_and_minimum_unset(interpret_release, body):
     payload = {"tag_name": "v1.0.5", "assets": [{"name": "first.zip", "browser_download_url": FIRST_URL}], "body": body}

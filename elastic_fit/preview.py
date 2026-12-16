@@ -6,7 +6,7 @@ from .preview_smoothing import SmoothingOwnershipError
 _last_tick_timings: "dict | None" = None
 
 
-def _report_smoothing_conflict(exc: SmoothingOwnershipError) -> None:
+def _report_preview_conflict(exc: Exception) -> None:
     message = str(exc)
     if state._efit_last_error != message:
         state._efit_last_error = message
@@ -28,14 +28,15 @@ def _efit_preview_update(context):
             developer_mode = panels._cached_developer_mode
         except Exception:
             developer_mode = False
-        if developer_mode:
-            total_start = time.perf_counter()
+        total_start = time.perf_counter() if developer_mode else 0.0
         p = context.scene.efit_props
         cloth, session = live
+        if cloth.data.is_editmode:
+            raise fit_session.PreviewBakeError("Switch the clothing to Object Mode to update the Preview.")
+        session.require_layout(cloth.data, live=True)
         session.smoothing.resolve(cloth)
         prepared = session.prepared
-        if developer_mode:
-            start = time.perf_counter()
+        start = time.perf_counter() if developer_mode else 0.0
         weights = state._get_proximity_weights(cloth, p, prepared)
         proximity_time = time.perf_counter() - start if developer_mode else 0.0
         coordinates = prepared.evaluate(p, proximity_weights=weights, profile=developer_mode)
@@ -54,8 +55,8 @@ def _efit_preview_update(context):
             for area in context.screen.areas:
                 if area.type == "VIEW_3D":
                     area.tag_redraw()
-    except SmoothingOwnershipError as exc:
-        _report_smoothing_conflict(exc)
+    except (SmoothingOwnershipError, fit_session.PreviewBakeError) as exc:
+        _report_preview_conflict(exc)
     except Exception as exc:
         import traceback
 
@@ -76,9 +77,10 @@ def _on_smooth_mod_update(self, context):
         return
     cloth, session = live
     try:
+        session.require_layout(cloth.data)
         session.smoothing.sync(cloth, context.scene.efit_props)
-    except SmoothingOwnershipError as exc:
-        _report_smoothing_conflict(exc)
+    except (SmoothingOwnershipError, fit_session.PreviewBakeError) as exc:
+        _report_preview_conflict(exc)
     if context.screen:
         for area in context.screen.areas:
             if area.type == "VIEW_3D":
@@ -95,9 +97,10 @@ def _on_offset_group_name_update(self, context):
         return
     cloth, session = live
     try:
+        session.require_layout(cloth.data)
         session.smoothing.resolve(cloth)
-    except SmoothingOwnershipError as exc:
-        _report_smoothing_conflict(exc)
+    except (SmoothingOwnershipError, fit_session.PreviewBakeError) as exc:
+        _report_preview_conflict(exc)
         return
     prepared = session.prepared
     membership = {}

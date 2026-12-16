@@ -102,14 +102,14 @@ def _mesh_coordinates(obj):
     return tuple(tuple(vertex.co) for vertex in obj.data.vertices)
 
 
-def _assert_clean_failure(stage):
+def _assert_clean_failure(stage, *, reason=None):
     body, cloth, win, area, region = _setup_scene_for_fit()
     bpy.context.scene.efit_props.use_proxy_hull = True
     previous_ids = _scene_ids()
     original_body = _mesh_coordinates(body)
     original_cloth = _mesh_coordinates(cloth)
     original_modifiers = tuple(modifier.name for modifier in cloth.modifiers)
-    expected_error = f"Could not prepare fit: injected {stage} failure"
+    expected_error = f"Could not prepare fit: {reason or f'injected {stage} failure'}"
 
     with bpy.context.temp_override(window=win, area=area, region=region):
         try:
@@ -126,6 +126,37 @@ def _assert_clean_failure(stage):
     _assert_true(_mesh_coordinates(cloth) == original_cloth, f"{stage} failure leaves cloth unchanged")
     _assert_equal(tuple(mod.name for mod in cloth.modifiers), original_modifiers, f"{stage} failure adds no modifiers")
     _assert_true("_efit_originals" not in cloth, f"{stage} failure publishes no saved originals")
+
+
+def _check_invalid_shrinkwrap_output(kind, reason):
+    apply_modifier = pipeline._apply_proxy_modifier
+    read_coordinates = pipeline._read_coordinates
+    wrapped_mesh = None
+
+    def damage_after_shrinkwrap(context, proxy, name):
+        nonlocal wrapped_mesh
+        shrinkwrap = proxy.modifiers[name].type == "SHRINKWRAP"
+        apply_modifier(context, proxy, name)
+        if not shrinkwrap:
+            return
+        if kind == "vertex count":
+            proxy.data.vertices.add(1)
+        else:
+            wrapped_mesh = proxy.data
+
+    def coordinates(mesh):
+        result = read_coordinates(mesh)
+        if mesh == wrapped_mesh:
+            result[0, 0] = float("nan")
+        return result
+
+    with (
+        patch.object(pipeline, "_apply_proxy_modifier", damage_after_shrinkwrap),
+        patch.object(pipeline, "_read_coordinates", coordinates),
+        patch.object(pipeline, "_efit_transfer_displacements", side_effect=AssertionError("Invalid proxy reached surface transfer")) as transfer,
+    ):
+        _assert_clean_failure(f"shrinkwrap {kind}", reason=reason)
+    _assert_true(not transfer.called, f"shrinkwrap {kind}: invalid proxy never reaches surface transfer")
 
 
 print("\n=== STEP 1: use_proxy_hull property default ===")
@@ -182,10 +213,12 @@ for vi in fitted:
 
 _assert_true(moved > 0, f"at least one fitted vertex moved with hull=True ({moved} moved)")
 
+fitted_surface = _mesh_coordinates(cloth.evaluated_get(bpy.context.evaluated_depsgraph_get()))
 with bpy.context.temp_override(window=_win, area=_area, region=_region):
-    bpy.ops.efit.preview_apply()
-hull_after_apply = [o for o in bpy.data.objects if "HullProxy" in o.name]
-_assert_equal(len(hull_after_apply), 0, "no EFit_HullProxy after apply")
+    _assert_equal(bpy.ops.efit.preview_apply(), {"FINISHED"}, "Apply finishes after fitting with hull=True")
+    _assert_true(not bpy.ops.efit.preview_cancel.poll(), "Apply closes the hull Preview")
+_assert_true(_mesh_coordinates(cloth) == fitted_surface, "Apply keeps the fitted hull Preview geometry")
+_assert_equal((len(bpy.data.objects), len(bpy.data.meshes)), tuple(map(len, previous_ids)), "Apply adds no temporary hull object or mesh")
 
 p.use_proxy_hull = False
 print("\n=== STEP 3 COMPLETE ===")
@@ -253,6 +286,12 @@ if _programmatic:
     ):
         with patch.object(pipeline, function, side_effect=RuntimeError(f"injected {stage} failure")):
             _assert_clean_failure(stage)
+
+    for kind, reason in (
+        ("vertex count", "Proxy vertex count changed after shrinkwrap"),
+        ("non-finite coordinates", "Proxy contains non-finite coordinates after shrinkwrap"),
+    ):
+        _check_invalid_shrinkwrap_output(kind, reason)
 
     hull_bmeshes = []
 

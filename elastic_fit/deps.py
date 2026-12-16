@@ -5,9 +5,11 @@ import platform
 import site
 import subprocess
 import sys
+import sysconfig
 
 import bpy
 
+from ._wheel_tags import pykdtree_tags
 
 
 # None selects Blender's KDTree. Keep the factory identity stable for PreparedFit.
@@ -91,9 +93,10 @@ def _find_bundled_wheel() -> "pathlib.Path | None":
     if not plat_tag:
         return None
 
+    free_threaded = bool(sysconfig.get_config_var("Py_GIL_DISABLED"))
     for whl in wheels_dir.glob("pykdtree-*.whl"):
-        name = whl.name
-        if py_tag in name and plat_tag in name:
+        tags = pykdtree_tags(whl.name)
+        if tags is not None and tags.matches_cpython(py_tag, free_threaded=free_threaded) and tags.supports_platform(plat_tag):
             return whl
 
     return None

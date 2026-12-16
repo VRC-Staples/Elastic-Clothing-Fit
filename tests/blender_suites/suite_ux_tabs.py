@@ -4,7 +4,9 @@
 #   0 — all assertions passed
 #   1 — one or more [FAIL] lines were printed
 
+from pathlib import Path
 import sys
+import tempfile
 from unittest.mock import Mock, patch
 
 _blend_root = None
@@ -132,11 +134,46 @@ for prop in toggle_props:
     _assert_equal(getattr(p, prop), not original, f"{prop!r} toggles correctly")
     setattr(p, prop, original)
 
-print("\n=== STEP 6: show_advanced is the master advanced toggle ===")
-_assert_true(hasattr(p, "show_advanced"), "show_advanced property present (master advanced toggle)")
+from elastic_fit import panels
+
+print("\n=== STEP 6: Advanced Settings controls visibility ===")
+p.show_displacement_smoothing = True
+for expanded in (False, True):
+    p.show_advanced = expanded
+    layout = Mock()
+    panels._full_tab(layout, p, in_preview=False)
+    shows_passes = any(call[0].endswith(".prop") and call.args == (p, "disp_smooth_passes") for call in layout.mock_calls)
+    _assert_equal(shows_passes, expanded, f"Advanced expanded={expanded}: shows displacement smoothing controls")
+
+
+def _check_mesh_picker_guidance():
+    original = (p.body_obj, p.clothing_obj)
+    mesh = bpy.data.meshes.new("ECF_PickerFixture")
+    body = bpy.data.objects.new("ECF_PickerBody", mesh)
+    clothing = bpy.data.objects.new("ECF_PickerClothing", mesh)
+    try:
+        for body_obj, clothing_obj, missing in (
+            (None, None, "both"),
+            (body, None, "clothing"),
+            (None, clothing, "body"),
+            (body, clothing, "none"),
+        ):
+            p.body_obj, p.clothing_obj = body_obj, clothing_obj
+            layout = Mock()
+            panels._draw_mesh_pickers(layout, p, in_preview=False)
+            info = [call.kwargs.get("text", "") for call in layout.box.return_value.label.call_args_list if call.kwargs.get("icon") == "INFO"]
+            has_guidance = any("body" in text.lower() and "clothing" in text.lower() for text in info)
+            _assert_equal(has_guidance, missing != "none", f"mesh picker guidance with missing inputs: {missing}")
+    finally:
+        p.body_obj, p.clothing_obj = original
+        bpy.data.objects.remove(body)
+        bpy.data.objects.remove(clothing)
+        bpy.data.meshes.remove(mesh)
+
+
+_check_mesh_picker_guidance()
 
 print("\n=== STEP 7: Update tab shows progress through rediscovery ===")
-from elastic_fit import panels
 
 state = dict(panels.updater.get_state(), status="available", tag="v9.1.0", transfer_tag="v9.0.0", progress=0.42, can_download=False)
 layout = Mock()
@@ -146,6 +183,28 @@ labels = [call.kwargs["text"] for call in layout.label.call_args_list]
 _assert_true("Downloading v9.0.0... 42%" in labels, "tab shows progress for active download")
 _assert_true("Update available: v9.1.0" in labels, "tab also shows the newly discovered release")
 _assert_true(not any("efit.download_update" in call.args for call in layout.mock_calls), "tab does not offer a second download during the active transfer")
+header = [call.kwargs["text"] for call in layout.split.return_value.label.call_args_list]
+major, minor, patchlevel = bpy.app.version
+_assert_equal(header[header.index("Blender") + 1], f"v{major}.{minor}.{patchlevel}", "Update tab displays the running Blender version with the v prefix")
+
+
+def _check_update_save_guidance():
+    ready = dict(panels.updater.get_state(), status="ready", install_tag="v9.0.0")
+    with tempfile.TemporaryDirectory() as directory, patch.object(panels.updater, "get_state", return_value=ready):
+        _assert_equal(bpy.data.filepath, "", "update guidance fixture starts untitled")
+        for saved in (False, True):
+            if saved:
+                path = Path(directory) / "Local Update Fixture.blend"
+                _assert_equal(bpy.ops.wm.save_as_mainfile(filepath=str(path)), {"FINISHED"}, "temporary update guidance fixture saves")
+            layout = Mock()
+            panels._draw_update_tab(layout, bpy.context)
+            warnings = [call.kwargs.get("text", "").lower() for call in layout.box.return_value.label.call_args_list]
+            untitled = any("untitled" in label and "unsaved" in label for label in warnings)
+            can_reopen = any(call[0].endswith("prop") and "update_reopen_file" in call.args for call in layout.mock_calls)
+            _assert_equal((untitled, can_reopen), (not saved, saved), f"saved={saved}: update warning and reopen control match file state")
+
+
+_check_update_save_guidance()
 
 print("\n=== ALL UX TAB TESTS COMPLETE ===")
 

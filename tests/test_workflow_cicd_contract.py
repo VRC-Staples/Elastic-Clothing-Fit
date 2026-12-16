@@ -1,6 +1,8 @@
 import ast
+import os
 from pathlib import Path
-import shlex
+import shutil
+import subprocess
 
 import pytest
 import yaml
@@ -105,10 +107,77 @@ def test_blender_matrix_runs_the_functional_gate_on_the_packaged_archive(workflo
     gate_path = "./.github/actions/functional-regression"
     (gate,) = [step for step in blender["steps"] if step.get("uses") == gate_path]
     assert gate["with"]["blender-version"].replace(" ", "") == "${{matrix.blender_version}}"
-    action = _read_workflow(f"{gate_path}/action.yml")
-    xvfb_commands = [
-        shlex.split(line) for step in action["runs"]["steps"] for line in step.get("run", "").splitlines() if line.split(maxsplit=1)[:1] == ["xvfb-run"]
-    ]
-    assert any("tests/run_all.py" in command for command in xvfb_commands)
     assert gate["with"]["archive"].replace(" ", "") == "${{env.ADDON_ARCHIVE}}"
     assert blender["env"]["ADDON_ARCHIVE"].replace(" ", "") == "${{github.workspace}}/dist/${{needs.package.outputs.archive}}"
+
+
+@pytest.fixture
+def run_functional_step(tmp_path):
+    bash = shutil.which("bash")
+    if os.name == "nt":
+        git = shutil.which("git")
+        git_bash = Path(git).parent.parent / "bin" / "bash.exe" if git else None
+        bash = str(git_bash) if git_bash and git_bash.is_file() else None
+    if not bash:
+        return pytest.skip("Bash is required to exercise the functional action commands")
+
+    shims = {
+        "xvfb-run": '#!/bin/bash\nif [[ "$1" == -a ]]; then shift; fi\nexport ECF_TEST_XVFB=yes\nexec "$@"\n',
+        "python": '#!/bin/bash\nprintf "%s\\n" "${ECF_TEST_XVFB:-no}" "$@"\nif [[ "$1" == tests/run_all.py ]]; then exit 17; fi\n',
+    }
+    for name, script in shims.items():
+        executable = tmp_path / name
+        executable.write_bytes(script.encode())
+        executable.chmod(0o755)
+
+    def run(step, *, report, archive=""):
+        assert step["shell"] == "bash"
+        env = os.environ | {
+            "PATH": str(tmp_path) + os.pathsep + os.environ["PATH"],
+            "BLENDER_DIR": "fixture-blender",
+            "RUN_ALL_JSON": report,
+            "ADDON_ARCHIVE": archive,
+            "ECF_TEST_XVFB": "no",
+        }
+        return subprocess.run(
+            [bash, "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", step["run"]],
+            cwd=tmp_path,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+
+    return run
+
+
+@pytest.mark.parametrize("archive", ["", "release artifacts/chosen nightly.zip"], ids=["build-from-checkout", "test-supplied-archive"])
+def test_functional_gate_checks_the_same_report_even_when_blender_fails(run_functional_step, archive):
+    action = _read_workflow(".github/actions/functional-regression/action.yml")
+    steps = action["runs"]["steps"]
+    runner = [i for i, step in enumerate(steps) if "tests/run_all.py" in step.get("run", "")]
+    verifier = [i for i, step in enumerate(steps) if "tools/verify_run_all_json.py" in step.get("run", "")]
+    assert len(runner) == 1, "Expected one Blender suite step"
+    assert len(verifier) == 1, "Expected one independent report verifier step"
+    assert runner[0] < verifier[0], "The verifier must run after the suites"
+    run_step, verify_step = steps[runner[0]], steps[verifier[0]]
+    condition = verify_step.get("if", "").strip().removeprefix("${{").removesuffix("}}")
+    assert "".join(condition.split()) == "always()", "The report verifier must run even if the Blender step fails"
+    assert run_step["env"]["RUN_ALL_JSON"] == verify_step["env"]["RUN_ALL_JSON"]
+
+    report = "audit workspace/functional report.json"
+    run = run_functional_step(run_step, report=report, archive=archive)
+    assert run.returncode == 17, run.stdout + run.stderr
+    xvfb, script, *args = run.stdout.splitlines()
+    assert (xvfb, script) == ("yes", "tests/run_all.py")
+    assert "--programmatic" in args
+    assert args[args.index("--json-out") + 1] == report
+    if archive:
+        assert args.count("--zip") == 1
+        assert args[args.index("--zip") + 1] == archive
+    else:
+        assert "--zip" not in args
+
+    verify = run_functional_step(verify_step, report=report, archive=archive)
+    assert verify.returncode == 0, verify.stdout + verify.stderr
+    assert verify.stdout.splitlines()[1:] == ["tools/verify_run_all_json.py", "--json", report]

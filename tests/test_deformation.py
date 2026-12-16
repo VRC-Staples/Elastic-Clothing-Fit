@@ -11,6 +11,7 @@ import pytest
 def numeric():
     path = Path(__file__).resolve().parents[1] / "elastic_fit/deformation.py"
     spec = importlib.util.spec_from_file_location("ecf_deformation_contracts", path)
+    assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
@@ -215,6 +216,7 @@ def proximity_case(numeric, monkeypatch):
     monkeypatch.setitem(sys.modules, package.__name__ + ".deformation", numeric)
     path = Path(__file__).resolve().parents[1] / "elastic_fit/state.py"
     spec = importlib.util.spec_from_file_location(package.__name__ + ".state", path)
+    assert spec is not None and spec.loader is not None
     adapter = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(adapter)
     memberships = {0: [(10, 1.0)], 7: [(10, 0.125)], 2: [(10, 0.9), (20, 0.01)], 8: [(20, 0.8)], 4: [(10, 0.0)]}

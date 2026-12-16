@@ -12,7 +12,7 @@ release ZIP includes them. The add-on can install a matching bundled wheel
 without fetching it. It uses mathutils.KDTree when pykdtree is unavailable.
 
 Wheel targets:
-    CPython 3.10 and 3.11
+    CPython 3.10, 3.11, and 3.13
     Windows x86_64 (win_amd64)
     macOS Intel (macosx_13_0_x86_64)
     macOS Apple Silicon (macosx_14_0_arm64)
@@ -20,12 +20,26 @@ Wheel targets:
 """
 
 import argparse
+import importlib.util
 import json
 import pathlib
 import urllib.request
 
-_ROOT = pathlib.Path(__file__).parent.parent
+_ROOT = pathlib.Path(__file__).resolve().parent.parent
 _WHEELS_DIR = _ROOT / "elastic_fit" / "wheels"
+
+
+def _load_wheel_tags():
+    # Load the shared policy by path so the CLI does not import Blender's add-on package.
+    spec = importlib.util.spec_from_file_location("_ecf_wheel_tags", _ROOT / "elastic_fit" / "_wheel_tags.py")
+    if spec is None or spec.loader is None:
+        raise ImportError("Could not load the wheel compatibility policy.")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+_wheel_tags = _load_wheel_tags()
 
 _PLATFORM_TAGS = [
     "win_amd64",
@@ -34,7 +48,7 @@ _PLATFORM_TAGS = [
     "manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64",
 ]
 
-_PY_TAGS = ["cp310", "cp311"]
+_PY_TAGS = ["cp310", "cp311", "cp313"]
 
 
 def _fetch_pypi_meta(package: str, version: str | None) -> tuple[str, list[dict]]:
@@ -50,11 +64,12 @@ def _fetch_pypi_meta(package: str, version: str | None) -> tuple[str, list[dict]
 
 
 def _matches(filename: str) -> bool:
-    return any(pt in filename for pt in _PY_TAGS) and any(pl in filename for pl in _PLATFORM_TAGS)
+    tags = _wheel_tags.pykdtree_tags(filename)
+    return tags is not None and tags.python in _PY_TAGS and tags.matches_cpython(tags.python) and tags.platform in _PLATFORM_TAGS
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__.strip().splitlines()[0])
+    parser = argparse.ArgumentParser(description="Fetch the pykdtree wheels bundled with Elastic Clothing Fit.")
     parser.add_argument("--version", default=None, help="pykdtree version to fetch (default: latest)")
     args = parser.parse_args()
 

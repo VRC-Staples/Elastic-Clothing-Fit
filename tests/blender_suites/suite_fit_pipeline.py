@@ -74,6 +74,7 @@ def _assert_in_range(value, lo, hi, label):
     return ok
 
 
+import bmesh
 import bpy
 
 print("\n=== STEP 1: Load blend file ===")
@@ -104,18 +105,69 @@ import elastic_fit.state as state
 from elastic_fit import fit_session
 
 _assert_true(not bpy.ops.efit.preview_cancel.poll(), "no active preview before fit")
+
+
+def _check_excluded_fit_input(obj):
+    scene = bpy.context.scene
+    layer = bpy.context.view_layer
+    collection = bpy.data.collections.new("ECF_ExcludedFitInput")
+    scene.collection.children.link(collection)
+    collection.objects.link(obj)
+    scene.collection.objects.unlink(obj)
+    try:
+        layer.layer_collection.children[collection.name].exclude = True
+        layer.update()
+        before = tuple(vertex.co[:] for vertex in p.clothing_obj.data.vertices)
+        active = layer.objects.active
+        selected = {item.name for item in bpy.context.selected_objects}
+        message = ""
+        try:
+            bpy.ops.efit.fit()
+        except RuntimeError as exc:
+            message = str(exc).strip().partition("\n")[0]
+        label = f"excluded {obj.name}"
+        _assert_true(f"'{obj.name}' is not in the active View Layer" in message, f"{label}: Fit identifies the excluded input ({message})")
+        _assert_true(not bpy.ops.efit.preview_cancel.poll(), f"{label}: Fit does not publish a Preview")
+        _assert_true(tuple(vertex.co[:] for vertex in p.clothing_obj.data.vertices) == before, f"{label}: Fit leaves clothing coordinates intact")
+        _assert_equal(layer.objects.active, active, f"{label}: Fit leaves the active object unchanged")
+        _assert_equal({item.name for item in bpy.context.selected_objects}, selected, f"{label}: Fit leaves selection unchanged")
+    finally:
+        scene.collection.objects.link(obj)
+        bpy.data.collections.remove(collection)
+        layer.update()
+        if bpy.ops.efit.preview_cancel.poll():
+            bpy.ops.efit.preview_cancel()
+
+
+def _assert_fit_setup_controls(available, stage):
+    for name in ("reset_defaults", "offset_group_add", "proximity_group_add", "exclusive_group_add"):
+        operator = getattr(bpy.ops.efit, name)
+        _assert_equal(operator.poll(), available, f"{name} availability {stage}")
+
+
 before_fit = np.array([vertex.co[:] for vertex in p.clothing_obj.data.vertices])
 _win, _area, _region = get_view3d_context()
 with bpy.context.temp_override(window=_win, area=_area, region=_region):
+    if _programmatic:
+        for fit_input in (p.clothing_obj, p.body_obj):
+            _check_excluded_fit_input(fit_input)
+        _assert_fit_setup_controls(True, "before Fit")
     result = bpy.ops.efit.fit()
+    if _programmatic:
+        _assert_fit_setup_controls(False, "during Preview")
 _assert_equal(result, {"FINISHED"}, "efit.fit returned FINISHED")
 _assert_true(bpy.ops.efit.preview_cancel.poll(), "preview can be cancelled after fit")
-_, live = fit_session.current(bpy.context)
+current = fit_session.current(bpy.context)
+if current is None:
+    _assert_true(False, "Fit publishes a Preview for the operating scene")
+    sys.exit(1)
+_, live = current
 prepared = live.prepared
 _assert_true(np.isfinite(prepared.originals).all(), "original coordinates are finite")
 _assert_true(np.isfinite(prepared.displacements).all(), "fitted displacements are finite")
+distances = prepared.body_distances
 _assert_true(
-    prepared.body_distances.shape == (len(prepared.fitted_indices),) and np.isfinite(prepared.body_distances).all(),
+    distances is not None and distances.shape == (len(prepared.fitted_indices),) and np.isfinite(distances).all(),
     "body distances have one finite value per fitted row",
 )
 
@@ -195,6 +247,8 @@ print("\n=== STEP 6: Apply fit ===")
 before_apply = _evaluated_coordinates(cloth)
 with bpy.context.temp_override(window=_win, area=_area, region=_region):
     result = bpy.ops.efit.preview_apply()
+    if _programmatic:
+        _assert_fit_setup_controls(True, "after Apply")
 _assert_true(result == {"FINISHED"}, "preview_apply returned FINISHED")
 _assert_true(not bpy.ops.efit.preview_cancel.poll(), "preview closes after apply")
 
@@ -203,7 +257,13 @@ _assert_true(np.array_equal(_evaluated_coordinates(cloth), before_apply), "Apply
 print("\n=== Failed preview start preserves the applied fit ===")
 from unittest.mock import patch
 
+
+def _fit_row_markers(mesh):
+    return {layer.name for layer in mesh.attributes if layer.name.startswith(".efit_rows_")}
+
+
 before_retry = np.array([vertex.co[:] for vertex in cloth.data.vertices])
+markers_before_retry = _fit_row_markers(cloth.data)
 old_modifier = cloth.modifiers.new(f"{state.EFIT_PREFIX}Smooth", "CORRECTIVE_SMOOTH")
 old_modifier.iterations = 7
 observed_setup = []
@@ -231,6 +291,7 @@ _assert_true(
     np.array_equal(np.array([vertex.co[:] for vertex in cloth.data.vertices]), before_retry), "failed fit leaves the previously applied coordinates intact"
 )
 _assert_true(not bpy.ops.efit.preview_cancel.poll(), "failed fit does not publish a preview")
+_assert_equal(_fit_row_markers(cloth.data), markers_before_retry, "failed Fit keeps the applied fit's markers and removes staged markers")
 _assert_equal(list(cloth.modifiers), [old_modifier], "failed fit preserves the old modifier and removes staged smoothing")
 _assert_equal(old_modifier.iterations, 7, "failed fit preserves the old modifier settings")
 
@@ -289,9 +350,31 @@ _assert_true(result == {"FINISHED"}, "efit.remove returned FINISHED")
 restored = np.array([vertex.co[:] for vertex in cloth.data.vertices])
 _assert_true(np.array_equal(restored, before_fit), "Remove Fit restores the original coordinates exactly")
 
+
+def _check_invalid_exclusive_groups():
+    original = np.array([vertex.co[:] for vertex in cloth.data.vertices])
+    for name in (None, "ECF_MissingFitGroup"):
+        label = "missing group" if name else "no groups"
+        p.exclusive_groups.clear()
+        if name:
+            p.exclusive_groups.add().group_name = name
+        with bpy.context.temp_override(window=_win, area=_area, region=_region):
+            _assert_true(not bpy.ops.efit.fit.poll(), f"exclusive {label}: Fit is unavailable")
+            try:
+                result = bpy.ops.efit.fit()
+            except RuntimeError as exc:
+                result = {"CANCELLED"} if "Groups to Fit" in str(exc) else str(exc)
+            _assert_equal(result, {"CANCELLED"}, f"exclusive {label}: Fit refuses and names the missing configuration")
+            _assert_true(np.array_equal(np.array([v.co[:] for v in cloth.data.vertices]), original), f"exclusive {label}: geometry is unchanged")
+            _assert_true(not bpy.ops.efit.preview_cancel.poll(), f"exclusive {label}: no Preview starts")
+        p.exclusive_groups.clear()
+
+
 print("\n=== STEP 8: Exclusive fitting keeps unselected vertices fixed ===")
 p.fit_mode = "EXCLUSIVE"
 p.exclusive_groups.clear()
+if _programmatic:
+    _check_invalid_exclusive_groups()
 exclusive_group = cloth.vertex_groups.new(name="ECF_ExclusiveRegression")
 selected = [vertex.index for vertex in cloth.data.vertices if vertex.index % 2 == 0]
 frozen = [vertex.index for vertex in cloth.data.vertices if vertex.index % 2 != 0]
@@ -304,6 +387,7 @@ p.follow_neighbors = 2
 p.use_proximity_falloff = False
 original = np.array([vertex.co[:] for vertex in cloth.data.vertices])
 with bpy.context.temp_override(window=_win, area=_area, region=_region):
+    _assert_true(bpy.ops.efit.fit.poll(), "exclusive Fit becomes available with one valid group")
     result = bpy.ops.efit.fit()
 _assert_equal(result, {"FINISHED"}, "exclusive fit returned FINISHED")
 initial = np.array([vertex.co[:] for vertex in cloth.data.vertices])
@@ -336,8 +420,9 @@ bpy.data.objects.remove(replacement, do_unlink=True)
 bpy.data.meshes.remove(replacement_mesh)
 cloth.name = original_name
 
+from contextlib import ExitStack
 from types import SimpleNamespace
-from elastic_fit import deps, preview
+from elastic_fit import deps, preview, saved_fit
 from elastic_fit.deformation import PreparedFit
 
 
@@ -422,7 +507,9 @@ def _check_native_preserve_follow(backend_name, batch_tree):
                 entry = props.offset_groups.add()
                 entry.group_name = group.group_name
                 entry.influence = group.influence
-            fit_session._publish(bpy.context, precision_cloth, prepared)
+            with ExitStack() as rollback, saved_fit.stage_preview(precision_cloth, prepared.originals, rollback) as layout:
+                fit_session._publish(bpy.context, precision_cloth, prepared, layout=layout)
+                rollback.pop_all()
             state._efit_last_error = ""
             preview._efit_preview_update(bpy.context)
             _assert_true(not state._efit_last_error, f"{label}: preview completes without error ({state._efit_last_error})")
@@ -443,8 +530,58 @@ def _check_native_preserve_follow(backend_name, batch_tree):
         bpy.data.meshes.remove(mesh)
 
 
+def _check_preserved_proxy_boundary():
+    from elastic_fit.pipeline import _pin_preserved_proxy_vertices
+
+    originals = [mathutils.Vector((-2, 0, 0)), mathutils.Vector((2, 0, 0))]
+    positions = [mathutils.Vector((x, y, z)) for x in range(-4, 5) for y in (-2, 0, 2) for z in (-2, 0, 2)]
+    offset = mathutils.Vector((0, 0, 1))
+    for fitted, preserved, sign in ((0, 1, 1), (1, 0, -1)):
+        wrapped = [position + offset for position in positions]
+        _pin_preserved_proxy_vertices(positions, wrapped, originals, [fitted], [preserved])
+        expected = [position if sign * position.x > 0 else position + offset for position in positions]
+        _assert_equal(wrapped, expected, f"preserved proxy vertices stop at the midpoint in direction {sign:+}")
+
+
+def _check_preserve_follow_backend_switch():
+    class TwoPointBatchTree:
+        def __init__(self, fitted_points):
+            np.testing.assert_array_equal(fitted_points, [[0, 0, 0], [4, 0, 0]])
+
+        def query(self, preserved_points, k):
+            np.testing.assert_array_equal(preserved_points, [[1, 0, 0]])
+            distances = np.array([[1.0, 3.0]], dtype=np.float32)
+            rows = np.array([[0, 1]], dtype=np.int32)
+            if k == 1:
+                return distances[:, 0], rows[:, 0]
+            return distances, rows
+
+    batch_tree = deps.follow_backend() or TwoPointBatchTree
+    preserved_x = 1.0 + 2.0**-25
+    prepared = PreparedFit(
+        np.array([[0.0, 0.0, 0.0], [4.0, 0.0, 0.0], [preserved_x, 0.0, 0.0]]),
+        np.array([[0.0, 0.0, 4.0], [0.0, 0.0, 8.0]]),
+        [0, 1],
+        np.empty((0, 2), dtype=np.int32),
+        np.zeros((2, 3)),
+        preserved_indices=[2],
+    )
+    settings = SimpleNamespace(offset=0.0, fit_amount=1.0, disp_smooth_passes=0, follow_strength=1.0, follow_neighbors=2)
+    for label, factory in (("mathutils", None), ("switch to batch", batch_tree), ("switch back to mathutils", None)):
+        expected_x = preserved_x if factory is None else 1.0
+        for count, amount, strength, expected_z in ((2, 1.0, 1.0, 5.0), (2, 0.5, 0.5, 1.25), (1, 1.0, 1.0, 4.0), (2, 1.0, 1.0, 5.0)):
+            settings.follow_neighbors, settings.fit_amount, settings.follow_strength = count, amount, strength
+            coordinates = prepared.evaluate(settings, batch_tree=factory)
+            _assert_true(
+                coordinates[2, 0] == expected_x and np.isclose(coordinates[2, 2], expected_z, rtol=0.0, atol=1e-6),
+                f"{label}: {count} neighbors at amount {amount} and strength {strength} give ({expected_x}, 0, {expected_z}), got {coordinates[2].tolist()}",
+            )
+
+
 print("\n=== Native preserve-follow contracts ===")
+_check_preserved_proxy_boundary()
 _check_native_preserve_follow("mathutils", None)
+_check_preserve_follow_backend_switch()
 if deps.follow_backend() is not None:
     _check_native_preserve_follow("batch", deps.follow_backend())
 else:
@@ -797,8 +934,6 @@ def _check_no_cleanup_smoothing_collision(name):
 
 
 def _check_apply_with_changed_uv_loops(in_edit_mode):
-    import bmesh
-
     test_cloth = make_icosphere("ECF_ChangedUVLoops", radius=1.175)
     mesh = test_cloth.data
     mesh.uv_layers.new(name="ECF_UVLoops")
@@ -859,7 +994,217 @@ def _check_apply_with_changed_uv_loops(in_edit_mode):
         _remove_smoothing_test_clothing(test_cloth)
 
 
+def _reverse_mesh_rows(element, *, leave_edit_mode=False):
+    bpy.ops.object.mode_set(mode="EDIT")
+    bpy.ops.mesh.select_mode(type=element)
+    bpy.ops.mesh.select_all(action="SELECT")
+    bpy.ops.mesh.sort_elements(type="REVERSE", elements={element})
+    if not leave_edit_mode:
+        bpy.ops.object.mode_set(mode="OBJECT")
+
+
+def _check_preview_row_refusal(element):
+    test_cloth = make_icosphere("ECF_ReorderedPreview", radius=1.15)
+    original = _base_coordinates(test_cloth)
+    mesh = test_cloth.data
+    p.preserve_uvs = element == "FACE"
+    if p.preserve_uvs:
+        uv = mesh.uv_layers.new(name="ECF_OrderedUVs")
+        uv.data.foreach_set("uv", np.arange(len(uv.data) * 2, dtype=np.float32) / 512)
+
+    try:
+        _assert_equal(_start_smoothing_preview(test_cloth), {"FINISHED"}, f"{element}: Fit starts before reordering")
+        _reverse_mesh_rows(element)
+        before = _base_coordinates(test_cloth)
+        names = tuple(test_cloth.modifiers.keys())
+        uv_before = saved_uvs = None
+        if element == "FACE":
+            saved_uvs = mesh.uv_layers["ECF_OrderedUVs"]
+            uv_before = [tuple(item.uv) for item in saved_uvs.data]
+        if element == "VERT":
+            state._efit_last_error = ""
+            p.fit_amount = 0.25 if p.fit_amount > 0.5 else 0.75
+            _assert_true("vertex order no longer matches" in state._efit_last_error, "vertex reorder: live update reports the conflict")
+            _assert_true(np.array_equal(_base_coordinates(test_cloth), before), "vertex reorder: live controls leave coordinates exact")
+            _assert_equal(bpy.ops.efit.preview_cancel(), {"CANCELLED"}, "vertex reorder: Cancel refuses the wrong row order")
+        _assert_equal(bpy.ops.efit.preview_apply(), {"CANCELLED"}, f"{element}: Apply refuses the wrong row order")
+        _assert_true(np.array_equal(_base_coordinates(test_cloth), before), f"{element}: refusal leaves coordinates unchanged")
+        _assert_equal(tuple(test_cloth.modifiers.keys()), names, f"{element}: refusal leaves modifiers intact")
+        if saved_uvs is not None:
+            _assert_equal([tuple(item.uv) for item in saved_uvs.data], uv_before, "corner refusal leaves reordered UVs unchanged")
+        _reverse_mesh_rows(element, leave_edit_mode=element == "VERT")
+        _assert_equal(bpy.ops.efit.preview_cancel(), {"FINISHED"}, f"{element}: restoring the order makes Cancel safe again")
+        _assert_true(np.array_equal(_base_coordinates(test_cloth), original), f"{element}: Cancel restores exact original coordinates")
+    finally:
+        if test_cloth.mode == "EDIT":
+            bpy.ops.object.mode_set(mode="OBJECT")
+        _remove_smoothing_test_clothing(test_cloth)
+
+
+def _check_live_rewired_edge():
+    test_cloth = make_icosphere("ECF_RewiredPreview", radius=1.13)
+    mesh = test_cloth.data
+    count = len(mesh.vertices)
+    with ExitStack() as resources:
+        edit = bmesh.new()
+        resources.callback(edit.free)
+        edit.from_mesh(mesh)
+        points = [edit.verts.new(position) for position in ((1.5, 0, 0), (0, 2, 0), (0, 0, 2.5))]
+        edit.edges.new(points[:2])
+        edit.to_mesh(mesh)
+    try:
+        _assert_equal(_start_smoothing_preview(test_cloth), {"FINISHED"}, "rewired edge: Fit starts")
+        edge = next(edge for edge in mesh.edges if min(edge.vertices) >= count)
+        before_endpoints = tuple(edge.vertices)
+        edge.vertices = (count, count + 2)
+        mesh.update()
+        before = _base_coordinates(test_cloth)
+        state._efit_last_error = ""
+        p.fit_amount = 0.25 if p.fit_amount > 0.5 else 0.75
+        _assert_true("topology changed" in state._efit_last_error, "rewired edge: live update rejects changed adjacency")
+        _assert_true(np.array_equal(_base_coordinates(test_cloth), before), "rewired edge: live update leaves the mesh untouched")
+        edge.vertices = before_endpoints
+        mesh.update()
+        _assert_equal(bpy.ops.efit.preview_cancel(), {"FINISHED"}, "rewired edge: original adjacency permits Cancel")
+    finally:
+        _remove_smoothing_test_clothing(test_cloth)
+
+
+def _check_legacy_remove_refusal():
+    test_cloth = make_icosphere("ECF_UntrackedSavedFit", radius=1.19)
+    try:
+        _assert_equal(_start_smoothing_preview(test_cloth), {"FINISHED"}, "legacy fixture: Fit starts")
+        _assert_equal(bpy.ops.efit.preview_apply(), {"FINISHED"}, "legacy fixture: Fit is applied")
+        mesh = test_cloth.data
+        for name in _fit_row_markers(mesh):
+            mesh.attributes.remove(mesh.attributes[name])
+        test_cloth["_efit_saved_fit_key"] = mesh["_efit_saved_fit_key"] = "0" * 32
+        before = _base_coordinates(test_cloth)
+        metadata = tuple(test_cloth["_efit_originals"])
+        try:
+            outcome = bpy.ops.efit.remove()
+        except RuntimeError as exc:
+            outcome = str(exc)
+        _assert_true("older Saved fit has no vertex identities" in outcome, "legacy Remove Fit explains safe refusal")
+        _assert_true(np.array_equal(_base_coordinates(test_cloth), before), "legacy Remove Fit leaves geometry unchanged")
+        _assert_equal(tuple(test_cloth["_efit_originals"]), metadata, "legacy Remove Fit retains the saved coordinates")
+    finally:
+        _remove_smoothing_test_clothing(test_cloth)
+
+
+def _reverse_loose_vertices(mesh):
+    bpy.ops.object.mode_set(mode="EDIT")
+    bpy.ops.mesh.select_mode(type="VERT")
+    bpy.ops.mesh.select_all(action="DESELECT")
+    edit = bmesh.from_edit_mesh(mesh)
+    for vertex in edit.verts:
+        if not vertex.link_edges:
+            vertex.select_set(True)
+    bmesh.update_edit_mesh(mesh, loop_triangles=False, destructive=False)
+    bpy.ops.mesh.sort_elements(type="REVERSE", elements={"VERT"})
+    bpy.ops.object.mode_set(mode="OBJECT")
+
+
+def _check_saved_fit_loose_order():
+    test_cloth = make_icosphere("ECF_ReorderedSavedFit", radius=1.2)
+    mesh = test_cloth.data
+    edit = bmesh.new()
+    try:
+        edit.from_mesh(mesh)
+        edit.verts.new((1.5, 0, 0))
+        edit.verts.new((0, 2.0, 0))
+        edit.to_mesh(mesh)
+    finally:
+        edit.free()
+    original = _base_coordinates(test_cloth)
+    try:
+        _assert_equal(_start_smoothing_preview(test_cloth), {"FINISHED"}, "loose rows: Fit starts")
+        _assert_equal(bpy.ops.efit.preview_apply(), {"FINISHED"}, "loose rows: Fit is applied")
+        signature = saved_fit._topology(mesh)
+        fitted = _base_coordinates(test_cloth)
+        _reverse_loose_vertices(mesh)
+        _assert_equal(saved_fit._topology(mesh), signature, "loose rows: reversing isolated points does not change the topology digest")
+        before = _base_coordinates(test_cloth)
+        _assert_true(np.array_equal(before[-2:], fitted[-2:][::-1]), "loose rows: Blender swaps the two isolated points")
+        try:
+            outcome = bpy.ops.efit.remove()
+        except RuntimeError as exc:
+            outcome = str(exc)
+        _assert_true("vertex order no longer matches" in outcome, "loose rows: Remove Fit rejects order despite matching topology")
+        _assert_true(np.array_equal(_base_coordinates(test_cloth), before), "loose rows: refusal leaves all coordinates intact")
+        _reverse_loose_vertices(mesh)
+        _assert_equal(bpy.ops.efit.remove(), {"FINISHED"}, "loose rows: restoring the order permits Remove Fit")
+        _assert_true(np.array_equal(_base_coordinates(test_cloth), original), "loose rows: Remove Fit restores exact coordinates")
+    finally:
+        _remove_smoothing_test_clothing(test_cloth)
+
+
+def _check_proxy_at_resolution_boundary():
+    from elastic_fit.pipeline import _prepare_clothing_proxy
+
+    for difference in (-1, 0, 1):
+        proxy = make_icosphere("ECF_ResolutionBoundary", subdivisions=6)
+        mesh = proxy.data
+        triangles = len(mesh.polygons)
+        vertices = len(mesh.vertices)
+        target = triangles + difference
+        label = f"proxy target {target} vs source {triangles}"
+        try:
+            try:
+                actual, _ = _prepare_clothing_proxy(bpy.context, proxy, proxy.name, SimpleNamespace(proxy_triangles=target))
+            except RuntimeError as exc:
+                _assert_true(False, f"{label}: build succeeds ({exc})")
+                continue
+            if difference <= 0:
+                _assert_equal((actual, len(proxy.data.vertices)), (triangles, vertices), f"{label}: keep source resolution")
+            else:
+                _assert_true(actual > triangles and len(proxy.data.vertices) > vertices, f"{label}: increase resolution")
+        finally:
+            bpy.data.objects.remove(proxy, do_unlink=True)
+            bpy.data.meshes.remove(mesh)
+
+
+def _check_refit_after_apply():
+    garment = make_icosphere("ECF_RefitAfterApply", radius=1.25)
+    mesh = garment.data
+    original = _base_coordinates(garment)
+    p.clothing_obj = garment
+    p.fit_amount = 0.5
+    p.offset = 0.0
+    p.offset_groups.clear()
+    p.smooth_iterations = 0
+    p.post_laplacian = False
+    p.use_proximity_falloff = False
+    p.proxy_triangles = 10000
+    try:
+        _assert_equal(bpy.ops.efit.fit(), {"FINISHED"}, "re-fit: first Fit starts")
+        _assert_equal(bpy.ops.efit.preview_apply(), {"FINISHED"}, "re-fit: first Fit applies")
+        applied = _base_coordinates(garment)
+        previous_markers = _fit_row_markers(mesh)
+        _assert_true(np.max(np.linalg.norm(applied - original, axis=1)) > 0.05, "re-fit: first Apply changes the original shape")
+        _assert_true(bool(previous_markers), "re-fit: Apply retains vertex identities for Remove Fit")
+
+        p.fit_amount = 0.0
+        _assert_equal(bpy.ops.efit.fit(), {"FINISHED"}, "re-fit: second Fit starts")
+        _assert_true(previous_markers.isdisjoint(_fit_row_markers(mesh)), "re-fit: second Fit removes the replaced fit's markers")
+        _assert_true(np.array_equal(_base_coordinates(garment), applied), "re-fit: zero influence keeps the applied shape")
+        p.fit_amount = 1.0
+        _assert_true(np.max(np.linalg.norm(_base_coordinates(garment) - applied, axis=1)) > 0.05, "re-fit: live controls still change the applied shape")
+        _assert_equal(bpy.ops.efit.preview_cancel(), {"FINISHED"}, "re-fit: second Preview cancels")
+        _assert_true(np.array_equal(_base_coordinates(garment), applied), "re-fit: Cancel restores the applied shape, not the original garment")
+        _assert_equal(_fit_row_markers(mesh), set(), "re-fit: Cancel removes the active fit's markers")
+    finally:
+        if bpy.ops.efit.preview_cancel.poll():
+            bpy.ops.efit.preview_cancel()
+        p.clothing_obj = cloth
+        bpy.data.objects.remove(garment, do_unlink=True)
+        bpy.data.meshes.remove(mesh)
+
+
 if _programmatic:
+    with bpy.context.temp_override(window=_win, area=_area, region=_region):
+        _check_refit_after_apply()
+
     print("\n=== Linked clothing cannot overwrite another scene's saved fit ===")
     check_linked_saved_fit()
 
@@ -879,6 +1224,12 @@ if _programmatic:
             _check_no_cleanup_smoothing_collision(collision_name)
         for edit_mode in (False, True):
             _check_apply_with_changed_uv_loops(edit_mode)
+        for element in ("VERT", "FACE"):
+            _check_preview_row_refusal(element)
+        _check_live_rewired_edge()
+        _check_legacy_remove_refusal()
+        _check_saved_fit_loose_order()
+        _check_proxy_at_resolution_boundary()
 
 print(f"\n=== FIT PIPELINE SUITE {'PASSED' if _failed == 0 else 'FAILED'} ({_failed} failure(s)) ===")
 sys.exit(0 if _failed == 0 else 1)

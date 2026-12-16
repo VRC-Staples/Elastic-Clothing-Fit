@@ -82,6 +82,7 @@ def _assert_all_in_range(values, lo, hi, label):
 
 
 import bpy
+from mathutils import Matrix, Vector
 from elastic_fit import fit_session
 
 print("\n=== STEP 1: Load blend file and set mesh pickers ===")
@@ -450,8 +451,6 @@ def _fit_coordinates(cloth, label):
 
 
 def check_post_shrinkwrap_origin():
-    from mathutils import Vector
-
     reference = make_icosphere("ECF_OriginReference")
     shift = Vector((8.0, -4.0, 2.0))
     shifted = make_icosphere("ECF_OriginShifted", location=shift)
@@ -487,8 +486,6 @@ def check_post_shrinkwrap_origin():
 
 
 def check_body_surface_transforms():
-    from mathutils import Matrix, Vector
-
     def triangle(name, vertices):
         mesh = bpy.data.meshes.new(name)
         mesh.from_pydata(vertices, [], [(0, 1, 2)])
@@ -542,10 +539,83 @@ def check_body_surface_transforms():
     _assert_true(np.array_equal(far_again, original), "same-topology body edits take effect on the next fit")
 
 
+def check_closed_body_distance():
+    from elastic_fit.pipeline import _build_body_bvh, _measure_body_surface
+
+    bpy.ops.mesh.primitive_cube_add(size=2.0)
+    cube = bpy.context.active_object
+    mesh = cube.data
+    reference = bpy.data.objects.new("ECF_CubeReference", mesh)
+    try:
+        regular = _build_body_bvh(reference, cube)
+        cube.matrix_world = Matrix.Diagonal((-1.0, 1.0, 1.0, 1.0))
+        reflected = _build_body_bvh(reference, cube)
+    finally:
+        bpy.data.objects.remove(reference, do_unlink=True)
+        bpy.data.objects.remove(cube, do_unlink=True)
+        bpy.data.meshes.remove(mesh)
+
+    for label, (tree, normal_sign) in (("cube", regular), ("reflected cube", reflected)):
+        for axis in range(3):
+            for sign in (-1, 1):
+                observed = []
+                for depth in (1 / 32768, 0.125, 0.25, 0.5, -1 / 32768, -0.25):
+                    position = Vector((0, 0, 0))
+                    position[axis] = sign * (1 - depth)
+                    distance, _ = _measure_body_surface(tree, position, normal_sign)
+                    observed.append(distance)
+                _assert_equal(observed, [0.0, 0.0, 0.0, 0.0, 1 / 32768, 0.25], f"{label} face {axis}/{sign}: inside measures zero, outside keeps its gap")
+
+
+def check_concave_body_gap():
+    outline = [(-2, -2), (2, -2), (2, 2), (1, 2), (1, -1), (-1, -1), (-1, 2), (-2, 2)]
+    faces = [tuple(range(7, -1, -1)), tuple(range(8, 16))]
+    for i in range(8):
+        j = (i + 1) % 8
+        faces.append((i, j, j + 8, i + 8))
+    original = np.array([(-0.75, 0.25, -0.125), (-0.75, 0.50, 0.125), (-0.75, 0.75, -0.125)])
+    for name, vertices, polygons in (
+        ("ECF_NotchedBody", [(x, y, z) for z in (-1, 1) for x, y in outline], faces),
+        ("ECF_NotchClothing", original.tolist(), [(0, 1, 2)]),
+    ):
+        mesh = bpy.data.meshes.new(name)
+        mesh.from_pydata(vertices, [], polygons)
+        obj = bpy.data.objects.new(name, mesh)
+        bpy.context.collection.objects.link(obj)
+        if name == "ECF_NotchedBody":
+            p.body_obj = obj
+        else:
+            p.clothing_obj = obj
+
+    cloth = p.clothing_obj
+    p.use_proximity_group_tuning = False
+    p.proximity_mode = "PRE_FIT"
+    p.proximity_start = 0.05
+    p.proximity_end = 0.125
+    p.proximity_curve = "LINEAR"
+    p.offset = 0.0
+    p.fit_amount = 1.0
+    p.use_proximity_falloff = False
+    full = _fit_coordinates(cloth, "concave body falloff off")
+    _assert_true(np.all(np.linalg.norm(full - original, axis=1) > 0.20), "concave body: the opposing wall does not prevent fitting when falloff is off")
+
+    p.use_proximity_falloff = True
+    _assert_equal(bpy.ops.efit.fit(), {"FINISHED"}, "concave body Pre-Fit starts")
+    _assert_true(np.array_equal(np.array([v.co[:] for v in cloth.data.vertices]), original), "concave body: the exterior gap beyond End suppresses initial Fit")
+    p.proximity_end = 0.5
+    widened = np.array([v.co[:] for v in cloth.data.vertices])
+    _assert_true(np.all(np.linalg.norm(widened - original, axis=1) > 0.05), "concave body: widening End moves every vertex in live Preview")
+    p.proximity_end = 0.125
+    _assert_true(np.array_equal(np.array([v.co[:] for v in cloth.data.vertices]), original), "concave body: narrowing End restores the original coordinates")
+    _assert_equal(bpy.ops.efit.preview_cancel(), {"FINISHED"}, "concave body Preview cancels")
+
+
 if _programmatic:
     with bpy.context.temp_override(window=_win, area=_area):
+        check_closed_body_distance()
         check_post_shrinkwrap_origin()
         check_body_surface_transforms()
+        check_concave_body_gap()
 
 p.use_proximity_falloff = False
 p.use_proximity_group_tuning = False

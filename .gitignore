@@ -1,5 +1,16 @@
 __pycache__*/
 .*/
+!/.agents/
+/.agents/*
+!/.agents/skills/
+/.agents/skills/*
+!/.agents/skills/update-attempts/
+/.agents/skills/update-attempts/*
+!/.agents/skills/update-attempts/SKILL.md
+!/.agents/skills/elastic-clothing-fit/
+/.agents/skills/elastic-clothing-fit/*
+!/.agents/skills/elastic-clothing-fit/SKILL.md
+!/.agents/skills/elastic-clothing-fit/COVERAGE.md
 !.github/
 !.github/**
 .m*

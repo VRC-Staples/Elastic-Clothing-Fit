@@ -222,6 +222,22 @@ def test_update_attempt_uses_generated_archive_metadata(subject, monkeypatch, tm
         assert updater.can_install()
 
 
+def test_unrecognized_nightly_tag_is_refused_before_archive_transfer(subject):
+    updater, transport, scripts = subject
+    updater.bpy.context.scene.efit_props.use_nightly_channel = True
+    transport.release = release("not-nightly", ARCHIVE_A)
+    transport.release["assets"] = [{"name": "ElasticClothingFit-v9.0.0-nightly-202611011200.zip", "browser_download_url": URL_A}]
+
+    discover(updater)
+    download(updater)
+
+    state = updater.get_state()
+    assert state["status"] == "error" and state["error"] == "Invalid tag format"
+    assert not state["zip_path"] and not updater.can_install()
+    assert transport.download_requests == 0
+    assert not list(scripts.rglob("*.zip"))
+
+
 @pytest.mark.parametrize("digest", [None, "0" * 64])
 def test_missing_or_wrong_digest_never_publishes_readiness(subject, digest, monkeypatch):
     updater, transport, _ = subject
@@ -242,6 +258,51 @@ def test_missing_or_wrong_digest_never_publishes_readiness(subject, digest, monk
     assert updater.get_status() == "error"
     assert not (subject[2] / "startup").exists()
     assert not updater.can_install() and not state["install_tag"]
+
+
+@pytest.mark.parametrize("extra_bytes, expected_status", [(0, "available"), (1, "error")], ids=["at-limit", "over-limit"])
+def test_plain_release_metadata_size_limit(subject, monkeypatch, extra_bytes, expected_status):
+    updater, transport, _ = subject
+    payload = json.dumps(transport.release).encode()
+    response = Response(payload + b" " * extra_bytes)
+    monkeypatch.setattr(updater, "MAX_JSON_BYTES", len(payload))
+    monkeypatch.setattr(updater, "_urlopen_with_retry", lambda *_args, **_kwargs: response)
+
+    updater.check_for_update()
+    finished(updater._owner.check_thread)
+
+    assert updater.get_status() == expected_status
+    assert response.closed
+    if expected_status == "error":
+        assert not updater.can_download()
+
+
+@pytest.mark.parametrize(
+    ("size", "advertised_length", "expected_status"),
+    [(31, None, "ready"), (32, 32, "ready"), (33, 32, "error"), (33, None, "error")],
+    ids=["below-limit", "at-limit", "understated-length", "unknown-length"],
+)
+def test_archive_size_limit_uses_bytes_received(subject, monkeypatch, size, advertised_length, expected_status):
+    updater, transport, scripts = subject
+    archive = b"a" * size
+    transport.release = release("v9.0.0", archive)
+    discover(updater)
+    response = Response(archive)
+    response.headers = {} if advertised_length is None else {"Content-Length": str(advertised_length)}
+    monkeypatch.setattr(updater, "MAX_DOWNLOAD_BYTES", 32)
+    monkeypatch.setattr(updater, "_urlopen_with_retry", lambda *_args, **_kwargs: response)
+
+    download(updater)
+
+    state = updater.get_state()
+    assert state["status"] == expected_status
+    assert response.closed
+    if expected_status == "ready":
+        assert updater.can_install() and Path(state["zip_path"]).read_bytes() == archive
+    else:
+        assert state["error"] == "Download too large"
+        assert not updater.can_install() and not state["zip_path"]
+        assert not list((scripts / "efit_update_cache").glob("*.zip"))
 
 
 @pytest.mark.parametrize(
