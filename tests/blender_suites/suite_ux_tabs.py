@@ -146,6 +146,14 @@ for expanded in (False, True):
     _assert_equal(shows_passes, expanded, f"Advanced expanded={expanded}: shows displacement smoothing controls")
 
 
+def _labels(layout, icon=None):
+    return [
+        call.kwargs.get("text", "")
+        for call in layout.mock_calls
+        if call[0].split(".")[-1] == "label" and (icon is None or call.kwargs.get("icon") == icon)
+    ]
+
+
 def _check_mesh_picker_guidance():
     original = (p.body_obj, p.clothing_obj)
     mesh = bpy.data.meshes.new("ECF_PickerFixture")
@@ -161,7 +169,7 @@ def _check_mesh_picker_guidance():
             p.body_obj, p.clothing_obj = body_obj, clothing_obj
             layout = Mock()
             panels._draw_mesh_pickers(layout, p, in_preview=False)
-            info = [call.kwargs.get("text", "") for call in layout.box.return_value.label.call_args_list if call.kwargs.get("icon") == "INFO"]
+            info = _labels(layout, icon="INFO")
             has_guidance = any("body" in text.lower() and "clothing" in text.lower() for text in info)
             _assert_equal(has_guidance, missing != "none", f"mesh picker guidance with missing inputs: {missing}")
     finally:
@@ -179,13 +187,12 @@ state = dict(panels.updater.get_state(), status="available", tag="v9.1.0", trans
 layout = Mock()
 with patch.object(panels.updater, "get_state", return_value=state):
     panels._draw_update_tab(layout, bpy.context)
-labels = [call.kwargs["text"] for call in layout.label.call_args_list]
+labels = _labels(layout)
 _assert_true("Downloading v9.0.0... 42%" in labels, "tab shows progress for active download")
 _assert_true("Update available: v9.1.0" in labels, "tab also shows the newly discovered release")
 _assert_true(not any("efit.download_update" in call.args for call in layout.mock_calls), "tab does not offer a second download during the active transfer")
-header = [call.kwargs["text"] for call in layout.split.return_value.label.call_args_list]
 major, minor, patchlevel = bpy.app.version
-_assert_equal(header[header.index("Blender") + 1], f"v{major}.{minor}.{patchlevel}", "Update tab displays the running Blender version with the v prefix")
+_assert_true(("Blender", f"v{major}.{minor}.{patchlevel}") in zip(labels, labels[1:]), "Update tab displays the running Blender version with the v prefix")
 
 
 def _check_update_save_guidance():
@@ -198,7 +205,7 @@ def _check_update_save_guidance():
                 _assert_equal(bpy.ops.wm.save_as_mainfile(filepath=str(path)), {"FINISHED"}, "temporary update guidance fixture saves")
             layout = Mock()
             panels._draw_update_tab(layout, bpy.context)
-            warnings = [call.kwargs.get("text", "").lower() for call in layout.box.return_value.label.call_args_list]
+            warnings = [text.lower() for text in _labels(layout)]
             untitled = any("untitled" in label and "unsaved" in label for label in warnings)
             can_reopen = any(call[0].endswith("prop") and "update_reopen_file" in call.args for call in layout.mock_calls)
             _assert_equal((untitled, can_reopen), (not saved, saved), f"saved={saved}: update warning and reopen control match file state")

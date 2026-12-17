@@ -256,6 +256,30 @@ _assert_true("ECF_Test_DispArm_B" not in bpy.data.objects, "test armature B clea
 print("\n=== STEP 3 COMPLETE ===")
 
 
+
+def _donor_children(donor):
+    children = {}
+    for obj in bpy.data.objects:
+        if obj.type == "MESH" and obj.parent == donor:
+            bindings = [mod for mod in obj.modifiers if mod.type == "ARMATURE" and mod.object == donor]
+            children[obj.name] = (obj, bindings)
+    _assert_true(bool(children), "donor has child meshes to reparent")
+    if _programmatic:
+        _assert_true(any(bindings for _, bindings in children.values()), "fixture has a donor-bound modifier")
+    return children
+
+
+def _check_children(children, base):
+    for name, (original, bindings) in children.items():
+        obj = bpy.data.objects.get(name)
+        if not _assert_true(obj is not None and obj == original, f"{name}: original child mesh survives"):
+            continue
+        _assert_equal(obj.parent, base, f"{name}: reparented to base armature")
+        for binding in bindings:
+            if _assert_true(any(mod == binding for mod in obj.modifiers), f"{name}: original armature modifier survives"):
+                _assert_equal(binding.object, base, f"{name}: armature modifier retargeted to base")
+
+
 print("\n=== STEP 4: efit.merge_armatures with merge_bones=True (join) ===")
 
 if _programmatic:
@@ -273,7 +297,7 @@ _assert_true(base_name in bpy.data.objects, "ECF_Test2: base armature exists")
 _assert_true(donor_name in bpy.data.objects, "ECF_Test2: donor armature exists")
 
 donor_bone_names = [b.name for b in donor_arm.data.bones]
-donor_child_names = [o.name for o in bpy.data.objects if o.parent == donor_arm and o.type == "MESH"]
+donor_children = _donor_children(donor_arm)
 
 _assert_true(len(donor_bone_names) > 0, "donor has bones to transfer")
 
@@ -298,13 +322,7 @@ base_bone_lower = {n.lower() for n in base_bone_names}
 for bname in donor_bone_names:
     _assert_true(bname.lower() in base_bone_lower, f"donor bone {bname!r} transferred to base")
 
-for cname in donor_child_names:
-    obj = bpy.data.objects.get(cname)
-    if obj:
-        _assert_equal(obj.parent, base_arm, f"{cname}: reparented to base armature")
-        arm_mod = next((m for m in obj.modifiers if m.type == "ARMATURE"), None)
-        if arm_mod:
-            _assert_equal(arm_mod.object, base_arm, f"{cname}: armature modifier retargeted to base")
+_check_children(donor_children, base_arm)
 
 p.merge_source_armature = None
 p.merge_target_armature = None
@@ -328,8 +346,7 @@ donor_name = donor_arm.name
 _assert_true(base_name in bpy.data.objects, "ECF_Test2: base armature exists")
 _assert_true(donor_name in bpy.data.objects, "ECF_Test2: donor armature exists")
 
-donor_child_names = [o.name for o in bpy.data.objects if o.parent == donor_arm and o.type == "MESH"]
-_assert_true(len(donor_child_names) > 0, "donor has child meshes to reparent")
+donor_children = _donor_children(donor_arm)
 
 p = bpy.context.scene.efit_props
 p.merge_source_armature = base_arm
@@ -348,13 +365,7 @@ _assert_true(base_name in bpy.data.objects, "base armature still exists (no join
 _assert_true(donor_name in bpy.data.objects, "donor armature still exists (no join)")
 
 base_arm = bpy.data.objects[base_name]
-for cname in donor_child_names:
-    obj = bpy.data.objects.get(cname)
-    if obj:
-        _assert_equal(obj.parent, base_arm, f"{cname}: reparented to base armature")
-        arm_mod = next((m for m in obj.modifiers if m.type == "ARMATURE"), None)
-        if arm_mod:
-            _assert_equal(arm_mod.object, base_arm, f"{cname}: armature modifier retargeted to base")
+_check_children(donor_children, base_arm)
 
 p.merge_source_armature = None
 p.merge_target_armature = None

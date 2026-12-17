@@ -9,8 +9,8 @@ from bpy.props import PointerProperty
 
 from . import saved_fit, state
 from .deformation import PreparedFit
-from .preview_smoothing import PreviewSmoothing, startup_cleanup
-from .state import EFIT_PREFIX, _restore_uvs, _save_uvs
+from .preview_smoothing import PreviewSmoothing, is_previous_smoothing, startup_cleanup
+from .state import _restore_uvs, _save_uvs
 
 if TYPE_CHECKING:
     from .pipeline import FitPreparation
@@ -52,6 +52,13 @@ def unregister():
     retire()
     for name, _ in _BINDINGS:
         delattr(bpy.types.WindowManager, name)
+
+
+def fit_blockers(cloth):
+    """Use the current modifier names and types for warnings, Fit and Clear Blockers."""
+    keys = cloth.data.shape_keys
+    modifiers = [mod for mod in cloth.modifiers if mod.type != "ARMATURE" and not is_previous_smoothing(mod)]
+    return keys is not None and len(keys.key_blocks) > 0, modifiers
 
 
 def start(context, cloth, body, settings) -> "FitPreparation":
@@ -330,8 +337,5 @@ def remove(cloth):
     flat = saved_fit.restore_coordinates(cloth)
     if flat is None:
         return False
-    for modifier in list(cloth.modifiers):
-        if modifier.name.startswith(EFIT_PREFIX):
-            cloth.modifiers.remove(modifier)
     _write_originals(cloth, flat)
     return True

@@ -437,7 +437,7 @@ class EFitProperties(PropertyGroup):
 
     cleanup: BoolProperty(
         name="Replace Previous",
-        description="Clear any previous fit results before running a new fit",
+        description="Remove previous smoothing modifiers that match Elastic Fit names and types when a new Preview starts",
         default=True,
     )
 

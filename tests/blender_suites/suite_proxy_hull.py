@@ -16,6 +16,7 @@ from _programmatic_geometry import (
     get_view3d_context,
     make_concave_body,
     make_icosphere,
+    make_notched_body,
 )
 
 _argv = sys.argv[sys.argv.index("--") + 1 :] if "--" in sys.argv else []
@@ -65,6 +66,7 @@ def _assert_equal(actual, expected, label):
 
 import bpy
 import mathutils
+import numpy as np
 import elastic_fit.pipeline as pipeline
 from elastic_fit import fit_session
 
@@ -303,6 +305,82 @@ if _programmatic:
     with patch.object(pipeline, "bmesh", hull_bmesh):
         _assert_clean_failure("convex hull")
     _assert_equal([bm.is_valid for bm in hull_bmeshes], [False], "convex hull failure frees its bmesh")
+
+    print("\n=== STEP 7: Exact proxy samples and surface fallback ===")
+    # Unequal heights expose bleed from neighboring corner movements on a flat target.
+    body, cloth, win, area, region = _setup_scene_for_fit()
+    for obj, vertices in (
+        (body, [(-2, -2, 0), (2, -2, 0), (2, 2, 0), (-2, 2, 0)]),
+        (cloth, [(0, 0, 0.02), (0.25, 0, 0.08), (0.25, 0.25, 0.04), (0, 0.25, 0.1)]),
+    ):
+        obj.data.clear_geometry()
+        obj.data.from_pydata(vertices, [], [(0, 1, 2, 3)])
+        obj.data.update()
+    p = bpy.context.scene.efit_props
+    p.use_proxy_hull = False
+    p.offset = 0.0
+    p.fit_amount = 1.0
+    p.disp_smooth_passes = 0
+    p.smooth_iterations = 0
+    p.post_laplacian = False
+    expected = np.array(_mesh_coordinates(cloth))
+    expected[:, 2] = 0.0
+    with bpy.context.temp_override(window=win, area=area, region=region):
+        _assert_equal(bpy.ops.efit.fit(), {"FINISHED"}, "fit the uneven panel to a plane")
+        _assert_true(np.allclose(_mesh_coordinates(cloth), expected, atol=2e-7, rtol=0), "full fit reaches the plane without neighboring height bleed")
+        _assert_equal(bpy.ops.efit.preview_cancel(), {"FINISHED"}, "cancel the panel fit")
+
+    # A coincident preserved point must not pin a fitted sample. Gather in fitted order.
+    originals = np.array([(0, 0, 0), (0, 0, 0), (1, 0, 0), (0, 1, 0)], dtype=np.float64)
+    pre = np.vstack((originals, [0.5, 0.5, 0]))
+    post = pre.copy()
+    post[:, 2] = [2, 2, 4, 8, 16]
+    moves = pipeline._proxy_displacements(cloth, pre, post, originals, [3, 0], [1, 2])
+    _assert_true(np.array_equal(moves, [[0, 0, 8], [0, 0, 2]]), "sparse transfer keeps fitted row order and fitted wins coincident ties")
+
+    # A loose vertex in the original prefix is not a face sample.
+    pre[4] = (0.25, 0.25, 0)
+    post = pre.copy()
+    post[:4, 2] = 3
+    moves = pipeline._proxy_displacements(cloth, pre, post, pre.copy(), [4], [])
+    _assert_true(np.allclose(moves, [[0, 0, 3]]), "loose points still sample the nearest face")
+
+    # Reordered corners: the center is equidistant from four corners. The right
+    # corner coincides with a preserved point and contributes zero, not its height.
+    pre = np.array([(-1, 0, 0), (0, -1, 0), (1, 0, 0), (0, 1, 0)], dtype=np.float64)
+    post = pre.copy()
+    post[:, 2] = [4, 0, 12, 0]
+    originals = np.array([(0, 0, 0), (1, 0, 0), (-1, 0, 0)], dtype=np.float64)
+    moves = pipeline._proxy_displacements(cloth, pre, post, originals, [0, 2], [1])
+    _assert_true(np.array_equal(moves, [[0, 0, 1], [0, 0, 4]]), "surface lookup interpolates missing samples but reproduces exact corners")
+
+    # At the center, the two horizontal corners are twice as close as the vertical ones.
+    # Only the left corner moves: its share is 2 of 6, not 1 of 4.
+    pre = np.array([(-1, 0, 0), (0, -2, 0), (1, 0, 0), (0, 2, 0)], dtype=np.float64)
+    post = pre.copy()
+    post[0, 2] = 6
+    moves = pipeline._proxy_displacements(cloth, pre, post, np.zeros((1, 3)), [0], [])
+    _assert_true(np.allclose(moves, [[0, 0, 2]], rtol=0, atol=1e-7), "closer corners contribute more to the fallback movement")
+
+    print("\n=== STEP 8: Hull Fit bridges a notch ===")
+    p.body_obj = make_notched_body()
+    # Without a hull the closest points are the lips at x = ±1. With a hull the
+    # nearest surface is the plane y = 2, so the panel must keep its width.
+    panel = np.array([(-0.5, 2.25, -0.25), (0.5, 2.25, -0.25), (0.5, 2.25, 0.25), (-0.5, 2.25, 0.25)])
+    cloth.data.clear_geometry()
+    cloth.data.from_pydata(panel.tolist(), [], [(0, 1, 2, 3)])
+    cloth.data.update()
+    with bpy.context.temp_override(window=win, area=area, region=region):
+        for hull in (False, True):
+            p.use_proxy_hull = hull
+            expected = panel.copy()
+            expected[:, 1] = 2
+            if not hull:
+                expected[:, 0] = [-1, 1, 1, -1]
+            _assert_equal(bpy.ops.efit.fit(), {"FINISHED"}, f"notch fit starts with hull={hull}")
+            _assert_true(np.allclose(_mesh_coordinates(cloth), expected, rtol=0, atol=1e-6), f"notch fit reaches {'bridge' if hull else 'lips'}")
+            _assert_equal(bpy.ops.efit.preview_cancel(), {"FINISHED"}, f"cancel notch fit with hull={hull}")
+    p.use_proxy_hull = False
 
 print("\n=== ALL PROXY HULL TESTS COMPLETE ===")
 

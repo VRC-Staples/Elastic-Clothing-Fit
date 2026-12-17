@@ -9,8 +9,6 @@ _efit_updating = False
 
 _efit_last_error = ""
 
-_blocker_cache = {}
-
 
 def _mesh_poll(self, obj):
     return obj.type == "MESH"
@@ -18,27 +16,6 @@ def _mesh_poll(self, obj):
 
 def _armature_poll(self, obj):
     return obj.type == "ARMATURE"
-
-
-def _has_blockers(obj):
-    has_sk = obj.data.shape_keys is not None and len(obj.data.shape_keys.key_blocks) > 0
-    mod_names = [m.name for m in obj.modifiers if not m.name.startswith(EFIT_PREFIX) and m.type != "ARMATURE"]
-    return has_sk, mod_names
-
-
-def _has_blockers_cached(obj):
-    """Cache blocker checks for panel redraws.
-
-    The name and counts key does not detect modifier renames or replacements
-    that leave the counts unchanged.
-    """
-    n_mods = len(obj.modifiers)
-    n_sk = len(obj.data.shape_keys.key_blocks) if obj.data.shape_keys else 0
-    key = (obj.name, n_mods, n_sk)
-    if key not in _blocker_cache:
-        _blocker_cache.clear()
-        _blocker_cache[key] = _has_blockers(obj)
-    return _blocker_cache[key]
 
 
 def _calc_subdivisions(current_tris, target_tris):

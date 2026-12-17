@@ -84,6 +84,8 @@ Tab switching is disabled while a preview is active.
 
 After Apply, use **Remove Fit** in Object Mode to restore the saved original coordinates. It requires the same mesh data, topology, and vertex order. If you renamed the mesh data-block, restore its original name first. Older Saved fits that lack vertex identities cannot be restored with Remove Fit. Use a copy saved before fitting if one is available.
 
+**Remove Fit** leaves all modifiers in place. If you saved during Preview, inspect the smoothing modifiers after reopening the file. **Replace Previous** removes only smoothing modifiers with a matching Elastic Fit name and type when a new Preview starts. Other non-armature modifiers block Fit, even if their names start with `EFit_`. Review them before using **Clear Blockers**, which deletes them and all shape keys.
+
 If you renamed a Preview smoothing modifier, restore its original name before applying or canceling. A new modifier with the same name does not count as the original. If you cannot restore the original modifier or mesh order, undo back to before Fit. If another object owns a Saved fit on the same mesh, make the clothing mesh single-user or unlink the shared copy before fitting.
 
 ### Fit Mode
@@ -250,13 +252,15 @@ To switch channels, enable Developer Mode in Blender Preferences and toggle **Ni
 
 ## Run offline verification
 
-In a full checkout, use Python and an existing Blender executable:
+Use Python 3.11 and Blender 5.2.5 in a trusted checkout. For the full run, [prepare the verification tools](.agents/skills/elastic-clothing-fit/SKILL.md#prerequisites-by-group) first. These include Java and TLC, Lean, Hypothesis, NumPy, pytest, PyYAML and the host Rust library. Blender users do not need them to run the add-on.
 
 ```sh
 python -B tools/check_project_contracts.py
 ```
 
-If Blender is not on `PATH` or in `BLENDER_PATH`, pass its executable path with `--blender`. The runner uses a disposable profile and does not install the add-on. It reports bounded checks separately from the seven functional Blender suites. See the [verification skill](.agents/skills/elastic-clothing-fit/SKILL.md) and [coverage map](.agents/skills/elastic-clothing-fit/COVERAGE.md) for the exact bounds and gaps.
+If Blender is not on `PATH` or in `BLENDER_PATH`, pass its executable path with `--blender`. Open the printed `index.html` path to inspect measurements, results and skips. The runner uses generated meshes. It installs a temporary test ZIP only in disposable Blender profiles.
+
+For the garment measurements alone, use `--check quality --log-dir artifacts/garment` with a new output folder. This needs only Python and Blender. See the [feature map](.agents/skills/elastic-clothing-fit/COVERAGE.md) for the limits of each check.
 
 ## License
 

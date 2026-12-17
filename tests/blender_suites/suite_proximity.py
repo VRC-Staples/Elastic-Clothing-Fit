@@ -17,6 +17,7 @@ from _programmatic_geometry import (
     clear_programmatic_objects,
     make_clothing_with_groups,
     make_icosphere,
+    make_notched_body,
 )
 
 _argv = sys.argv[sys.argv.index("--") + 1 :] if "--" in sys.argv else []
@@ -94,6 +95,11 @@ if _programmatic:
         radius=1.02,
         group_names=("Group1", "Group2"),
     )
+    # Leave a band outside both groups so Step 9 exercises untuned fabric.
+    original_band = {v.index: v.co.copy() for v in cloth.data.vertices if abs(v.co.z) < 0.2}
+    band = list(original_band)
+    for group in cloth.vertex_groups:
+        group.remove(band)
     print("[INFO] programmatic geometry: ECF_Body, ECF_Clothing (2 groups)")
 else:
     bpy.ops.wm.open_mainfile(filepath=BLEND_PATH)
@@ -310,7 +316,11 @@ else:
 
         vg2_idx = cloth_obj.vertex_groups[vg2].index
         in_group2 = {v.index for v in cloth_obj.data.vertices if any(g.group == vg2_idx and g.weight > 0.0 for g in v.groups)}
-        ungrouped2 = fitted_set - in_group - in_group2
+        ungrouped2 = live.prepared.fitted_set - in_group - in_group2
+        if _programmatic:
+            _assert_true(bool(band) and ungrouped2 == original_band.keys(), "STEP 9: fitted belt lies outside both groups")
+            _assert_true(any((full_fit[i] - original_band[i]).length > 1e-6 for i in band), "STEP 9: the full fit moves the belt")
+            _assert_true(all((cloth_obj.data.vertices[i].co - full_fit[i]).length < 1e-6 for i in band), "STEP 9: untuned fabric receives the full fit")
         rows = live.prepared.row_of_vertex
         ungrouped2_non_one = {vi: pw[rows[vi]] for vi in ungrouped2 if abs(pw[rows[vi]] - 1.0) > 1e-6}
         _assert_true(len(ungrouped2_non_one) == 0, f"STEP 9: ungrouped vertices all weight 1.0 ({len(ungrouped2_non_one)} violations)")
@@ -568,26 +578,13 @@ def check_closed_body_distance():
 
 
 def check_concave_body_gap():
-    outline = [(-2, -2), (2, -2), (2, 2), (1, 2), (1, -1), (-1, -1), (-1, 2), (-2, 2)]
-    faces = [tuple(range(7, -1, -1)), tuple(range(8, 16))]
-    for i in range(8):
-        j = (i + 1) % 8
-        faces.append((i, j, j + 8, i + 8))
+    p.body_obj = make_notched_body()
     original = np.array([(-0.75, 0.25, -0.125), (-0.75, 0.50, 0.125), (-0.75, 0.75, -0.125)])
-    for name, vertices, polygons in (
-        ("ECF_NotchedBody", [(x, y, z) for z in (-1, 1) for x, y in outline], faces),
-        ("ECF_NotchClothing", original.tolist(), [(0, 1, 2)]),
-    ):
-        mesh = bpy.data.meshes.new(name)
-        mesh.from_pydata(vertices, [], polygons)
-        obj = bpy.data.objects.new(name, mesh)
-        bpy.context.collection.objects.link(obj)
-        if name == "ECF_NotchedBody":
-            p.body_obj = obj
-        else:
-            p.clothing_obj = obj
-
-    cloth = p.clothing_obj
+    mesh = bpy.data.meshes.new("ECF_NotchClothing")
+    mesh.from_pydata(original.tolist(), [], [(0, 1, 2)])
+    cloth = bpy.data.objects.new("ECF_NotchClothing", mesh)
+    bpy.context.collection.objects.link(cloth)
+    p.clothing_obj = cloth
     p.use_proximity_group_tuning = False
     p.proximity_mode = "PRE_FIT"
     p.proximity_start = 0.05

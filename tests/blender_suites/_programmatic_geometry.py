@@ -25,6 +25,20 @@ def make_concave_body(name="ECF_Body"):
     return obj
 
 
+def make_notched_body():
+    """A U-shaped prism with an opening between x = -1 and 1 at y = 2."""
+    outline = [(-2, -2), (2, -2), (2, 2), (1, 2), (1, -1), (-1, -1), (-1, 2), (-2, 2)]
+    faces = [tuple(range(7, -1, -1)), tuple(range(8, 16))]
+    for i in range(8):
+        j = (i + 1) % 8
+        faces.append((i, j, j + 8, i + 8))
+    mesh = bpy.data.meshes.new("ECF_NotchedBody")
+    mesh.from_pydata([(x, y, z) for z in (-1, 1) for x, y in outline], [], faces)
+    obj = bpy.data.objects.new("ECF_NotchedBody", mesh)
+    bpy.context.collection.objects.link(obj)
+    return obj
+
+
 def make_clothing_with_groups(
     name="ECF_Clothing",
     radius=1.1,

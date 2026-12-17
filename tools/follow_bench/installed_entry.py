@@ -31,7 +31,7 @@ def _check_backend(addon, expected, scripts):
     distances, rows = factory(points).query(np.array([[3, 0, 0]], dtype=np.float32), k=2)
     np.testing.assert_array_equal(rows, [[1, 0]])
     np.testing.assert_array_equal(distances, [[1, 3]])
-    return weakref.ref(factory) if expected == "pooled_simd" else None
+    return weakref.ref(factory) if expected == "rust" else None
 
 
 def _damage_install(folder, config):

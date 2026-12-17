@@ -3,7 +3,6 @@ from bpy.props import IntProperty
 from bpy.types import Operator
 
 from . import fit_session, updater
-from .state import EFIT_PREFIX, _has_blockers
 from .properties import _resolve_vg_name
 from .preview import _efit_preview_update
 from .preview_smoothing import SmoothingOwnershipError
@@ -49,12 +48,13 @@ class EFIT_OT_fit(Operator):
             self.report({"ERROR"}, f"'{body.name}' is not in the active View Layer. Check that its collection is not excluded.")
             return {"CANCELLED"}
 
-        has_sk, blocker_mods = _has_blockers(cloth)
+        has_sk, blocker_mods = fit_session.fit_blockers(cloth)
         if has_sk:
             self.report({"ERROR"}, "Clothing has shape keys. Use 'Clear Blockers' to remove them first.")
             return {"CANCELLED"}
         if blocker_mods:
-            self.report({"ERROR"}, f"Clothing has unapplied modifiers: {', '.join(blocker_mods)}. Use 'Clear Blockers' to remove them first.")
+            names = ", ".join(mod.name for mod in blocker_mods)
+            self.report({"ERROR"}, f"Clothing has unapplied modifiers: {names}. Review them before using 'Clear Blockers' to remove them.")
             return {"CANCELLED"}
 
         if p.fit_mode == "EXCLUSIVE":
@@ -132,11 +132,11 @@ class EFIT_OT_preview_cancel(Operator):
 
 
 class EFIT_OT_remove(Operator):
-    """Remove all fit data from the clothing."""
+    """Restore the Saved fit without changing modifiers."""
 
     bl_idname = "efit.remove"
     bl_label = "Remove Fit"
-    bl_description = "Remove all fit data and restore the clothing to its original shape"
+    bl_description = "Restore the original clothing coordinates and remove the Saved fit without changing modifiers"
     bl_options = {"REGISTER", "UNDO"}
 
     @classmethod
@@ -180,9 +180,10 @@ class EFIT_OT_clear_blockers(Operator):
             bpy.ops.object.mode_set(mode="OBJECT")
 
         removed = []
+        has_sk, blocker_mods = fit_session.fit_blockers(cloth)
 
         # Remove all shape keys via the operator (handles Basis key correctly).
-        if cloth.data.shape_keys:
+        if has_sk:
             count = len(cloth.data.shape_keys.key_blocks)
             bpy.ops.object.select_all(action="DESELECT")
             cloth.select_set(True)
@@ -190,11 +191,10 @@ class EFIT_OT_clear_blockers(Operator):
             bpy.ops.object.shape_key_remove(all=True)
             removed.append(f"{count} shape keys")
 
-        non_efit = [m for m in cloth.modifiers if not m.name.startswith(EFIT_PREFIX) and m.type != "ARMATURE"]
-        for m in non_efit:
-            cloth.modifiers.remove(m)
-        if non_efit:
-            removed.append(f"{len(non_efit)} modifiers")
+        for modifier in blocker_mods:
+            cloth.modifiers.remove(modifier)
+        if blocker_mods:
+            removed.append(f"{len(blocker_mods)} modifiers")
 
         if removed:
             self.report({"INFO"}, f"Removed: {', '.join(removed)}")

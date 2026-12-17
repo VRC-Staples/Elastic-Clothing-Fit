@@ -1,0 +1,102 @@
+"""Portable verification evidence. Never interpret process output as markup."""
+
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
+from html import escape
+import json
+from pathlib import Path
+import platform
+
+
+@dataclass
+class Result:
+    status: str = "Not run"
+    detail: str = ""
+    notes: list[str] = field(default_factory=list)
+    skips: list[str] = field(default_factory=list)
+    metrics: list[dict] = field(default_factory=list)
+
+
+_TITLES = {
+    "preview-model": "Preview ownership and recovery",
+    "update-model": "Update ownership and late callbacks",
+    "restart-model": "Recheck the ZIP at restart",
+    "lean": "Fitting math, mesh partitions, group rows and file limits",
+    "controls": "Settings, blockers, Undo and Redo",
+    "host": "Python, updates, packaging and CI",
+    "installation": "Install, upgrade, disable and fall back",
+    "properties": "Python and Rust on generated inputs",
+    "fit": "Fit, Apply, Cancel and Remove Fit",
+    "geometry": "Mesh, armature and surface operations",
+    "updater": "Update event orders",
+    "release": "Archives, reports and restart handoffs",
+    "quality": "Two-panel garment",
+    "blender-suites": "Blender functional tests",
+}
+
+
+def _measurements(metrics):
+    if not metrics:
+        return ""
+    rows, observations = [], []
+    for m in metrics:
+        limit, value, unit = m["limit"], m["value"], escape(m["unit"])
+        label = escape(m["name"].replace("_", " ").capitalize())
+        if limit is None:
+            observations.append(f'<span>{label} <b>{value:.4g} {unit}</b></span>')
+            continue
+        # A zero tolerance admits no ratio. Spell it out instead of drawing a false fraction.
+        scale = f'<span class="track"><i style="width:{min(100, value/limit*100):.3f}%"></i></span>' if limit else 'Zero allowed'
+        rows.append(f'<tr><th scope="row">{label}</th><td>{value:.4g} {unit}</td><td>{limit:g} {unit}</td><td>{scale}</td></tr>')
+    return f'''<section id="garment"><h2>Garment measurements</h2>
+<p>After Apply, smaller values are better. Each bar shows the share of its own limit.</p>
+<table><thead><tr><th>Measurement</th><th>Observed</th><th>Limit</th><th>Share used</th></tr></thead>
+<tbody>{''.join(rows)}</tbody></table>
+<div class="timing">{''.join(observations)}</div>
+<p>Fit to Preview only. The memory sample counts traced allocations, not all of Blender. Neither reading affects the verdict.</p></section>'''
+
+
+def _evidence(key, result):
+    failure = result.status == "Failed"
+    verdict = result.status + (" with skips" if result.skips and not failure else "")
+    status = f'<b class="{result.status.split()[0]}">{verdict}</b>'
+    title = _TITLES[key]
+    if result.status == "Not run":
+        return f'<p class="omitted">{title}{status}</p>'
+    notes = ''.join(f'<li>{escape(item)}</li>' for item in result.notes)
+    skips = ''.join(f'<p class="skip">{escape(item)}</p>' for item in result.skips)
+    text = escape(result.detail)
+    body = f'<pre>{text}</pre>' if failure else f'<p>{text}</p>'
+    return f'''<details id="{key}" {'open' if failure or skips else ''}>
+<summary>{title}{status}</summary>{body}{f'<ul>{notes}</ul>' if notes else ''}{skips}
+<small>Check group: <code>--check {key}</code></small></details>'''
+
+
+def write_report(folder: Path, results: dict[str, Result]) -> None:
+    timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    host = f"{platform.system()} {platform.machine()} · Python {platform.python_version()}"
+    report = {"time": timestamp, "host": host, "checks": {key: asdict(row) for key, row in results.items()}}
+    (folder / "results.json").write_text(json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    failed = sum(r.status == "Failed" for r in results.values())
+    passed = sum(r.status == "Passed" for r in results.values())
+    omitted = len(results) - failed - passed
+    skips = sum(len(r.skips) for r in results.values())
+    summary = f"{passed} passed · {failed} failed · {omitted} not run · {skips} skip notices"
+    ordered = sorted(results, key=lambda k: {"Failed": 0, "Passed": 1, "Not run": 2}[results[k].status])
+    evidence = ''.join(_evidence(key, results[key]) for key in ordered)
+    metrics = _measurements(results["quality"].metrics)
+    css = Path(__file__).with_name("verification_report.css").read_text(encoding="utf-8")
+    page = f'''<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Elastic Clothing Fit · Verification</title><style>{css}</style>
+<main><header><small>Elastic Clothing Fit / {timestamp} · {escape(host)}</small>
+<h1>Application verification</h1><strong class="{'Failed' if failed else 'Passed'}">{summary}</strong>
+<nav>{'<a href="#garment">Garment measurements</a>' if metrics else ''}<a href="#checks">Check results</a><a href="#scope">Limits</a></nav></header>
+{'' if failed else metrics}
+<section id="checks"><h2>Check results</h2>{evidence}</section>{metrics if failed else ''}
+<section id="scope"><h2>What this run covers</h2>
+<p>TLA+ explores finite models. Lean proves exact mathematical statements under assumptions. Neither runs Blender or proves its floating-point results.</p>
+<p>Bounded checks cover the listed inputs. Generated cases and garment samples can expose bugs, but cannot rule out clipping on other outfits.</p>
+<p>Isolated runs do not contact GitHub, publish releases, restart your Blender session or start an external MCP server. Panel tests do not inspect every pixel.</p>
+<p>The report folder also contains <code>results.json</code> and the process logs.</p></section></main></html>'''
+    (folder / "index.html").write_text(page, encoding="utf-8")

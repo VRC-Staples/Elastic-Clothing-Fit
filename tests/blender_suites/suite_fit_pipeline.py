@@ -349,6 +349,9 @@ _assert_true(result == {"FINISHED"}, "efit.remove returned FINISHED")
 
 restored = np.array([vertex.co[:] for vertex in cloth.data.vertices])
 _assert_true(np.array_equal(restored, before_fit), "Remove Fit restores the original coordinates exactly")
+if _programmatic:
+    kept = cloth.modifiers.get(modifier_name)
+    _assert_true(kept is not None and kept.iterations == 7, "Remove Fit preserves existing smoothing after reopening the file")
 
 
 def _check_invalid_exclusive_groups():
@@ -797,6 +800,8 @@ def _check_remove_with_other_preview(applied_cloth, original):
         if _assert_true(bpy.ops.efit.remove.poll(), "Remove Fit remains available for clothing outside the active Preview"):
             _assert_equal(bpy.ops.efit.remove(), {"FINISHED"}, "Remove Fit still restores an unrelated applied fit")
             _assert_true(np.array_equal(_base_coordinates(applied_cloth), original), "unrelated Remove Fit restores its original coordinates")
+            foreign = applied_cloth.modifiers.get("EFit_Smooth")
+            _assert_true(foreign is not None and foreign.iterations == 9, "Remove Fit preserves the unrelated smoothing modifier and its settings")
         live = fit_session.current(bpy.context)
         _assert_true(live is not None and live[0] == other, "unrelated Remove Fit leaves the active Preview bound")
     finally:
@@ -903,10 +908,38 @@ def _check_smoothing_conflict(change):
         _remove_smoothing_test_clothing(test_cloth)
 
 
-def _check_no_cleanup_smoothing_collision(name):
+def _check_modifier_blockers(reserved_name):
+    test_cloth = make_icosphere("ECF_ModifierBlockers", radius=1.175)
+    try:
+        modifiers = test_cloth.modifiers
+        modifiers.new("EFit_Rig", "ARMATURE")
+        modifiers.new("EFit_Laplacian", "LAPLACIANSMOOTH")
+        keep = list(modifiers.keys())
+        blockers = ("EFit_Belt", "EFit_Preview_Smooth_custom", reserved_name)
+        for name in blockers:
+            modifiers.new(name, "CORRECTIVE_SMOOTH").iterations = 9
+        modifiers.new("EFit_Smooth", "BEVEL")
+        original = _base_coordinates(test_cloth)
+        try:
+            result = _start_smoothing_preview(test_cloth)
+        except RuntimeError as exc:
+            result = {"CANCELLED"} if all(name in str(exc) for name in (*blockers, "EFit_Smooth")) else str(exc)
+        _assert_equal(result, {"CANCELLED"}, "Fit names unrelated, malformed and wrong-type modifiers even with Replace Previous on")
+        _assert_true(np.array_equal(_base_coordinates(test_cloth), original), "blocked Fit does not move the mesh")
+        _assert_equal(list(modifiers.keys()), [*keep, *blockers, "EFit_Smooth"], "blocked Fit leaves the whole stack intact")
+        _assert_equal(bpy.ops.efit.clear_blockers(), {"FINISHED"}, "Clear Blockers removes unrelated modifiers on request")
+        _assert_equal(list(modifiers.keys()), keep, "Clear Blockers keeps the armature and recognized smoothing")
+        _assert_equal(bpy.ops.efit.fit(), {"FINISHED"}, "Fit starts with only the armature and previous smoothing")
+        _assert_equal(bpy.ops.efit.preview_cancel(), {"FINISHED"}, "Cancel removes only the new Preview smoothing")
+        _assert_equal(list(modifiers.keys()), ["EFit_Rig"], "Replace Previous removes the legacy smoothing but keeps the armature")
+    finally:
+        _remove_smoothing_test_clothing(test_cloth)
+
+
+def _check_no_cleanup_smoothing_collision(name, kind):
     test_cloth = make_icosphere("ECF_NoCleanupSmoothing", radius=1.175)
     original = _base_coordinates(test_cloth)
-    modifier = test_cloth.modifiers.new(name, "CORRECTIVE_SMOOTH")
+    modifier = test_cloth.modifiers.new(name, kind)
     modifier.iterations = 9
     try:
         p.clothing_obj = test_cloth
@@ -1220,8 +1253,9 @@ if _programmatic:
         _check_remove_from_linked_preview()
         for outside_change in ("renamed", "removed", "same-name replacement"):
             last_reserved_name = _check_smoothing_conflict(outside_change)
-        for collision_name in dict.fromkeys(("EFit_Smooth", last_reserved_name)):
-            _check_no_cleanup_smoothing_collision(collision_name)
+        _check_modifier_blockers(last_reserved_name)
+        _check_no_cleanup_smoothing_collision("EFit_Smooth", "CORRECTIVE_SMOOTH")
+        _check_no_cleanup_smoothing_collision(last_reserved_name, "LAPLACIANSMOOTH")
         for edit_mode in (False, True):
             _check_apply_with_changed_uv_loops(edit_mode)
         for element in ("VERT", "FACE"):

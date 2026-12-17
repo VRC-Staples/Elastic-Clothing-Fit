@@ -1,36 +1,39 @@
 ---
 name: elastic-clothing-fit
-description: Run project-wide formal verification for Elastic Clothing Fit. Use for changes to fitting, Preview, Saved fit, mesh or armature tools, updates, release artifacts, or the functional test gate. Distinguish bounded verification from functional tests and unverified behavior.
+description: Run Elastic Clothing Fit verification for changes to fitting, Preview, Saved fit, mesh or armature tools, updates, releases, models, proofs or test gates. Produce an offline HTML report. Separate model and mathematical guarantees from Blender measurements.
 ---
 
 # Elastic Clothing Fit verification
 
-Run one command across the project. Report bounded results and functional results separately. A pass does not prove the application correct for every input.
+Use the [feature map](COVERAGE.md) to match the change to its checks. Run from a trusted checkout. Never load a user project. The source runner uses generated meshes and disposable Blender profiles. It disables add-on updates, dependency installation, network connections through Python sockets and optional MCP startup.
 
-## Run from the repository root
+## Run
 
-With an existing Blender executable on `PATH` or in `BLENDER_PATH`, run:
+Use CPython 3.11. On Windows, use `.\.venv\Scripts\python.exe` for `python` below. For a full report, run:
 
 ```sh
-python -B tools/check_project_contracts.py
+python -B tools/check_project_contracts.py --blender "PATH_TO_BLENDER"
 ```
 
-If Blender is not on `PATH`, pass its absolute executable path with `--blender`. The reference run used CPython 3.11.9, Blender 5.2.4 LTS `cd5dc428cce1`, and Blender NumPy 2.3.4. A new path passed to `--log-dir` keeps full logs. Otherwise, the runner removes them with the temporary profiles. No add-on installation or `.blend` file is required.
+Use Blender 5.2.5 with background and offline mode. Omit `--blender` if `BLENDER_PATH` or `PATH` selects it. Full runs write `index.html`, `results.json` and logs under `artifacts/verification/`. For a narrow run, repeat `--check GROUP`. Pass a new `--log-dir PATH` to keep its evidence. The runner never overwrites an earlier report.
 
-Use only a trusted checkout and an existing Blender executable. The runner uses a disposable profile, disables auto-execution, and suppresses updater discovery, dependency installation, and optional MCP startup. It does not use the live Blender profile.
+## Prerequisites by group
 
-## Interpret the result
+Only prepare missing tools with permission. None belong in the add-on ZIP. The runner does not download them.
 
-- `BOUNDED` covers every case in one named, finite domain. See [coverage and bounds](COVERAGE.md) for the property, assumptions, and covered functions.
-- `FUNCTIONAL` reports the seven existing suites. Name any skips. These suites sample behavior and do not prove the bounded contracts.
-- `NOT RUN` means no evidence for that group. If a group fails, use `--check fit`, `--check geometry`, `--check updater`, `--check release`, or `--check blender-suites` to rerun it.
+- `preview-model`, `update-model`, `restart-model`: Java 17 on `PATH` and the [TLC v1.8.0 JAR](https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar). Set `TLA2TOOLS_JAR` to its absolute path or use `.venv/verification/tla2tools.jar`. The runner checks its SHA-256 before launch.
+- `lean`: [Lean 4.24.0](https://github.com/leanprover/lean4/releases/tag/v4.24.0) with Std. Set `ECF_LEAN` to the absolute executable path or put `lean` on `PATH`. The local Windows copy under `.venv/verification/lean-4.24.0-windows/bin/` takes precedence over `PATH`.
+- `properties`: Install NumPy in the host environment. Use `python -m pip install --require-hashes --only-binary=:all: -r .github/requirements-verification.txt` for Hypothesis. Build the host library with `python -B tools/build_native.py --output dist/native` using Rust 1.95 and the locked crates. Rebuild after native changes. For another trusted build, pass `--native-dir PATH` to the verification command. Never run a third-party library on the strength of its own manifest.
+- `controls`, `fit`, `geometry`, `quality`, `blender-suites`: use Blender with its bundled NumPy. A full run includes Rust in the source suites. For `--check blender-suites` alone, pass `--native-dir dist/native` for Rust or omit it for Blender's fallback only. The groups `updater` and `release` need only Python.
+- `host`: use pytest, PyYAML and NumPy. The runner excludes private agent CLI tests and Blender deployment entry points.
+- `installation`: use Blender and the same host library as `properties`. The runner builds a temporary ZIP and installs it only in disposable profiles. Pass `--archive PATH` only for a trusted candidate from this build.
 
-If a check reports a failing case, report the settings, command sequence, or invalid artifact. Compare the expected behavior with the production call in the coverage map. Check that the fixture reached that call before treating the result as a product defect. If the production code violates the contract, leave the failure in place and report it. Change product code only when the user asks.
+## Read the evidence
 
-## Keep the checks in sync
+Report failures, skips and unselected groups separately. A nonzero exit blocks a pass. For failures, open the group and its log. Preserve the first failing state sequence, theorem, reduced input or measurement. Distinguish setup failures from a broken contract. The CI option `--functional-report` validates a supplied installed-package receipt instead of running the source suites. Never present imported or example results as a fresh run.
 
-Read the file and function map before editing a covered path. Compare the changed behavior with the stated scope and the recorded source revision. A matching count is not proof that the check still covers the behavior.
+Report model states, theorems, generated examples, bounded cases and functional checks separately. For the garment, state the fixture and sample sites. Compare timing and memory only across matching scopes on the same host. Do not infer speedups or visual quality on real outfits.
 
-For an intentional behavior change, update the affected bound, independent expectation, and coverage entry. Run the corresponding scratch control. Remove the scratch change and run the full command before moving the sync record. Use `/maintain-formal-verification-skill` if a later change misses this step.
+## Maintain coverage
 
-For updater interleavings, use the [Update attempt skill](../update-attempts/SKILL.md). It contains the event model and its two scratch controls.
+When a feature changes, update the corresponding property and its independent production check together. Use the scratch controls in the feature map. Do not adjust a limit to hide a failure. Remove disposable controls before the final run. For Update attempt changes, also read the [event model](../update-attempts/SKILL.md).

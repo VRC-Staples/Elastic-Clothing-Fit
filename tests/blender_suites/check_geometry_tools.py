@@ -5,6 +5,10 @@ from itertools import product
 import json
 
 import bpy
+from mathutils import Vector
+import numpy as np
+
+from elastic_fit.pipeline import _build_body_bvh, _measure_body_surface, _proxy_displacements
 
 
 def select(*objects):
@@ -95,11 +99,13 @@ def world_matrix(obj):
     return tuple(tuple(row) for row in obj.matrix_world)
 
 
-def check_merge(merge_bones, collision, translation, has_modifier):
+def check_merge(merge_bones, collision, translation, has_modifier, reflected):
     old_objects = set(bpy.context.scene.objects)
     old_rigs = set(bpy.data.armatures)
     base = rig("ECF_ContractBase", "Root", "Base Bone", 4)
     donor = rig("ECF_ContractDonor", "root" if collision else "Donor Root", "Donor Bone", translation)
+    if reflected:
+        donor.scale.x = -1
     child = mesh_object("ECF_ContractDonorMesh", [(0, 0, 0), (1, 0, 0), (0, 1, 0)], [(0, 1, 2)])
     donor_name = donor.name
     child_mesh = child.data
@@ -116,10 +122,15 @@ def check_merge(merge_bones, collision, translation, has_modifier):
         settings.merge_target_armature = donor
         settings.merge_align_first = False
         settings.merge_bones = merge_bones
-        case = (merge_bones, collision, translation, has_modifier)
+        case = (merge_bones, collision, translation, has_modifier, reflected)
         assert bpy.ops.efit.merge_armatures() == {"FINISHED"}, f"Armature merge failed {case}"
         bpy.context.view_layer.update()
-        assert child.parent == base and world_matrix(child) == before, f"Armature merge lost parent or world transform {case}"
+        assert child.parent == base, f"Armature merge lost parent {case}"
+        if reflected:
+            # Decomposing a negative scale can include a half turn in float32.
+            np.testing.assert_allclose(world_matrix(child), before, atol=5e-7, rtol=0, err_msg=str(case))
+        else:
+            assert world_matrix(child) == before, f"Armature merge changed world transform {case}"
         if modifier is not None:
             assert modifier.object == base, f"Armature merge did not retarget child modifier {case}"
         assert (bpy.data.objects.get(donor_name) is None) == merge_bones, f"Armature merge incorrectly removed or retained donor {case}"
@@ -139,14 +150,65 @@ def check_merge(merge_bones, collision, translation, has_modifier):
             bpy.data.armatures.remove(data)
 
 
+def check_surface(scale, reflection):
+    # The same world plane, expressed in two frames. A world gap of 1 is
+    # exactly 1/scale in clothing space, including reflected body transforms.
+    body = mesh_object("Plane", [(-4, -4, 0), (4, -4, 0), (0, 4, 0)], [(0, 1, 2)])
+    cloth = mesh_object("Sample", [], [])
+    try:
+        body.location = (2, 0, 3)
+        body.scale.x = reflection
+        cloth.location = (2, 0, 1)
+        cloth.scale = (scale, scale, scale)
+        bpy.context.view_layer.update()
+        surface, sign = _build_body_bvh(cloth, body)
+        gap, normal = _measure_body_surface(surface, Vector((0, 0, 3 / scale)), sign)
+        assert gap == 1 / scale and tuple(normal) == (0, 0, 1), (scale, reflection, gap, normal)
+    finally:
+        for obj in (body, cloth):
+            mesh = obj.data
+            bpy.data.objects.remove(obj, do_unlink=True)
+            bpy.data.meshes.remove(mesh)
+
+
+def check_collapsed_proxy(scale):
+    # Distinct rows at a coincident seam on a zero-area face must keep their
+    # own movements rather than borrowing a preserved point's displacement.
+    points = np.array([(0, 0, 0), (1, 0, 0), (0, 0, 0)], dtype=float) * scale
+    proxy = mesh_object("Collapsed", points, [(0, 1, 2)])
+    try:
+        after = points + np.array([(1, 2, 3), (4, 5, 6), (-1, -2, -3)]) * scale
+        moves = _proxy_displacements(proxy, points, after, points, [2, 1], [0])
+        np.testing.assert_array_equal(points[[2, 1]] + moves, after[[2, 1]])
+    finally:
+        mesh = proxy.data
+        bpy.data.objects.remove(proxy, do_unlink=True)
+        bpy.data.meshes.remove(mesh)
+
+
 def main():
     split_cases = list(product((0, 1), repeat=3))
     for labels in split_cases:
         check_split_join(labels)
-    merge_cases = list(product((False, True), (False, True), (0, 2), (False, True)))
+    merge_cases = list(product((False, True), (False, True), (0, 2), (False, True), (False, True)))
     for case in merge_cases:
         check_merge(*case)
-    print("@@ECF_CONTRACTS@@ " + json.dumps({"split_join": len(split_cases), "armature_merge": len(merge_cases)}))
+    scales = (1 / 256, 1, 256)
+    for scale in scales:
+        check_collapsed_proxy(scale)
+        for reflection in (-1, 1):
+            check_surface(scale, reflection)
+    print(
+        "@@ECF_CONTRACTS@@ "
+        + json.dumps(
+            {
+                "split_join": len(split_cases),
+                "armature_merge": len(merge_cases),
+                "surface": 2 * len(scales),
+                "collapsed_proxy": len(scales),
+            }
+        )
+    )
 
 
 if __name__ == "__main__":

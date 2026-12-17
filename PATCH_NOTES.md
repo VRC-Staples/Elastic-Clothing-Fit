@@ -10,6 +10,7 @@ These changes are in the development checkout. They are not part of the publishe
 - Fit prepares the result before showing a Preview. Failed fits clean up temporary proxy objects and meshes. A failed setup does not leave new Saved fit markers behind.
 - Apply bakes smoothing on a temporary copy before writing the result to the clothing. If a smoothing modifier is renamed, deleted, or replaced during Preview, Apply and Cancel refuse to modify it. Restore the original modifier or undo back to before Fit.
 - Apply refuses to restore UVs if the face-corner order changed. Apply and Cancel also refuse changed vertex order or topology rather than writing to the wrong rows.
+- Remove Fit leaves all modifiers intact. Replace Previous recognizes smoothing by name and type. Other non-armature modifiers block Fit even if their names start with `EFit_`.
 - Cancel restores the clothing to the start of the current Preview. After Apply, Remove Fit can restore the recorded original coordinates even after saving and reopening the file. It refuses reordered vertices, changed topology, and older Saved fits that lack vertex identities. Fit also refuses to overwrite another object's Saved fit on a shared mesh, even if that object is in another scene.
 - Proximity Falloff measures both distance modes in clothing-local units. Tests on closed bodies confirm that inside points receive full falloff weight and outside gaps retain their measured distance. Removing a configured Proximity override refreshes its former vertices. Editing membership within an unchanged vertex group can still leave cached weights stale.
 
@@ -18,7 +19,7 @@ These changes are in the development checkout. They are not part of the publishe
 - The next release supports Windows x64 and Linux x64 only. It no longer includes native libraries or Python wheels for Intel or Apple silicon Macs.
 - Initial Fit and live Preview share the same calculation. Each Preview reuses its own Preserve-follow neighbor lookup until the effective neighbor count or backend changes. Frozen vertices stay fixed, and per-group offset changes do not feed Preserve-follow.
 - The Blender KDTree fallback batches setup and queries. In earlier paired tests on a synthetic 10,242-vertex garment with eight neighbors, caching lowered median warm Preview time from 79.0 to 51.2 ms. A separate test measured cold Preserve-follow at 56.2 ms before batching and 26.8 ms after. Neither result establishes a whole-Fit speedup on real garments.
-- Proxy transfer reuses face indices and coordinate buffers. When fitted and preserved points tie, the fitted point still wins.
+- Fit uses each fitted point’s own movement when the temporary surface keeps the original points in order. This avoids blending in neighboring movements and skips the proxy surface search. Fitted points still win ties with preserved points.
 - Preserve-follow tries the bundled Rust library first. The same library works across Python versions on each platform. The `pykdtree` wheels are deprecated but remain available for Python 3.10 and 3.11 during the transition. Blender's KDTree remains the fallback if neither backend loads. The add-on does not uninstall existing packages.
 
 ### Updates and releases

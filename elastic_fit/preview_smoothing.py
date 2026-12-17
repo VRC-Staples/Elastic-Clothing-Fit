@@ -1,3 +1,4 @@
+import re
 from contextlib import ExitStack
 from dataclasses import dataclass
 from uuid import uuid4
@@ -7,7 +8,8 @@ import bpy
 from .state import EFIT_PREFIX
 
 _RESERVED_PREFIX = f"{EFIT_PREFIX}Preview_"
-_LEGACY_NAMES = {f"{EFIT_PREFIX}Smooth", f"{EFIT_PREFIX}Laplacian"}
+_LABELS = {"CORRECTIVE_SMOOTH": "Smooth", "LAPLACIANSMOOTH": "Laplacian"}
+_PREVIEW_ID = re.compile(r"[0-9a-f]{12}4[0-9a-f]{3}[89ab][0-9a-f]{15}")
 
 
 class SmoothingOwnershipError(RuntimeError):
@@ -31,14 +33,23 @@ class _OwnedModifier:
         )
 
 
+def is_previous_smoothing(modifier: bpy.types.Modifier) -> bool:
+    """Recognize replaceable smoothing at Fit startup, never ownership during Preview."""
+    label = _LABELS.get(modifier.type)
+    if label is None:
+        return False
+    name = modifier.name
+    if name == f"{EFIT_PREFIX}{label}":
+        return True
+    prefix = f"{_RESERVED_PREFIX}{label}_"
+    return name.startswith(prefix) and _PREVIEW_ID.fullmatch(name, len(prefix)) is not None
+
+
 def startup_cleanup(cloth, *, cleanup: bool) -> list[bpy.types.Modifier]:
-    if cleanup:
-        return [modifier for modifier in cloth.modifiers if modifier.name.startswith(EFIT_PREFIX)]
-    for modifier in cloth.modifiers:
-        name = modifier.name
-        if name in _LEGACY_NAMES or name.startswith(_RESERVED_PREFIX):
-            raise ValueError(f"Existing smoothing '{name}' conflicts with Preview. Enable Replace Previous or resolve that modifier manually, then try again.")
-    return []
+    previous = [modifier for modifier in cloth.modifiers if is_previous_smoothing(modifier)]
+    if previous and not cleanup:
+        raise ValueError(f"Existing smoothing '{previous[0].name}' conflicts with Preview. Enable Replace Previous or resolve that modifier manually, then try again.")
+    return previous
 
 
 class PreviewSmoothing:
@@ -59,8 +70,8 @@ class PreviewSmoothing:
             resolved[kind] = modifier
         return resolved
 
-    def _create(self, modifiers, rollback: ExitStack, label: str, kind: str, defaults: dict) -> tuple[bpy.types.Modifier, _OwnedModifier]:
-        modifier = modifiers.new(f"{_RESERVED_PREFIX}{label}_{uuid4().hex}", kind)
+    def _create(self, modifiers, rollback: ExitStack, kind: str, defaults: dict) -> tuple[bpy.types.Modifier, _OwnedModifier]:
+        modifier = modifiers.new(f"{_RESERVED_PREFIX}{_LABELS[kind]}_{uuid4().hex}", kind)
         rollback.callback(modifiers.remove, modifier)
         for attr, value in defaults.items():
             setattr(modifier, attr, value)
@@ -75,28 +86,26 @@ class PreviewSmoothing:
         obsolete = []
         plan = (
             (
-                "Smooth",
                 settings.smooth_iterations > 0,
                 "CORRECTIVE_SMOOTH",
                 {"smooth_type": "SIMPLE", "use_only_smooth": False},
                 {"factor": settings.smooth_factor, "iterations": settings.smooth_iterations},
             ),
             (
-                "Laplacian",
                 settings.post_laplacian,
                 "LAPLACIANSMOOTH",
                 {"lambda_border": 0.0, "use_volume_preserve": True, "use_normalized": True},
                 {"lambda_factor": settings.laplacian_factor, "iterations": settings.laplacian_iterations},
             ),
         )
-        for label, enabled, kind, defaults, values in plan:
+        for enabled, kind, defaults, values in plan:
             modifier = current.get(kind)
             if not enabled:
                 if modifier is not None:
                     obsolete.append(modifier)
                 continue
             if modifier is None:
-                modifier, owned[kind] = self._create(cloth.modifiers, rollback, label, kind, defaults)
+                modifier, owned[kind] = self._create(cloth.modifiers, rollback, kind, defaults)
             else:
                 owned[kind] = self._owned[kind]
                 for attr in values:

@@ -69,7 +69,7 @@ def prepare_fit(context, cloth, body, p) -> FitPreparation:
                     warnings.append("Could not create hull proxy, fitting against body directly.")
                 else:
                     _build_hull(target)
-            proxy_pre, proxy_post = _efit_shrinkwrap_proxy(context, proxy, target, originals, fitted, preserved, has_preserve, p)
+            proxy_pre, proxy_post = _efit_shrinkwrap_proxy(context, proxy, target, p)
 
         prepared = _efit_transfer_displacements(cloth, proxy, proxy_pre, proxy_post, body, originals, fitted, preserved if has_preserve else (), p)
 
@@ -93,6 +93,7 @@ def _prepare_clothing_proxy(context, proxy, cloth_name, p):
         mod_sub.levels = subdiv_levels
         mod_sub.render_levels = subdiv_levels
         mod_sub.subdivision_type = "SIMPLE"
+        mod_sub.use_limit_surface = False  # Keep the original samples at their exact coordinates.
 
         _apply_proxy_modifier(context, proxy, mod_sub.name)
 
@@ -178,7 +179,7 @@ def _apply_proxy_modifier(context, proxy, modifier_name):
         raise RuntimeError(f"Could not apply temporary modifier '{modifier_name}'.")
 
 
-def _efit_shrinkwrap_proxy(context, proxy, body, all_originals, fitted_indices, preserved_indices, has_preserve, p):
+def _efit_shrinkwrap_proxy(context, proxy, body, p):
     pre = _read_coordinates(proxy.data)
     if not np.isfinite(pre).all():
         raise RuntimeError("Proxy contains non-finite coordinates before shrinkwrap. The clothing mesh may have invalid geometry.")
@@ -203,11 +204,7 @@ def _efit_shrinkwrap_proxy(context, proxy, body, all_originals, fitted_indices, 
             "on the clothing, or use a newer Blender version."
         )
 
-    proxy_pre = [mathutils.Vector(row) for row in pre]
-    if has_preserve and preserved_indices:
-        _pin_preserved_proxy_vertices(proxy_pre, post, all_originals, fitted_indices, preserved_indices)
-
-    return proxy_pre, post
+    return pre, post
 
 
 def _pin_preserved_proxy_vertices(proxy_pre, proxy_post, originals, fitted_indices, preserved_indices):
@@ -262,21 +259,32 @@ def _measure_body_surface(bvh: BVHTree, position: mathutils.Vector, normal_sign:
     return distance, outward
 
 
-def _efit_transfer_displacements(cloth, proxy, proxy_pre, proxy_post, body, originals, fitted_indices, preserved_indices, p):
-    proxy_faces = [tuple(int(v) for v in poly.vertices) for poly in proxy.data.polygons]
+def _proxy_displacements(proxy, pre, post, originals, fitted_indices, preserved_indices):
+    # Simple subdivision normally appends points. Check rather than assume that layout.
+    # A fitted point at distance zero cannot be closer to a preserved point, even at a seam.
+    mesh = proxy.data
+    if not fitted_indices or not mesh.polygons:
+        return np.zeros((len(fitted_indices), 3), dtype=np.float64)
 
-    # Reject invalid topology with a readable error before the native BVH call.
-    n_proxy_verts = len(proxy_pre)
-    for face in proxy_faces:
-        for idx in face:
-            if idx < 0 or idx >= n_proxy_verts:
-                raise RuntimeError(
-                    f"Proxy BVH input invalid: face index {idx} is out of bounds "
-                    f"for {n_proxy_verts} vertices. "
-                    "The clothing mesh likely has corrupt geometry. "
-                    "Try Mesh > Clean Up > Merge by Distance and Degenerate Dissolve."
-                )
+    corners = np.empty(len(mesh.loops), dtype=np.int32)
+    mesh.loops.foreach_get("vertex_index", corners)
+    if corners.min() < 0 or corners.max() >= len(pre):
+        raise RuntimeError("Proxy face references a missing vertex. Check the clothing mesh for invalid geometry.")
 
+    if np.array_equal(pre[: len(originals)], originals):
+        # Loose vertices have no surface sample. Keep the nearest-face path for them.
+        on_surface = np.zeros(len(pre), dtype=bool)
+        on_surface[corners] = True
+        rows = np.asarray(fitted_indices, dtype=np.intp)
+        if on_surface[rows].all():
+            movement = post[rows]
+            movement -= originals[rows]
+            return movement
+
+    proxy_pre = [mathutils.Vector(row) for row in pre]
+    if preserved_indices:
+        _pin_preserved_proxy_vertices(proxy_pre, post, originals, fitted_indices, preserved_indices)
+    proxy_faces = [tuple(poly.vertices) for poly in mesh.polygons]
     try:
         bvh = BVHTree.FromPolygons(proxy_pre, proxy_faces)
     except Exception as exc:
@@ -287,25 +295,30 @@ def _efit_transfer_displacements(cloth, proxy, proxy_pre, proxy_post, body, orig
             "or update to a newer Blender version."
         ) from exc
 
-    N_fitted = len(fitted_indices)
-    cloth_displacements = np.zeros((N_fitted, 3), dtype=np.float64)
-    for pos_i, vi in enumerate(fitted_indices):
-        _vi_co = mathutils.Vector(originals[vi])
-        loc, normal, face_idx, dist = bvh.find_nearest(_vi_co)
-
+    movement = np.zeros((len(fitted_indices), 3), dtype=np.float64)
+    for row, vi in enumerate(fitted_indices):
+        position = mathutils.Vector(originals[vi])
+        _, _, face_idx, _ = bvh.find_nearest(position)
         if face_idx is None:
             continue
 
-        fv = proxy_faces[face_idx]
-        weights = [1.0 / max((_vi_co - proxy_pre[fi]).length, 0.00001) for fi in fv]
-        w_sum = sum(weights)
+        total = 0.0
+        for corner in proxy_faces[face_idx]:
+            distance = (position - proxy_pre[corner]).length
+            if distance == 0.0:
+                movement[row] = post[corner] - pre[corner]
+                break
+            weight = 1.0 / max(distance, 0.00001)
+            movement[row] += (post[corner] - pre[corner]) * weight
+            total += weight
+        else:
+            movement[row] /= total
+    return movement
 
-        avg_disp = mathutils.Vector((0.0, 0.0, 0.0))
-        for fi, w in zip(fv, weights):
-            avg_disp += (mathutils.Vector(proxy_post[fi]) - proxy_pre[fi]) * (w / w_sum)
 
-        cloth_displacements[pos_i] = [avg_disp.x, avg_disp.y, avg_disp.z]
-
+def _efit_transfer_displacements(cloth, proxy, proxy_pre, proxy_post, body, originals, fitted_indices, preserved_indices, p):
+    cloth_displacements = _proxy_displacements(proxy, proxy_pre, proxy_post, originals, fitted_indices, preserved_indices)
+    N_fitted = len(fitted_indices)
     bvh_body, normal_sign = _build_body_bvh(cloth, body)
     cloth_body_normals = np.zeros((N_fitted, 3), dtype=np.float64)
     cloth_body_distances = np.zeros(N_fitted, dtype=np.float64)

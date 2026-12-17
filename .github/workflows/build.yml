@@ -133,16 +133,10 @@ jobs:
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.11'
-      - name: Install dev tools
-        run: |
-          python -m pip install ruff pytest
-          python -m pip install --require-hashes --only-binary=:all: --no-deps \
-            -r .github/requirements-ci-numpy.txt \
-            -r .github/requirements-ci-workflows.txt
       - name: Lint — ruff
-        run: ruff check elastic_fit/ tests/ tools/
-      - name: Pytest
-        run: pytest tests/
+        run: |
+          python -m pip install ruff
+          ruff check elastic_fit/ tests/ tools/
 
   blender:
     needs: package
@@ -152,6 +146,7 @@ jobs:
       matrix:
         include:
           - blender_version: '5.2.5'
+            bounded: true
             sha256: 6a93f1316ea794dec3027129fbc05f48b368184be25a8f993dd0301a6020a204
           - blender_version: '5.1.0'
             sha256: 7f2475990613c8d4c7ac5697803fcf40d09541c1fd8c23936f4b07a169a920c7
@@ -197,10 +192,51 @@ jobs:
         run: |
           BLENDER_BIN="$HOME/blender-cache/$BLENDER_DIR/blender"
           xvfb-run -a python tools/deploy.py --blender "$BLENDER_BIN" select --zip "$ADDON_ARCHIVE"
-          xvfb-run -a python tools/check_installed.py --blender "$BLENDER_BIN" --zip "$ADDON_ARCHIVE"
+      - name: Test installed native Preview
+        if: ${{ !matrix.bounded }}
+        run: xvfb-run -a python tools/check_installed.py --blender "$HOME/blender-cache/$BLENDER_DIR/blender" --zip "$ADDON_ARCHIVE"
       - name: Functional regression gate
         uses: ./.github/actions/functional-regression
         with:
           blender-dir: ${{ env.BLENDER_DIR }}
           blender-version: ${{ matrix.blender_version }}
           archive: ${{ env.ADDON_ARCHIVE }}
+
+      # Use the same build, Blender binary and installed-suite receipt once per revision.
+      - name: Fetch the tested host library for generated inputs
+        if: ${{ !cancelled() && matrix.bounded }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: native-${{ inputs.source_sha }}-linux-x64
+          path: dist/native
+      - name: Prepare verification tools
+        if: ${{ !cancelled() && matrix.bounded }}
+        run: |
+          python -m pip install pytest
+          python -m pip install --require-hashes --only-binary=:all: --no-deps \
+            -r .github/requirements-ci-numpy.txt -r .github/requirements-ci-workflows.txt \
+            -r .github/requirements-verification.txt
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar -o tla2tools.jar
+          curl -fsSL --retry 3 https://github.com/leanprover/lean4/releases/download/v4.24.0/lean-4.24.0-linux.tar.zst -o lean.tar.zst
+          echo 'b14f5e5159219dd1a1956c3b806813319f5e94ccd5bdfd56f54520609a5bb5ec  lean.tar.zst' | sha256sum --check
+          tar --zstd -xf lean.tar.zst lean-4.24.0-linux/bin lean-4.24.0-linux/lib
+      - name: Verify models, proofs, production contracts and garment quality
+        if: ${{ !cancelled() && matrix.bounded }}
+        env:
+          ECF_LEAN: ${{ runner.temp }}/lean-4.24.0-linux/bin/lean
+          TLA2TOOLS_JAR: ${{ runner.temp }}/tla2tools.jar
+        run: |
+          export PATH="$JAVA_HOME_17_X64/bin:$PATH"
+          xvfb-run -a python -B tools/check_project_contracts.py \
+            --blender "$HOME/blender-cache/$BLENDER_DIR/blender" --archive "$ADDON_ARCHIVE" \
+            --functional-report "$RUNNER_TEMP/run-all-$BLENDER_VERSION.json" \
+            --log-dir "$RUNNER_TEMP/verification"
+      - name: Save verification report and counterexamples
+        if: ${{ !cancelled() && matrix.bounded }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: verification-${{ inputs.source_sha }}
+          path: ${{ runner.temp }}/verification
+          if-no-files-found: error
+          retention-days: 14

@@ -1,6 +1,7 @@
 import ast
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 
@@ -98,6 +99,17 @@ def test_ci_triggers_on_main_pushes_and_pull_requests():
     assert triggers["pull_request"]["branches"] == ["main"]
 
 
+def _expand(values, **context):
+    """Substitute the simple dotted references used by the functional gate, without executing expressions."""
+    def resolve(match):
+        value = context
+        for key in match[1].split("."):
+            value = value[key]
+        return value
+
+    return {key: re.sub(r"\$\{\{\s*([\w.-]+)\s*\}\}", resolve, value) for key, value in values.items()}
+
+
 @pytest.mark.parametrize(("workflow", "job"), [("ci", "ci"), ("nightly", "nightly"), ("release", "build")])
 def test_blender_matrix_runs_the_functional_gate_on_the_packaged_archive(workflow, job):
     build = _read_workflow(f".github/workflows/{workflow}.yml")["jobs"][job]
@@ -106,9 +118,15 @@ def test_blender_matrix_runs_the_functional_gate_on_the_packaged_archive(workflo
     assert {entry["blender_version"] for entry in matrix} == {"3.6.23", "4.2.19", "5.1.0", "5.2.5"}
     gate_path = "./.github/actions/functional-regression"
     (gate,) = [step for step in blender["steps"] if step.get("uses") == gate_path]
-    assert gate["with"]["blender-version"].replace(" ", "") == "${{matrix.blender_version}}"
-    assert gate["with"]["archive"].replace(" ", "") == "${{env.ADDON_ARCHIVE}}"
-    assert blender["env"]["ADDON_ARCHIVE"].replace(" ", "") == "${{github.workspace}}/dist/${{needs.package.outputs.archive}}"
+    for entry in matrix:
+        context = {
+            "matrix": entry,
+            "github": {"workspace": "/build workspace"},
+            "needs": {"package": {"outputs": {"archive": "chosen nightly.zip"}}},
+        }
+        inputs = _expand(gate["with"], env=_expand(blender["env"], **context), **context)
+        assert inputs["blender-version"] == entry["blender_version"]
+        assert inputs["archive"] == "/build workspace/dist/chosen nightly.zip"
 
 
 @pytest.fixture
@@ -130,15 +148,14 @@ def run_functional_step(tmp_path):
         executable.write_bytes(script.encode())
         executable.chmod(0o755)
 
-    def run(step, *, report, archive=""):
+    def run(step, inputs):
         assert step["shell"] == "bash"
-        env = os.environ | {
-            "PATH": str(tmp_path) + os.pathsep + os.environ["PATH"],
-            "BLENDER_DIR": "fixture-blender",
-            "RUN_ALL_JSON": report,
-            "ADDON_ARCHIVE": archive,
-            "ECF_TEST_XVFB": "no",
-        }
+        env = os.environ.copy()
+        for key in ("BLENDER_DIR", "RUN_ALL_JSON", "ADDON_ARCHIVE"):
+            env.pop(key, None)
+        env.update(_expand(step["env"], inputs=inputs, runner={"temp": "audit workspace"}))
+        env["PATH"] = str(tmp_path) + os.pathsep + os.environ["PATH"]
+        env["ECF_TEST_XVFB"] = "no"
         return subprocess.run(
             [bash, "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", step["run"]],
             cwd=tmp_path,
@@ -163,21 +180,21 @@ def test_functional_gate_checks_the_same_report_even_when_blender_fails(run_func
     run_step, verify_step = steps[runner[0]], steps[verifier[0]]
     condition = verify_step.get("if", "").strip().removeprefix("${{").removesuffix("}}")
     assert "".join(condition.split()) == "always()", "The report verifier must run even if the Blender step fails"
-    assert run_step["env"]["RUN_ALL_JSON"] == verify_step["env"]["RUN_ALL_JSON"]
 
-    report = "audit workspace/functional report.json"
-    run = run_functional_step(run_step, report=report, archive=archive)
+    inputs = {"blender-dir": "fixture-blender", "blender-version": "5.2.5", "archive": archive}
+    run = run_functional_step(run_step, inputs)
     assert run.returncode == 17, run.stdout + run.stderr
     xvfb, script, *args = run.stdout.splitlines()
     assert (xvfb, script) == ("yes", "tests/run_all.py")
     assert "--programmatic" in args
-    assert args[args.index("--json-out") + 1] == report
+    report = args[args.index("--json-out") + 1]
+    assert report.startswith("audit workspace/") and inputs["blender-version"] in report
     if archive:
         assert args.count("--zip") == 1
         assert args[args.index("--zip") + 1] == archive
     else:
         assert "--zip" not in args
 
-    verify = run_functional_step(verify_step, report=report, archive=archive)
+    verify = run_functional_step(verify_step, inputs)
     assert verify.returncode == 0, verify.stdout + verify.stderr
     assert verify.stdout.splitlines()[1:] == ["tools/verify_run_all_json.py", "--json", report]

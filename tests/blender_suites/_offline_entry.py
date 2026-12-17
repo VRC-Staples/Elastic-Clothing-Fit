@@ -13,7 +13,7 @@ def forbid_network(*_args, **_kwargs):
 
 
 def main():
-    root, script_name = sys.argv[sys.argv.index("--") + 1 :]
+    root, script_name, *native = sys.argv[sys.argv.index("--") + 1 :]
     root = Path(root).resolve()
     suites = Path(__file__).resolve().parent
     script = suites / script_name
@@ -32,6 +32,12 @@ def main():
     elastic_fit._efit_start_mcp_server = lambda: None
     elastic_fit.register()
     try:
+        if native:
+            from elastic_fit._native_tree import load_backend
+
+            elastic_fit.deps.BatchKDTree = load_backend(Path(native[0]), Path.cwd)
+            if elastic_fit.deps.follow_backend() is None:
+                raise RuntimeError("Expected a native library for this host.")
         runpy.run_path(str(script), run_name="__main__")
     finally:
         elastic_fit.unregister()

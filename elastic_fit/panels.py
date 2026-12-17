@@ -6,7 +6,7 @@ from bpy.types import Panel
 from . import _meta
 from . import fit_session
 from . import updater
-from .state import _has_blockers_cached, PANEL_CATEGORY
+from .state import PANEL_CATEGORY
 from .properties import _resolve_vg_name
 from .preview_smoothing import SmoothingOwnershipError
 
@@ -71,7 +71,7 @@ def _draw_mesh_pickers(layout, p, in_preview):
 def _draw_blocker_warnings(layout, p):
     if not (p.clothing_obj and p.clothing_obj.type == "MESH"):
         return
-    has_sk, blocker_mods = _has_blockers_cached(p.clothing_obj)
+    has_sk, blocker_mods = fit_session.fit_blockers(p.clothing_obj)
     if not (has_sk or blocker_mods):
         return
     warn_box = layout.box()
@@ -82,7 +82,7 @@ def _draw_blocker_warnings(layout, p):
         warn_box.label(text=f"  {sk_count} shape key(s)", icon="SHAPEKEY_DATA")
     if blocker_mods:
         warn_box.label(
-            text=f"  {len(blocker_mods)} modifier(s): {', '.join(blocker_mods[:3])}" + ("..." if len(blocker_mods) > 3 else ""),
+            text=f"  {len(blocker_mods)} modifier(s): {', '.join(mod.name for mod in blocker_mods[:3])}" + ("..." if len(blocker_mods) > 3 else ""),
             icon="MODIFIER",
         )
     warn_box.operator("efit.clear_blockers", icon="TRASH")

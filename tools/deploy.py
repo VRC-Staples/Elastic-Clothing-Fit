@@ -118,7 +118,7 @@ def _find_blender(cli_override=None):
     return None
 
 
-def _build_zip(version, nightly=False, *, native_members=None):
+def _build_zip(version, nightly=False, *, native_members=None, output_dir=None):
     """
     Build the release zip from the elastic_fit/ directory.
     Excludes .pyc files and __pycache__ directories.
@@ -130,7 +130,7 @@ def _build_zip(version, nightly=False, *, native_members=None):
         zip_name = f"ElasticClothingFit-v{version}-nightly-{nightly_stamp}.zip"
     else:
         zip_name = f"ElasticClothingFit-v{version}.zip"
-    zip_path = _ROOT / zip_name
+    zip_path = (output_dir or _ROOT) / zip_name
     with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
         for f in _ADDON_DIR.rglob("*"):
             if f.suffix == ".pyc" or "__pycache__" in f.parts or f.relative_to(_ADDON_DIR).parts[0] == "native":
