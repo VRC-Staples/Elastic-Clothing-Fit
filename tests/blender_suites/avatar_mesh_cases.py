@@ -76,6 +76,8 @@ def _check_normals():
     _select(obj)
     for operator, direction in ((bpy.ops.efit.recalculate_normals, 1), (bpy.ops.efit.flip_normals, -1)):
         assert operator() == {"FINISHED"}
+        if hasattr(mesh, "calc_normals_split"):
+            mesh.calc_normals_split()
         for face in mesh.polygons:
             assert direction * face.normal.dot(face.center - Vector((0.25, 0.5, 0.75))) > 0
             for i in face.loop_indices:
@@ -423,6 +425,10 @@ def _check_fbx(folder):
         scene.frame_set(3)
         distance = (avatar.matrix_world.translation - start).length
         np.testing.assert_allclose(distance, 0 if preset == "AVATAR" else 2, atol=1e-5, err_msg=preset)
+        scene.frame_set(2)
+        np.testing.assert_allclose(animated.location.x, 1, atol=1e-5, err_msg="Existing action was retimed")
+        np.testing.assert_allclose((avatar.matrix_world.translation - start).length,
+                                   0 if preset == "AVATAR" else 1, atol=1e-5, err_msg=preset)
 
 
 def check():

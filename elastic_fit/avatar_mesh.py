@@ -54,11 +54,14 @@ def _require_editable(obj):
 def _custom_normals(mesh):
     if not mesh.has_custom_normals:
         return None
+    # Before Blender 4.1 the corner collection can exist but be empty
+    # until split normals are calculated, even with custom normals.
+    if hasattr(mesh, "calc_normals_split"):
+        mesh.calc_normals_split()
     normals = np.empty((len(mesh.loops), 3), dtype=np.float32)
     if hasattr(mesh, "corner_normals"):
         mesh.corner_normals.foreach_get("vector", normals.ravel())
     else:
-        mesh.calc_normals_split()
         mesh.loops.foreach_get("normal", normals.ravel())
     return normals
 

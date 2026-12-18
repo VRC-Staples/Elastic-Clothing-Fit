@@ -9,6 +9,7 @@ import bpy
 from bpy.props import BoolProperty, EnumProperty, StringProperty
 from bpy.types import Operator
 from bpy_extras.io_utils import ExportHelper, ImportHelper
+import numpy as np
 
 from .avatar_mesh import _AvatarOperation
 
@@ -22,7 +23,26 @@ def _fbx_path(filepath):
     return path
 
 
-def _import_fbx(context, importer, path, options):
+def _correct_legacy_timing(action, fps_base):
+    # The Python FBX importer converts seconds to frames with integer fps,
+    # not fps / fps_base. Our zero animation offset keeps frame zero fixed.
+    if hasattr(action, "layers"):
+        curves = (curve for layer in action.layers for strip in layer.strips
+                  for bag in strip.channelbags for curve in bag.fcurves)
+    else:
+        curves = action.fcurves
+    for curve in curves:
+        keys = curve.keyframe_points
+        if not keys:
+            continue
+        coords = np.empty(2 * len(keys), dtype=np.float32)
+        keys.foreach_get("co", coords)
+        coords[::2] /= fps_base
+        keys.foreach_set("co", coords)
+        curve.update()
+
+
+def _import_fbx(context, importer, path, options, *, legacy=False):
     # Blender's importer links objects itself. A cancelled import can already
     # have changed selection and linked part of the model. Limit cleanup to
     # new objects in the destination and the new data those objects owned.
@@ -52,11 +72,16 @@ def _import_fbx(context, importer, path, options):
         # file, even when the caller requested no animation.
         render = context.scene.render
         rate = render.fps, render.fps_base
+        prior_actions = set(bpy.data.actions) if legacy and options.get("use_anim") else None
         finished = False
         try:
-            finished = "FINISHED" in importer(**options)
-            if not finished:
+            if "FINISHED" not in importer(**options):
                 raise ValueError(f"Blender could not import {path.name}. Choose a binary FBX file.")
+            if prior_actions is not None and render.fps_base != 1.0:
+                for action in bpy.data.actions:
+                    if action not in prior_actions:
+                        _correct_legacy_timing(action, render.fps_base)
+            finished = True
         finally:
             if not finished or not options.get("use_anim"):
                 if (render.fps, render.fps_base) != rate:
@@ -100,7 +125,8 @@ class EFIT_OT_import_avatar_fbx(_AvatarOperation, Operator, ImportHelper):
         )
         # The native importer and Blender's older bundled FBX importer have
         # different option sets. Some versions ship both.
-        if "fbx_import" in dir(bpy.ops.wm):
+        native = "fbx_import" in dir(bpy.ops.wm)
+        if native:
             importer = bpy.ops.wm.fbx_import
         elif "fbx" in dir(bpy.ops.import_scene):
             importer = bpy.ops.import_scene.fbx
@@ -109,7 +135,7 @@ class EFIT_OT_import_avatar_fbx(_AvatarOperation, Operator, ImportHelper):
             raise ValueError("Enable Blender's FBX importer first.")
         if "mtl_name_collision_mode" in importer.get_rna_type().properties:
             options["mtl_name_collision_mode"] = "MAKE_UNIQUE"
-        _import_fbx(context, importer, path, options)
+        _import_fbx(context, importer, path, options, legacy=not native)
         return f"Imported {path.name}."
 
 
