@@ -1,4 +1,4 @@
-"""Private Preserve-follow ABI. Also loaded by path by the build and parity tools."""
+"""Private geometry ABI. Also loaded by path by the build and parity tools."""
 
 import ctypes as ct
 from hashlib import sha256
@@ -9,7 +9,7 @@ import sys
 from tempfile import NamedTemporaryFile
 from weakref import finalize
 
-ABI = 1
+ABI = 2
 LIBRARIES = {
     "windows-x64": "ecf_tree.dll",
     "linux-x64": "libecf_tree.so",
@@ -63,27 +63,29 @@ def load_backend(root: Path, windows_cache):
     folder = root / target
     binary, digest = verified_binary(folder, target)
     path = _cache_dll(windows_cache(), binary, digest) if sys.platform == "win32" else folder / LIBRARIES[target]
-    return WorkerPool(path)
+    return NativeBackend.from_path(path)
 
 
-def _bind(path: Path):
-    lib = ct.CDLL(str(path.resolve(strict=True)))
-    ptr, size = ct.c_void_p, ct.c_size_t
-    lib.ecf_abi_version.argtypes = []
-    lib.ecf_abi_version.restype = ct.c_uint32
-    if lib.ecf_abi_version() != ABI:
-        raise ValueError("Incompatible Preserve-follow library version")
-    lib.ecf_create_pool.argtypes = []
-    lib.ecf_create_pool.restype = ptr
-    lib.ecf_destroy_pool.argtypes = [ptr]
-    lib.ecf_destroy_pool.restype = None
-    lib.ecf_build.argtypes = [ptr, size]
-    lib.ecf_build.restype = ptr
-    lib.ecf_destroy.argtypes = [ptr]
-    lib.ecf_destroy.restype = None
-    lib.ecf_query.argtypes = [ptr, ptr, size, size, ptr, ptr, ptr]
-    lib.ecf_query.restype = ct.c_int32
-    return lib
+class NativeBackend:
+    """Bind independent capabilities from a single ABI-checked library."""
+
+    @classmethod
+    def from_path(cls, path: Path):
+        return cls(ct.CDLL(str(path.resolve(strict=True))))
+
+    def __init__(self, lib):
+        lib.ecf_abi_version.argtypes = []
+        lib.ecf_abi_version.restype = ct.c_uint32
+        if lib.ecf_abi_version() != ABI:
+            raise ValueError("Incompatible Preserve-follow library version")
+
+        contact = getattr(lib, "ecf_close_pairs", None)
+        self.contact = _TriangleContact(contact) if contact is not None else None
+        try:
+            self.follow = WorkerPool(lib)
+        except (AttributeError, RuntimeError) as exc:
+            print(f"[ECF] Cannot start native Preserve-follow: {exc}", file=sys.stderr)
+            self.follow = None
 
 
 def _check_points(points):
@@ -101,15 +103,48 @@ def _check_points(points):
 class WorkerPool:
     """One pool per registration. Every live tree keeps its pool alive."""
 
-    def __init__(self, path: Path):
-        self.lib = _bind(path)
-        self.handle = self.lib.ecf_create_pool()
+    def __init__(self, lib):
+        ptr, size = ct.c_void_p, ct.c_size_t
+        lib.ecf_create_pool.argtypes = []
+        lib.ecf_create_pool.restype = ptr
+        lib.ecf_destroy_pool.argtypes = [ptr]
+        lib.ecf_destroy_pool.restype = None
+        lib.ecf_build.argtypes = [ptr, size]
+        lib.ecf_build.restype = ptr
+        lib.ecf_destroy.argtypes = [ptr]
+        lib.ecf_destroy.restype = None
+        lib.ecf_query.argtypes = [ptr, ptr, size, size, ptr, ptr, ptr]
+        lib.ecf_query.restype = ct.c_int32
+        self.lib = lib
+        self.handle = lib.ecf_create_pool()
         if not self.handle:
             raise RuntimeError("Could not start the Preserve-follow worker pool")
-        finalize(self, self.lib.ecf_destroy_pool, self.handle)
+        finalize(self, lib.ecf_destroy_pool, self.handle)
 
     def __call__(self, points):
         return _Tree(self, points)
+
+
+class _TriangleContact:
+    def __init__(self, compare):
+        ptr = ct.c_void_p
+        compare.argtypes = [ptr, ptr, ptr, ct.c_size_t, ptr]
+        compare.restype = ct.c_int32
+        self.compare = compare
+
+    def __call__(self, a, b, margins):
+        import numpy as np
+
+        n = len(margins)
+        if a.shape != (n, 3, 3) or b.shape != a.shape or margins.shape != (n,):
+            raise ValueError("Expected two triangle arrays and one clearance per pair")
+        for array in (a, b, margins):
+            if array.dtype != np.float64 or not array.flags.c_contiguous or not array.flags.aligned:
+                raise ValueError("Triangle inputs must be contiguous, aligned float64 arrays")
+        hits = np.empty(n, dtype=np.bool_)
+        if self.compare(a.ctypes.data, b.ctypes.data, margins.ctypes.data, n, hits.ctypes.data):
+            raise RuntimeError("Could not compare garment and body triangles")
+        return hits
 
 
 class _Tree:

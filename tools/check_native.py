@@ -8,6 +8,34 @@ from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
 
+def _check_partial_libraries(native, lib):
+    """Hide one export at a time while running real queries on the same library."""
+    import numpy as np
+
+    def without(symbol):
+        class Library:
+            def __getattr__(self, name):
+                if name == symbol:
+                    raise AttributeError(name)
+                return getattr(lib, name)
+
+        return native.NativeBackend(Library())
+
+    neighbors = without("ecf_close_pairs")
+    assert neighbors.contact is None
+    points = np.array([[0, 0, 0], [4, 0, 0]], dtype=np.float32)
+    distances, rows = neighbors.follow(points).query(np.array([[3, 0, 0]], dtype=np.float32), k=1)
+    np.testing.assert_array_equal(rows, [1])
+    np.testing.assert_array_equal(distances, [1])
+
+    triangles = without("ecf_query")
+    assert triangles.follow is None
+    face = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0]], dtype=np.float64)
+    left = np.stack([face, face])
+    right = np.stack([face, face + [0, 0, 1]])
+    np.testing.assert_array_equal(triangles.contact(left, right, np.full(2, 0.5)), [True, False])
+
+
 def _compare(directory: Path):
     import numpy as np
     from build_native import native
@@ -15,9 +43,11 @@ def _compare(directory: Path):
     from follow_bench.backends import factories
 
     reference = factories(["pykdtree"], Path.cwd())["pykdtree"]
-    rust = native.load_backend(directory, Path.cwd)
-    if rust is None:
-        raise RuntimeError("No native library for this host")
+    backend = native.load_backend(directory, Path.cwd)
+    if backend is None or backend.follow is None:
+        raise RuntimeError("No native Preserve-follow tree for this host")
+    rust = backend.follow
+    _check_partial_libraries(native, rust.lib)
     measure.PreparedFit = measure.load_prepared_fit()
     errors = measure.edge_cases({"pykdtree": reference, "rust": rust}, {"rust": []})
     if errors:

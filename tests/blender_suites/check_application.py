@@ -9,7 +9,7 @@ from _programmatic_geometry import make_icosphere
 from elastic_fit import fit_session
 
 
-LISTS = ("offset", "exclusive", "proximity")
+LISTS = ("offset", "exclusive", "proximity", "detail")
 NAMES = ("Cuff", "Collar", "Hem")
 
 
@@ -78,13 +78,24 @@ def check_blockers(settings, body):
         assert clothing.data.shape_keys is None and [m.as_pointer() for m in clothing.modifiers] == keep, (keys, extra, smooth)
         assert [k.name for k in body.data.shape_keys.key_blocks] == ["Basis", "Unrelated"]
         cases += 1
-    return cases
+    clothing = make_icosphere("Shared sleeve", subdivisions=1)
+    settings.clothing_obj = clothing
+    clothing.shape_key_add(name="Basis")
+    clothing.shape_key_add(name="Sleeve shape")
+    clothing.modifiers.new("Bevel", "BEVEL")
+    linked = clothing.copy()
+    bpy.context.collection.objects.link(linked)
+    assert bpy.ops.efit.clear_blockers() == {"CANCELLED"}
+    assert [k.name for k in linked.data.shape_keys.key_blocks] == ["Basis", "Sleeve shape"]
+    assert clothing.modifiers.get("Bevel") is not None
+    return cases + 1
 
 
 def check_history(settings, body, clothing):
     # Push explicit checkpoints because background operators do not create GUI undo steps.
     settings.clothing_obj = clothing
     settings.body_obj = body
+    settings.detail_groups.clear()
     settings.proxy_triangles = 10000
     settings.smooth_iterations = 0
     settings.post_laplacian = False

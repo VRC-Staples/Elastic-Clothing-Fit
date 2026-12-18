@@ -16,6 +16,8 @@ import numpy as np
 def _check_backend(addon, expected, scripts):
     factory = addon.deps.follow_backend()
     assert ("pykdtree.kdtree" in sys.modules) == (expected == "pykdtree")
+    if expected != "rust":
+        assert addon.deps.contact_backend() is None
     if expected == "mathutils":
         assert factory is None
         return None
@@ -26,6 +28,13 @@ def _check_backend(addon, expected, scripts):
         assert type(factory).__module__ == "elastic_fit._native_tree"
         root = scripts.parent / "config" if sys.platform == "win32" else scripts / "addons/elastic_fit/native"
         assert Path(factory.lib._name).resolve().is_relative_to(root)
+        # A Preview benchmark or a fallback tree must not disable triangle contact.
+        addon.deps.set_follow_backend(None)
+        try:
+            face = np.array([[[0, 0, 0], [1, 0, 0], [0, 1, 0]]], dtype=np.float64)
+            np.testing.assert_array_equal(addon.deps.contact_backend()(face, face, np.zeros(1)), [True])
+        finally:
+            addon.deps.set_follow_backend(factory)
     # Query a unique nearest point with hand-computable distances on each enable.
     points = np.array([[0, 0, 0], [4, 0, 0]], dtype=np.float32)
     distances, rows = factory(points).query(np.array([[3, 0, 0]], dtype=np.float32), k=2)
@@ -151,6 +160,7 @@ def main():
         finally:
             assert ops.addon_disable(module="elastic_fit") == {"FINISHED"}
         assert "elastic_fit" not in bpy.context.preferences.addons and not hasattr(bpy.context.scene, "efit_props")
+        assert addon.deps.follow_backend() is None and addon.deps.contact_backend() is None
         if pool is not None:
             gc.collect()
             assert pool() is None, "Native pool retained after disable"

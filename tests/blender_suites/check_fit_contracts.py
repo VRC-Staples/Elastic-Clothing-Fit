@@ -147,10 +147,28 @@ def check_trace(body, trace):
             assert after[1] == original_uvs, f"{name} changed UVs after {prefix}"
 
 
+def check_recovery(body):
+    with garment(body) as (clothing, settings):
+        assert bpy.ops.efit.fit() == {"FINISHED"}
+        _, session = fit_session.current(bpy.context)
+        session.reject_control(None, "fit_amount")
+        session.reject_control(None, "offset")
+        settings.fit_amount = 0.75
+        session.accept_controls(None, ("fit_amount",))
+        last_good = read_mesh(clothing)
+        assert bpy.ops.efit.preview_apply() == {"CANCELLED"}
+        assert read_mesh(clothing) == last_good and fit_session.has_live_preview()
+        settings.offset = 0.01
+        session.accept_controls(None, ("offset",))
+        assert bpy.ops.efit.preview_apply() == {"FINISHED"}
+        assert read_mesh(clothing) != last_good
+
+
 def check_lifecycle() -> int:
     body = make_icosphere("ECF_ContractBody", subdivisions=1)
     try:
         cases = 0
+        check_recovery(body)
         for trace in product(OPERATIONS, repeat=TRACE_LENGTH):
             check_trace(body, trace)
             cases += 1

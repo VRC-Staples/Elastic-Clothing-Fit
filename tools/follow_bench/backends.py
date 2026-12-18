@@ -4,6 +4,15 @@ from importlib import import_module
 from pathlib import Path
 
 
+def rust_backend(directory: Path):
+    from tools.build_native import native
+
+    backend = native.NativeBackend.from_path(directory / native.LIBRARIES[native.host_target()])
+    if backend.follow is None:
+        raise RuntimeError("Expected a native Preserve-follow tree")
+    return backend
+
+
 def factories(names, directory: Path):
     result = {}
     if "pykdtree" in names:
@@ -13,7 +22,5 @@ def factories(names, directory: Path):
             raise RuntimeError("Expected the unpacked reference wheel")
         result["pykdtree"] = module.KDTree
     if "rust" in names:
-        from tools.build_native import native
-
-        result["rust"] = native.WorkerPool(directory / native.LIBRARIES[native.host_target()])
+        result["rust"] = rust_backend(directory).follow
     return result

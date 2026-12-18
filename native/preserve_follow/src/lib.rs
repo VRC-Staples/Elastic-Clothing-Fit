@@ -1,4 +1,6 @@
 //! Preserve-follow: exact, ordered 3D nearest neighbors for fitted vertices.
+mod contact;
+
 use rayon::prelude::*;
 use rayon::{ThreadPool, ThreadPoolBuilder};
 use std::mem::{size_of, MaybeUninit};
@@ -482,7 +484,7 @@ impl Pool {
     }
 }
 
-// ABI v1. Python owns each opaque handle until its matching destroy call.
+// ABI v2 adds triangle contact queries. Python owns each opaque handle until its matching destroy call.
 // Calls borrow immutable trees and pools; no destroy may overlap a borrow.
 // On unwind Rayon joins scoped jobs before returning here. A failed query's
 // outputs may be partial and must be discarded, not exposed as initialized.
@@ -502,7 +504,7 @@ fn valid_input(data: *const Point, n: usize) -> bool {
 
 #[no_mangle]
 extern "C" fn ecf_abi_version() -> u32 {
-    1
+    2
 }
 
 #[no_mangle]

@@ -2,15 +2,15 @@
 
 from functools import partial
 from hashlib import sha256
-from importlib import import_module
 import json
 from pathlib import Path
 import sys
 from time import perf_counter_ns
 
+import bpy
 import numpy as np
 
-from elastic_fit import deps, fit_session, panels, preview, state
+from elastic_fit import deps, fit_session, panels, preview
 from tools.follow_bench import backends, measure
 
 
@@ -32,8 +32,9 @@ def _tick(props, amount, cloth):
     previous = preview._last_tick_timings
     props.fit_amount = amount
     timings = preview._last_tick_timings
-    if not timings or timings is previous or state._efit_last_error:
-        raise RuntimeError(state._efit_last_error or "Expected a profiled Preview update")
+    error = fit_session.current(bpy.context)[1].error
+    if not timings or timings is previous or error:
+        raise RuntimeError(error or "Expected a profiled Preview update")
     coords = np.empty(3 * len(cloth.data.vertices), dtype=np.float32)
     cloth.data.vertices.foreach_get("co", coords)
     return timings, coords
@@ -46,7 +47,7 @@ def measure_preview(factory, fit, cloth, props, k, *, verify=False):
     calls = []
     wrapper = partial(_TimedTree, factory, calls) if factory is not None else None
     if wrapper is not None:
-        deps.BatchKDTree = wrapper
+        deps.set_follow_backend(wrapper)
     reference = None
     try:
         for _ in range(1 if verify else 7):
@@ -76,7 +77,7 @@ def measure_preview(factory, fit, cloth, props, k, *, verify=False):
             samples.append(row)
     finally:
         if factory is not None:
-            deps.BatchKDTree = factory
+            deps.set_follow_backend(factory)
         fit.clear_follow_cache()
     assert reference is not None
     return samples, [sha256(coords.data).hexdigest() for coords in reference]
@@ -135,18 +136,17 @@ def _garment(bpy, factory, path, index, counts, *, verify=False):
 
 
 def main():
-    bpy = import_module("bpy")
     if not bpy.app.background or getattr(bpy.app, "online_access", False) or not __debug__:
         raise RuntimeError("Run through the offline Blender entry with assertions enabled")
     config = json.loads(Path("run.json").read_text(encoding="utf-8"))
     name = config["backend"]
-    if "archive" in config:
-        factory = deps.follow_backend()
-    else:
+    if "archive" not in config:
         if name == "pykdtree":
             sys.path.insert(0, str(Path.cwd()))
-        factory = backends.factories([name], Path.cwd())[name]
-        deps.BatchKDTree = factory
+            deps.set_follow_backend(backends.factories([name], Path.cwd())[name])
+        else:
+            deps.set_native_backend(backends.rust_backend(Path.cwd()))
+    factory = deps.follow_backend()
     panels._cached_developer_mode = True
     body, _ = _mesh(bpy, config["body"], "Body")
     bpy.context.scene.efit_props.body_obj = body

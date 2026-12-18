@@ -15,6 +15,7 @@ from follow_bench.measure import load_prepared_fit
 
 
 PreparedFit = load_prepared_fit()
+Falloff = runpy.run_path(str(Path(__file__).resolve().parents[1] / "elastic_fit" / "fit_groups.py"))["Falloff"]
 POINT = st.tuples(*(st.integers(-16, 16) for _ in range(3)))
 SCALE = st.sampled_from([1.0, 2.0**-16, 2.0**16])
 
@@ -42,7 +43,7 @@ def falloff(start, width, samples, scale):
     zeros = np.zeros((len(distances), 3))
     fit = PreparedFit(zeros, zeros, range(len(zeros)), np.empty((0, 2), dtype=int), zeros, body_distances=distances)
     for curve in ("LINEAR", "SHARP", "SMOOTH", "ROOT"):
-        weights = fit.proximity_for("ORIGINAL", start, end, curve)
+        weights = fit.proximity_for(Falloff("PRE_FIT", start, end, curve))
         assert np.all((0 <= weights) & (weights <= 1)) and np.all(np.diff(weights) <= 1e-14)
         expected = []
         for d in distances:
@@ -83,7 +84,7 @@ def neighbors(pool, points, query, k, scale):
     np.testing.assert_allclose(distances.ravel(), [sqrt(x) * scale for x in expected], rtol=2e-7, atol=0)
 
 
-def preview(pool, points, query, edits, initial):
+def preview(pool, points, query, edits, initial, base):
     # One preserved point and a frozen duplicate. Both belong to the offset
     # groups. Neither may receive a group delta, even after repeated edits.
     n = len(points)
@@ -100,17 +101,20 @@ def preview(pool, points, query, edits, initial):
         np.empty((0, 2), dtype=int),
         normals,
         preserved_indices=[n],
-        original_offset=0.25,
+        original_offset=base / 16,
         offset_group_weights={"a": dict.fromkeys(range(n + 2), 0.5), "b": dict.fromkeys(range(n + 2), 1.0)},
     )
     weights = [1 / max(dist(query, p), 1e-4) for p in points]
     mean = fsum((i + 1) * w for i, w in enumerate(weights)) / (8 * fsum(weights))
-    for amount, strength, a, b in edits:
+    for amount, strength, a, b, current in edits:
         groups = [SimpleNamespace(group_name="a", influence=a), SimpleNamespace(group_name="b", influence=b)]
-        params = controls(offset=0.25, fit_amount=amount / 8, follow_strength=strength / 8, follow_neighbors=n, offset_groups=groups)
+        offset = (base if initial else current) / 16
+        params = controls(offset=offset, fit_amount=amount / 8, follow_strength=strength / 8, follow_neighbors=n, offset_groups=groups)
         got = fit.evaluate(params, batch_tree=pool, initial_fit=initial)
         want = before.copy()
-        want[:n, 0] += (a + 2 * b - 300) / 800
+        base_change = (offset - base / 16) * amount / 8
+        want[:n, 0] += base_change + offset * (a + 2 * b - 300) / 200
+        want[n, 0] += base_change * strength / 8
         want[:n, 2] += np.arange(1, n + 1) * amount / 64
         want[n, 2] += mean * amount * strength / 64
         # One float32 mesh rounding at coordinates up to 18, plus neighbor reduction.
@@ -143,12 +147,26 @@ def releases(interpret, version, minimum, digest, stamp, nightly):
         assert result.release.expected_sha256 == digest.hex() and result.release.url == "archive"
 
 
+def contacts(contact, fallback, axis, height, margin, scale, shift):
+    # The small triangle projects inside the large one. Its exact separation
+    # along the selected axis is |height|, including contact and equality.
+    a = np.array([[0, 0, 0], [8, 0, 0], [0, 8, 0]], dtype=float)
+    b = np.array([[1, 1, height], [4, 1, height], [1, 4, height]], dtype=float)
+    left = np.stack([a, b, a, a])
+    right = np.stack([b, a, a + [20, 0, 0], [[2, 2, -1], [2, 2, 1], [3, 3, 0]]])
+    left, right = [np.roll((points + shift) * scale, axis, axis=2) for points in (left, right)]
+    margins = np.full(4, margin * scale, dtype=float)
+    near = height == 0 or abs(height) < margin
+    for test in (contact, fallback):
+        np.testing.assert_array_equal(test(left, right, margins), [near, near, False, True])
+
+
 def main():
     if not __debug__:
         raise RuntimeError("Enable Python assertions for property checks.")
-    pool = native.load_backend(Path(sys.argv[1]), Path.cwd)
-    if pool is None:
-        raise RuntimeError("Build the native library for this host first.")
+    backend = native.load_backend(Path(sys.argv[1]), Path.cwd)
+    if backend is None or backend.follow is None or backend.contact is None:
+        raise RuntimeError("Build the native library with Preserve-follow and triangle contact for this host first.")
     counts = {}
 
     def check(property_fn, *strategies, args=()):
@@ -168,10 +186,12 @@ def main():
     # The smallest positive ramp here is wider than the 0.0001 safety floor.
     check(falloff, st.integers(0, 64), st.integers(0, 64), st.lists(st.integers(0, 128), min_size=1, max_size=20), st.sampled_from([1 / 1024, 1, 1024]))
     check(smoothing, st.permutations(range(6)), st.lists(POINT, min_size=5, max_size=5), st.integers(1, 8), st.integers(0, 16))
-    check(neighbors, st.lists(POINT, min_size=1, max_size=80), POINT, st.integers(1, 64), SCALE, args=(pool,))
+    check(neighbors, st.lists(POINT, min_size=1, max_size=80), POINT, st.integers(1, 64), SCALE, args=(backend.follow,))
+    fallback = runpy.run_path(str(Path(__file__).resolve().parents[1] / "elastic_fit" / "clearance.py"))["_close_pairs"]
+    check(contacts, st.integers(0, 2), st.integers(-8, 8), st.integers(0, 8), SCALE, POINT, args=(backend.contact, fallback))
     slider, percent = st.integers(0, 8), st.integers(0, 200)
-    edit = st.tuples(slider, slider, percent, percent)
-    check(preview, st.lists(POINT, min_size=1, max_size=12), POINT, st.lists(edit, min_size=1, max_size=8), st.booleans(), args=(pool,))
+    edit = st.tuples(slider, slider, percent, percent, slider)
+    check(preview, st.lists(POINT, min_size=1, max_size=12), POINT, st.lists(edit, min_size=1, max_size=8), st.booleans(), slider, args=(backend.follow,))
     interpret = runpy.run_path(str(Path(__file__).resolve().parents[1] / "elastic_fit" / "_release.py"))["_interpret_release"]
     version = st.tuples(st.integers(1, 100), st.integers(0, 99), st.integers(0, 99))
     check(releases, version, st.integers(2, 10), st.binary(min_size=32, max_size=32), st.integers(20250101, 20301231), st.booleans(), args=(interpret,))

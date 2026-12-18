@@ -195,6 +195,12 @@ jobs:
       - name: Test installed native Preview
         if: ${{ !matrix.bounded }}
         run: xvfb-run -a python tools/check_installed.py --blender "$HOME/blender-cache/$BLENDER_DIR/blender" --zip "$ADDON_ARCHIVE"
+      - name: Check avatar tools, pose and regional fitting on other Blender versions
+        if: ${{ !matrix.bounded }}
+        run: |
+          xvfb-run -a python -B tools/check_project_contracts.py \
+            --blender "$HOME/blender-cache/$BLENDER_DIR/blender" \
+            --check avatar --check pose --check regions --check decimation
       - name: Functional regression gate
         uses: ./.github/actions/functional-regression
         with:

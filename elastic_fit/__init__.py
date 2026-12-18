@@ -34,7 +34,7 @@ bl_info = {
 import bpy
 from bpy.props import PointerProperty
 
-from .properties import EFitExclusiveGroup, EFitOffsetGroup, EFitProximityGroup, EFitProperties, EFitAddonPreferences
+from .properties import EFitDetailGroup, EFitExclusiveGroup, EFitOffsetGroup, EFitProximityGroup, EFitProperties, EFitAddonPreferences
 
 
 from .operators import (
@@ -44,6 +44,8 @@ from .operators import (
     EFIT_OT_remove,
     EFIT_OT_reset_defaults,
     EFIT_OT_clear_blockers,
+    EFIT_OT_detail_group_add,
+    EFIT_OT_detail_group_remove,
     EFIT_OT_offset_group_add,
     EFIT_OT_offset_group_remove,
     EFIT_OT_proximity_group_add,
@@ -62,11 +64,12 @@ from .mesh_ops import (
     EFIT_OT_mesh_split,
     EFIT_OT_mesh_join,
 )
+from .pose_check import EFIT_OT_check_pose, EFIT_OT_corrective
 from .panels import SVRC_PT_elastic_fit
-from . import state
 from . import updater
 from . import deps
 from . import fit_session
+from . import avatar_tools
 
 
 _PANEL_TOGGLES = (
@@ -110,6 +113,7 @@ _classes = (
     EFitProximityGroup,
     EFitExclusiveGroup,
     EFitOffsetGroup,
+    EFitDetailGroup,
     EFitProperties,
     EFIT_OT_fit,
     EFIT_OT_preview_apply,
@@ -117,6 +121,8 @@ _classes = (
     EFIT_OT_remove,
     EFIT_OT_reset_defaults,
     EFIT_OT_clear_blockers,
+    EFIT_OT_detail_group_add,
+    EFIT_OT_detail_group_remove,
     EFIT_OT_offset_group_add,
     EFIT_OT_offset_group_remove,
     EFIT_OT_proximity_group_add,
@@ -130,6 +136,9 @@ _classes = (
     EFIT_OT_merge_armatures,
     EFIT_OT_mesh_split,
     EFIT_OT_mesh_join,
+    *avatar_tools.CLASSES,
+    EFIT_OT_check_pose,
+    EFIT_OT_corrective,
     SVRC_PT_elastic_fit,
 )
 
@@ -192,18 +201,6 @@ def register():
     bpy.app.handlers.undo_post.append(_efit_retire_preview_after_undo)
     bpy.app.handlers.redo_post.append(_efit_retire_preview_after_undo)
 
-    from .preview import (
-        _on_preview_prop_update,
-        _on_smooth_mod_update,
-        _on_offset_group_influence_update,
-        _on_offset_group_name_update,
-    )
-
-    state.register_handler("preview_prop_update", _on_preview_prop_update)
-    state.register_handler("smooth_mod_update", _on_smooth_mod_update)
-    state.register_handler("offset_group_influence_update", _on_offset_group_influence_update)
-    state.register_handler("offset_group_name_update", _on_offset_group_name_update)
-
     updater.activate()
     updater.check_for_update()
 
@@ -216,8 +213,6 @@ def register():
 
 def unregister():
     updater.shutdown()
-    for name in ("preview_prop_update", "smooth_mod_update", "offset_group_influence_update", "offset_group_name_update"):
-        state.unregister_handler(name)
     if _efit_session_cleanup_on_load in bpy.app.handlers.load_post:
         bpy.app.handlers.load_post.remove(_efit_session_cleanup_on_load)
     bpy.app.handlers.undo_post.remove(_efit_retire_preview_after_undo)

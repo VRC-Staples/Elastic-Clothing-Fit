@@ -1,4 +1,4 @@
-"""Select the Preserve-follow backend once per add-on registration."""
+"""Select Preserve-follow and triangle contact independently for each registration."""
 
 import pathlib
 import platform
@@ -12,17 +12,38 @@ import bpy
 from ._wheel_tags import pykdtree_tags
 
 
-# None selects Blender's KDTree. Keep the factory identity stable for PreparedFit.
-BatchKDTree = None
+# None selects Blender's KDTree or NumPy contact. PreparedFit keys its cache
+# on the identity of the selected tree factory, not the native library.
+_follow = None
+_contact = None
 
 
 def follow_backend():
-    return BatchKDTree
+    return _follow
+
+
+def contact_backend():
+    return _contact
+
+
+def set_follow_backend(factory):
+    """Switch the tree factory without changing triangle contact."""
+    global _follow
+    _follow = factory
+
+
+def set_native_backend(backend):
+    """Select both capabilities from one load, including in offline workers."""
+    global _follow, _contact
+    if backend is None:
+        shutdown()
+    else:
+        _follow, _contact = backend.follow, backend.contact
 
 
 def shutdown():
-    global BatchKDTree
-    BatchKDTree = None
+    global _follow, _contact
+    _follow = _contact = None
 
 
 def _windows_cache() -> pathlib.Path:
@@ -43,11 +64,10 @@ def _ensure_sys_path(modules_path: str) -> None:
 
 
 def _try_import() -> bool:
-    global BatchKDTree
     try:
-        from pykdtree.kdtree import KDTree as _pyKDTree
+        from pykdtree.kdtree import KDTree
 
-        BatchKDTree = _pyKDTree
+        set_follow_backend(KDTree)
         return True
     except (ImportError, OSError, ValueError):
         return False
@@ -132,16 +152,15 @@ def _install_bundled_wheel(modules_path: str) -> bool:
 
 
 def attempt_import() -> bool:
-    """Prefer Rust, then the transition wheel, then Blender's KDTree."""
-    global BatchKDTree
+    """Select native capabilities, then try the transition wheel for a missing tree."""
     shutdown()
     try:
         from ._native_tree import load_backend
 
-        BatchKDTree = load_backend(pathlib.Path(__file__).resolve().parent / "native", _windows_cache)
+        set_native_backend(load_backend(pathlib.Path(__file__).resolve().parent / "native", _windows_cache))
     except (ImportError, OSError, ValueError, AttributeError, RuntimeError) as exc:
-        print(f"[ECF] Cannot load native Preserve-follow: {exc}. Trying pykdtree.")
-    if BatchKDTree is not None:
+        print(f"[ECF] Cannot load native library: {exc}. Trying pykdtree.")
+    if _follow is not None:
         return True
 
     modules_path = _modules_path()

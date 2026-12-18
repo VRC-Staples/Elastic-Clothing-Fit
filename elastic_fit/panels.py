@@ -4,11 +4,11 @@ import bpy
 from bpy.types import Panel
 
 from . import _meta
+from . import avatar_tools
 from . import fit_session
 from . import updater
 from .state import PANEL_CATEGORY
 from .properties import _resolve_vg_name
-from .preview_smoothing import SmoothingOwnershipError
 
 _nightly_path = pathlib.Path(__file__).parent / "_nightly.txt"
 
@@ -53,19 +53,20 @@ def _wrap_text(text, max_chars=40, max_lines=3):
 
 
 def _draw_mesh_pickers(layout, p, in_preview):
+    if in_preview:
+        return
     box = layout.box()
-    box.enabled = not in_preview
     both_set = p.body_obj and p.clothing_obj
-    icon = "CHECKMARK" if both_set else "MESH_DATA"
+    icon = "CHECKMARK" if both_set and p.body_obj != p.clothing_obj else "MESH_DATA"
     box.label(text="Select Meshes", icon=icon)
     if not p.body_obj or not p.clothing_obj:
-        box.label(text="Pick your avatar body, then the clothing item to fit.", icon="INFO")
+        box.label(text="Pick the body, then the clothing.", icon="INFO")
     box.prop(p, "body_obj", icon="OUTLINER_OB_MESH")
     box.prop(p, "clothing_obj", icon="MATCLOTH")
-    if p.body_obj and p.clothing_obj and p.body_obj == p.clothing_obj:
+    if both_set and p.body_obj == p.clothing_obj:
         col = box.column()
         col.alert = True
-        col.label(text="Body and clothing must be different meshes.", icon="ERROR")
+        col.label(text="Choose two different objects.", icon="ERROR")
 
 
 def _draw_blocker_warnings(layout, p):
@@ -85,29 +86,28 @@ def _draw_blocker_warnings(layout, p):
             text=f"  {len(blocker_mods)} modifier(s): {', '.join(mod.name for mod in blocker_mods[:3])}" + ("..." if len(blocker_mods) > 3 else ""),
             icon="MODIFIER",
         )
-    warn_box.operator("efit.clear_blockers", icon="TRASH")
+    warn_box.label(text="Save a copy before deleting.", icon="INFO")
+    warn_box.operator("efit.clear_blockers", text="Clear Blockers...", icon="TRASH")
 
 
-def _draw_action_buttons(layout, p, in_preview, *, smoothing_conflict=False):
+def _draw_action_buttons(layout, p, in_preview, *, smoothing_conflict=False, apply_blocked=False):
     layout.separator()
     if in_preview:
         box = layout.box()
-        box.label(text="Preview Active", icon="HIDE_OFF")
-        if not smoothing_conflict:
-            box.label(text="Adjust sliders to see changes live.")
+        if not smoothing_conflict and not apply_blocked:
+            box.label(text="Preview: adjust Fit Settings below.", icon="HIDE_OFF")
         row = box.row(align=True)
         row.scale_y = 1.5
-        row.operator("efit.preview_apply", icon="CHECKMARK", text="Apply")
+        apply = row.row(align=True)
+        apply.enabled = not apply_blocked
+        apply.operator("efit.preview_apply", icon="CHECKMARK", text="Apply")
         row.operator("efit.preview_cancel", icon="CANCEL", text="Cancel")
     else:
-        cloth = p.clothing_obj
         fit_row = layout.row()
         fit_row.scale_y = 1.5
-        fit_row.operator("efit.fit", icon="CHECKMARK")
-        rm_row = layout.row()
-        rm_row.scale_y = 1.0
-        rm_row.enabled = fit_session.can_remove(cloth)
-        rm_row.operator("efit.remove", icon="X")
+        fit_row.operator("efit.fit", icon="HIDE_OFF")
+        if fit_session.can_remove(p.clothing_obj):
+            layout.operator("efit.remove", icon="LOOP_BACK")
 
 
 def _collapsible(layout, p, prop_name):
@@ -193,6 +193,20 @@ def _draw_shape_preservation(layout, p, in_preview):
     col = layout.column(align=True)
     col.prop(p, "smooth_factor")
     col.prop(p, "smooth_iterations")
+    if p.fit_solver == "CLASSIC" and p.fit_mode == "FULL":
+        if p.detail_groups:
+            layout.label(text="One group per bow or accessory.")
+        for i, detail in enumerate(p.detail_groups):
+            box = layout.box()
+            row = box.row(align=True)
+            row.enabled = not in_preview
+            row.prop(detail, "group_name", text="")
+            row.operator("efit.detail_group_remove", text="", icon="REMOVE").index = i
+            box.prop(detail, "detail_gap")
+        if not in_preview:
+            layout.operator("efit.detail_group_add", icon="ADD")
+    elif p.detail_groups:
+        layout.label(text="Rigid details off in this mode", icon="INFO")
     _draw_proximity_falloff(layout, p, in_preview)
 
 
@@ -285,11 +299,12 @@ def _draw_mesh_join(layout, p):
 
 
 def _tools_tab(layout, p):
-    layout.label(text="Mesh and armature utilities.", icon="TOOL_SETTINGS")
+    layout.label(text="Mesh and avatar tools", icon="TOOL_SETTINGS")
     _section(layout, p, "show_armature_display", _draw_armature_display, p)
     _section(layout, p, "show_merge_armatures", _draw_merge_armatures, p)
     _section(layout, p, "show_mesh_split", _draw_mesh_split, p)
     _section(layout, p, "show_mesh_join", _draw_mesh_join, p)
+    avatar_tools.draw(layout)
 
 
 def _draw_exclusive_groups(layout, p, in_preview):
@@ -408,16 +423,36 @@ def _draw_exclusive_mode_warning(layout):
     warn.label(text="will be moved by the fit.")
 
 
-def _full_tab(layout, p, in_preview, *, smoothing_conflict=False):
+def _full_tab(layout, p, in_preview, *, smoothing_conflict=False, apply_blocked=False):
     setup = layout.column()
     setup.enabled = not smoothing_conflict
     _draw_mesh_pickers(setup, p, in_preview)
-    _draw_blocker_warnings(setup, p)
+    if not in_preview:
+        _draw_blocker_warnings(setup, p)
+        setup.row().prop(p, "fit_solver", expand=True)
+        if p.fit_solver == "CLASSIC":
+            setup.label(text="Fit Clothing starts a preview.", icon="INFO")
+    if p.fit_solver == "CONSTRAINED":
+        box = setup.box()
+        box.label(text="Closed body · fitting pose", icon="INFO")
+        box.prop(p, "minimum_clearance")
+        box.prop(p, "repair_strain")
+        if p.clothing_obj:
+            groups = box.column()
+            groups.enabled = not in_preview
+            for name in ("seam_group", "rigid_group", "clearance_group"):
+                field = groups.column(align=True)
+                field.label(text=p.bl_rna.properties[name].name)
+                field.prop_search(p, name, p.clothing_obj, "vertex_groups", text="")
+        if p.clearance_group:
+            box.prop(p, "region_clearance")
+        if not in_preview:
+            box.operator("efit.check_pose", icon="VIEWZOOM")
+            box.operator("efit.corrective", icon="DUPLICATE")
 
-    setup.separator()
-    row = setup.row(align=True)
-    row.enabled = not in_preview
-    row.prop(p, "use_exclusive_mode", toggle=True, icon="GROUP_VERTEX")
+    if not in_preview:
+        setup.separator()
+        setup.prop(p, "use_exclusive_mode", toggle=True, icon="GROUP_VERTEX")
 
     is_exclusive = p.fit_mode == "EXCLUSIVE"
 
@@ -425,7 +460,7 @@ def _full_tab(layout, p, in_preview, *, smoothing_conflict=False):
         _draw_exclusive_mode_warning(setup)
         _draw_exclusive_groups(setup, p, in_preview)
 
-    _draw_action_buttons(layout, p, in_preview, smoothing_conflict=smoothing_conflict)
+    _draw_action_buttons(layout, p, in_preview, smoothing_conflict=smoothing_conflict, apply_blocked=apply_blocked)
 
     layout = layout.column()
     layout.enabled = not smoothing_conflict
@@ -458,26 +493,27 @@ class SVRC_PT_elastic_fit(Panel):
         live = fit_session.current(context)
         in_preview = live is not None
         smoothing_conflict = False
+        apply_blocked = False
 
         if live is not None:
             cloth, preview = live
-            try:
-                preview.smoothing.resolve(cloth)
-            except SmoothingOwnershipError:
-                smoothing_conflict = True
+            layout.label(text=cloth.name, icon="MATCLOTH")
+            status = preview.status(cloth)
+            smoothing_conflict = status.smoothing_conflict
+            apply_blocked = bool(status.error)
+            if smoothing_conflict:
                 box = layout.box()
                 box.alert = True
                 box.label(text="Preview smoothing changed.", icon="ERROR")
                 box.label(text="If renamed, free and restore its name.")
                 box.label(text="If lost, undo back to before Fit.")
-                box.label(text="Apply or Cancel shows the expected name.")
-            else:
-                alert_row = layout.row()
-                alert_row.alert = True
-                alert_row.label(
-                    text="Preview Mode — Adjust sliders, then Apply or Cancel",
-                    icon="HIDE_OFF",
-                )
+                box.label(text="Cancel shows the expected name.")
+            elif apply_blocked:
+                box = layout.box()
+                box.alert = True
+                box.label(text="Last valid Preview. Apply blocked.", icon="ERROR")
+                for line in _wrap_text(status.error):
+                    box.label(text=line)
 
         row = layout.row(align=True)
         row.enabled = not in_preview
@@ -486,7 +522,7 @@ class SVRC_PT_elastic_fit(Panel):
         layout.separator()
 
         if p.ui_tab == "FULL":
-            _full_tab(layout, p, in_preview, smoothing_conflict=smoothing_conflict)
+            _full_tab(layout, p, in_preview, smoothing_conflict=smoothing_conflict, apply_blocked=apply_blocked)
         elif p.ui_tab == "TOOLS":
             _tools_tab(layout, p)
         elif p.ui_tab == "UPDATE":

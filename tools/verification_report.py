@@ -19,9 +19,21 @@ class Result:
 
 _TITLES = {
     "preview-model": "Preview ownership and recovery",
+    "fit-model": "Fit amount, follow, regional gaps and rigid details",
+    "controls-model": "Reset, blockers and Preview history",
+    "pose-model": "Pose diagnosis and corrective publication",
+    "mesh-model": "Mesh partitions, joins and rig transfer",
+    "rig-model": "Weights, pose baking and eye tracking",
+    "avatar-model": "Avatar import, copies, reduction and output",
+    "session-model": "Command rollback and new-file publication",
+    "backend-model": "Native capability selection and fallback",
+    "release-model": "Regression receipts and archive identity",
+    "cli": "Local CLI actions in offline Blender",
     "update-model": "Update ownership and late callbacks",
     "restart-model": "Recheck the ZIP at restart",
-    "lean": "Fitting math, mesh partitions, group rows and file limits",
+    "lean": "Fitting math, triangle budgets, mesh partitions, group rows and file limits",
+    "avatar": "FBX, mesh, pose, material, shape key and reduction tools",
+    "decimation": "Expression surface error at a fixed triangle budget",
     "controls": "Settings, blockers, Undo and Redo",
     "host": "Python, updates, packaging and CI",
     "installation": "Install, upgrade, disable and fall back",
@@ -31,11 +43,15 @@ _TITLES = {
     "updater": "Update event orders",
     "release": "Archives, reports and restart handoffs",
     "quality": "Two-panel garment",
+    "clearance": "Classic vs. Constrained",
+    "regions": "Seams, attachments, frozen panels and recovery",
+    "pose": "Current pose and corrective copies",
+    "trials": "Experimental spring and learned refinement",
     "blender-suites": "Blender functional tests",
 }
 
 
-def _measurements(metrics):
+def _measurements(key, metrics):
     if not metrics:
         return ""
     rows, observations = [], []
@@ -48,12 +64,13 @@ def _measurements(metrics):
         # A zero tolerance admits no ratio. Spell it out instead of drawing a false fraction.
         scale = f'<span class="track"><i style="width:{min(100, value/limit*100):.3f}%"></i></span>' if limit else 'Zero allowed'
         rows.append(f'<tr><th scope="row">{label}</th><td>{value:.4g} {unit}</td><td>{limit:g} {unit}</td><td>{scale}</td></tr>')
-    return f'''<section id="garment"><h2>Garment measurements</h2>
-<p>After Apply, smaller values are better. Each bar shows the share of its own limit.</p>
+    note = "Fit to Preview only. The memory sample counts traced allocations, not all of Blender." if key == "quality" else "Observations without limits do not affect the verdict."
+    return f'''<section><h2>{_TITLES[key]}</h2>
+<p>Each bar shows the share of its own limit. <a href="#{key}">Measurement conditions</a></p>
 <table><thead><tr><th>Measurement</th><th>Observed</th><th>Limit</th><th>Share used</th></tr></thead>
 <tbody>{''.join(rows)}</tbody></table>
 <div class="timing">{''.join(observations)}</div>
-<p>Fit to Preview only. The memory sample counts traced allocations, not all of Blender. Neither reading affects the verdict.</p></section>'''
+<p>{note}</p></section>'''
 
 
 def _evidence(key, result):
@@ -84,7 +101,9 @@ def write_report(folder: Path, results: dict[str, Result]) -> None:
     summary = f"{passed} passed · {failed} failed · {omitted} not run · {skips} skip notices"
     ordered = sorted(results, key=lambda k: {"Failed": 0, "Passed": 1, "Not run": 2}[results[k].status])
     evidence = ''.join(_evidence(key, results[key]) for key in ordered)
-    metrics = _measurements(results["quality"].metrics)
+    metrics = ''.join(_measurements(key, result.metrics) for key, result in results.items() if result.metrics)
+    if metrics:
+        metrics = f'<div id="garment">{metrics}</div>'
     css = Path(__file__).with_name("verification_report.css").read_text(encoding="utf-8")
     page = f'''<!doctype html>
 <html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">

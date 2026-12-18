@@ -1,21 +1,22 @@
-import importlib.util
 from pathlib import Path
-import sys
-from types import ModuleType, SimpleNamespace
+import runpy
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
 
+SOURCE = Path(__file__).resolve().parents[1] / "elastic_fit"
+
+
 @pytest.fixture(scope="module")
 def numeric():
-    path = Path(__file__).resolve().parents[1] / "elastic_fit/deformation.py"
-    spec = importlib.util.spec_from_file_location("ecf_deformation_contracts", path)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    return module
+    return SimpleNamespace(**runpy.run_path(str(SOURCE / "deformation.py")))
+
+
+@pytest.fixture(scope="module")
+def fit_groups():
+    return SimpleNamespace(**runpy.run_path(str(SOURCE / "fit_groups.py")))
 
 
 def settings(**changes):
@@ -210,15 +211,7 @@ def test_proximity_weights_scale_fitted_displacement_not_the_original_coordinate
 
 
 @pytest.fixture
-def proximity_case(numeric, monkeypatch):
-    package = ModuleType("ecf_proximity_contracts")
-    monkeypatch.setitem(sys.modules, package.__name__, package)
-    monkeypatch.setitem(sys.modules, package.__name__ + ".deformation", numeric)
-    path = Path(__file__).resolve().parents[1] / "elastic_fit/state.py"
-    spec = importlib.util.spec_from_file_location(package.__name__ + ".state", path)
-    assert spec is not None and spec.loader is not None
-    adapter = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(adapter)
+def proximity_case(numeric):
     memberships = {0: [(10, 1.0)], 7: [(10, 0.125)], 2: [(10, 0.9), (20, 0.01)], 8: [(20, 0.8)], 4: [(10, 0.0)]}
     cloth = SimpleNamespace(
         vertex_groups={"A": SimpleNamespace(index=10), "B": SimpleNamespace(index=20)},
@@ -249,47 +242,106 @@ def proximity_case(numeric, monkeypatch):
         proximity_end=1.0,
         proximity_curve="LINEAR",
     )
-    return adapter, cloth, p, prepared
+    return cloth, p, prepared
 
 
 @pytest.mark.parametrize("initial_fit", [False, True])
 @pytest.mark.parametrize("reverse_groups", [False, True])
-def test_proximity_groups_follow_sparse_rows_and_last_group_wins(proximity_case, initial_fit, reverse_groups):
-    adapter, cloth, p, prepared = proximity_case
-    if initial_fit:
-        prepared.vg_membership = {10: {7: 0.125, 2: 0.9, 0: 1.0}, 20: {2: 0.01, 8: 0.8}}
+def test_proximity_groups_follow_sparse_rows_and_last_group_wins(proximity_case, fit_groups, initial_fit, reverse_groups):
+    cloth, p, prepared = proximity_case
     if reverse_groups:
         p.proximity_groups.reverse()
     p.proximity_groups[:0] = [SimpleNamespace(group_name=" "), SimpleNamespace(group_name="Missing")]
-    result = prepared.evaluate(p, adapter._get_proximity_weights(cloth, p, prepared, initial_fit=initial_fit))
+    result = prepared.evaluate(p, fit_groups.prepare_groups(prepared, cloth, p, initial_fit=initial_fit), initial_fit=initial_fit)
     np.testing.assert_array_equal(result[[7, 2, 8, 4]], [[2.25, 0.0, 0.0], [0.0, 1.0 if reverse_groups else 2.0, 0.0], [0.0, 0.0, 1.0], [4.0, 4.0, 4.0]])
     np.testing.assert_array_equal(result[[0, 1, 3, 5, 6]], prepared.originals[[0, 1, 3, 5, 6]])
 
 
-def test_proximity_group_removal_refreshes_weights_and_disabled_falloff_keeps_full_fit(proximity_case):
-    adapter, cloth, p, prepared = proximity_case
-    weights = adapter._get_proximity_weights(cloth, p, prepared)
+def test_proximity_group_removal_refreshes_weights_and_disabled_falloff_keeps_full_fit(proximity_case, fit_groups):
+    cloth, p, prepared = proximity_case
+    weights = fit_groups.prepare_groups(prepared, cloth, p)
     np.testing.assert_array_equal(prepared.evaluate(p, weights)[7], [2.25, 0.0, 0.0])
     p.proximity_groups.pop(0)
-    refreshed = adapter._get_proximity_weights(cloth, p, prepared)
+    refreshed = fit_groups.prepare_groups(prepared, cloth, p)
     np.testing.assert_array_equal(prepared.evaluate(p, refreshed)[7], [4.0, 0.0, 0.0])
     p.use_proximity_falloff = False
-    disabled = adapter._get_proximity_weights(cloth, p, prepared)
+    disabled = fit_groups.prepare_groups(prepared, cloth, p)
     assert disabled is None
     np.testing.assert_array_equal(prepared.evaluate(p, disabled)[[7, 2, 8, 4]], [[4.0, 0.0, 0.0], [0.0, 4.0, 0.0], [0.0, 0.0, 4.0], [4.0, 4.0, 4.0]])
     p.use_proximity_falloff = True
-    retained = adapter._get_proximity_weights(cloth, p, prepared)
+    retained = fit_groups.prepare_groups(prepared, cloth, p)
     np.testing.assert_array_equal(prepared.evaluate(p, retained)[8], [0.0, 0.0, 1.0])
 
 
-def test_first_preview_reads_current_membership_after_initial_fit(proximity_case):
-    adapter, cloth, p, prepared = proximity_case
-    prepared.vg_membership = {10: {7: 1.0}}
-    initial = adapter._get_proximity_weights(cloth, p, prepared, initial_fit=True)
+def test_first_preview_reads_current_membership_after_initial_fit(proximity_case, fit_groups):
+    cloth, p, prepared = proximity_case
+    initial = fit_groups.prepare_groups(prepared, cloth, p, initial_fit=True)
     np.testing.assert_array_equal(prepared.evaluate(p, initial)[7], [2.25, 0.0, 0.0])
     next(vertex for vertex in cloth.data.vertices if vertex.index == 7).groups.clear()
-    preview = adapter._get_proximity_weights(cloth, p, prepared)
+    preview = fit_groups.prepare_groups(prepared, cloth, p)
     np.testing.assert_array_equal(prepared.evaluate(p, preview)[7], [4.0, 0.0, 0.0])
+
+
+@pytest.mark.parametrize("end, expected", [(1.0, 1.0), (2.0, 2.25)])
+def test_membership_edit_refreshes_offsets_and_falloff_on_the_same_fitted_rows(numeric, fit_groups, proximity_case, end, expected):
+    cloth, p, _ = proximity_case
+    p.offset = 0.25
+    p.offset_groups = [SimpleNamespace(group_name="A", influence=200)]
+    prepared = numeric.PreparedFit(
+        np.zeros((9, 3)),
+        np.array([[8.0, 0.0, 0.0], [8.0, 0.0, 0.0]]),
+        [7, 4],
+        np.empty((0, 2), dtype=np.int32),
+        np.array([[0.0, 1.0, 0.0], [0.0, 1.0, 0.0]]),
+        original_offset=p.offset,
+        body_distances=np.array([0.25, 0.5]),
+    )
+    before = prepared.evaluate(p, fit_groups.prepare_groups(prepared, cloth, p))
+    np.testing.assert_array_equal(before[[7, 4]], [[2.25, 0.03125, 0.0], [4.0, 0.0, 0.0]])
+    for vertex in cloth.data.vertices:
+        if vertex.index == 7:
+            vertex.groups.clear()
+        elif vertex.index == 4:
+            vertex.groups[0].weight = 0.5
+    p.proximity_groups[0].proximity_end = end
+    after = prepared.evaluate(p, fit_groups.prepare_groups(prepared, cloth, p))
+    np.testing.assert_array_equal(after[[7, 4]], [[4.0, 0.0, 0.0], [expected, 0.125, 0.0]])
+
+
+@pytest.mark.parametrize("mode", ["FULL", "EXCLUSIVE"])
+@pytest.mark.parametrize("initial_offset", [0.0, 0.005])
+def test_group_influence_multiplies_live_offset_and_tracks_weight_edits(numeric, fit_groups, proximity_case, mode, initial_offset):
+    cloth, p, _ = proximity_case
+    p.use_proximity_falloff = False
+    p.fit_mode = mode
+    p.fit_amount = 1.0
+    p.offset = initial_offset
+    groups = p.exclusive_groups if mode == "EXCLUSIVE" else p.offset_groups
+    groups.append(SimpleNamespace(group_name="A", influence=200))
+    membership = next(vertex for vertex in cloth.data.vertices if vertex.index == 7).groups[0]
+    membership.weight = 1.0
+    prepared = numeric.PreparedFit(
+        np.zeros((9, 3)),
+        np.array([[initial_offset, 0.0, 0.0]]),
+        [7],
+        np.empty((0, 2), dtype=np.int32),
+        np.array([[1.0, 0.0, 0.0]]),
+        original_offset=initial_offset,
+    )
+
+    def gap(initial=False):
+        weights = fit_groups.prepare_groups(prepared, cloth, p, initial_fit=initial)
+        return prepared.evaluate(p, weights, initial_fit=initial)[7, 0]
+
+    assert gap(initial=True) == pytest.approx(2 * initial_offset)
+    p.offset = 0.002
+    assert gap() == pytest.approx(0.004)
+    membership.weight = 0.5
+    assert gap() == pytest.approx(0.003)
+    groups[0].influence = 0
+    assert gap() == pytest.approx(0.001)
+    p.offset = 0.0
+    assert gap() == 0.0
 
 
 @pytest.mark.parametrize(

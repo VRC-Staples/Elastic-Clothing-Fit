@@ -25,6 +25,6 @@ def native_artifacts(tmp_path):
         content = target.encode()
         (directory / name).write_bytes(content)
         (directory / "licenses.txt").write_bytes(b"License notice")
-        info = {"abi": 1, "target": target, "sha256": hashlib.sha256(content).hexdigest()}
+        info = {"abi": 2, "target": target, "sha256": hashlib.sha256(content).hexdigest()}
         (directory / "manifest.json").write_text(json.dumps(info), encoding="utf-8")
     return root

@@ -366,6 +366,7 @@ def _check_invalid_exclusive_groups():
             try:
                 result = bpy.ops.efit.fit()
             except RuntimeError as exc:
+                _assert_true("Advanced Settings" not in str(exc), f"exclusive {label}: do not send users to the wrong section")
                 result = {"CANCELLED"} if "Groups to Fit" in str(exc) else str(exc)
             _assert_equal(result, {"CANCELLED"}, f"exclusive {label}: Fit refuses and names the missing configuration")
             _assert_true(np.array_equal(np.array([v.co[:] for v in cloth.data.vertices]), original), f"exclusive {label}: geometry is unchanged")
@@ -463,14 +464,14 @@ def _check_native_preserve_follow(backend_name, batch_tree):
     # Below half the float32 spacing at x=32, initial rounding erases each delta.
     epsilon = 3 * 2.0**-21
     original = np.array([[32.0, 1.0, 0.0], [32.0, -1.0, 0.0], [0.0, 0.0, 0.0]])
-    previous_error = state._efit_last_error
     previous_backend = deps.follow_backend()
     mesh = bpy.data.meshes.new("ECF_FollowPrecision")
     mesh.from_pydata(original.tolist(), [], [])
     precision_cloth = bpy.data.objects.new("ECF_FollowPrecision", mesh)
     bpy.context.collection.objects.link(precision_cloth)
     try:
-        deps.BatchKDTree = batch_tree
+        precision_cloth.vertex_groups.new(name="A").add([0, 1], 1.0, "REPLACE")
+        deps.set_follow_backend(batch_tree)
         for group_offsets in (False, True):
             groups = [SimpleNamespace(group_name="A", influence=200)] if group_offsets else []
             settings = SimpleNamespace(
@@ -511,11 +512,11 @@ def _check_native_preserve_follow(backend_name, batch_tree):
                 entry.group_name = group.group_name
                 entry.influence = group.influence
             with ExitStack() as rollback, saved_fit.stage_preview(precision_cloth, prepared.originals, rollback) as layout:
-                fit_session._publish(bpy.context, precision_cloth, prepared, layout=layout)
+                fit_session._publish(bpy.context, precision_cloth, prepared, layout=layout, strategy=fit_session.Classic(""))
                 rollback.pop_all()
-            state._efit_last_error = ""
             preview._efit_preview_update(bpy.context)
-            _assert_true(not state._efit_last_error, f"{label}: preview completes without error ({state._efit_last_error})")
+            error = fit_session.current(bpy.context)[1].status(precision_cloth).error
+            _assert_true(not error, f"{label}: preview completes without error ({error})")
             observed = np.array([vertex.co[:] for vertex in mesh.vertices])
             _assert_true(
                 np.allclose(observed[2], [epsilon, 0.0, 0.0], rtol=2e-7, atol=0.0),
@@ -527,8 +528,7 @@ def _check_native_preserve_follow(backend_name, batch_tree):
             )
     finally:
         fit_session.retire()
-        state._efit_last_error = previous_error
-        deps.BatchKDTree = previous_backend
+        deps.set_follow_backend(previous_backend)
         bpy.data.objects.remove(precision_cloth, do_unlink=True)
         bpy.data.meshes.remove(mesh)
 
@@ -811,21 +811,17 @@ def _check_remove_with_other_preview(applied_cloth, original):
 def _assert_smoothing_conflict(test_cloth, change, reserved_name):
     before = _base_coordinates(test_cloth)
     modifiers = [(modifier.name, modifier.type, modifier.iterations) for modifier in test_cloth.modifiers]
-    settings_error = state._efit_last_error
-    state._efit_last_error = ""
-    try:
-        p.smooth_iterations = 11
-        p.fit_amount = 0.29 if p.fit_amount > 0.5 else 0.84
-        _assert_true(reserved_name in state._efit_last_error, f"{change}: live updates report the modifier to recover")
-        _assert_true("before Fit" in state._efit_last_error, f"{change}: recovery directs Undo back to before Fit")
-        _assert_true(np.array_equal(_base_coordinates(test_cloth), before), f"{change}: live shape changes stop before writes")
-        _assert_equal(
-            [(modifier.name, modifier.type, modifier.iterations) for modifier in test_cloth.modifiers],
-            modifiers,
-            f"{change}: live sync validates the second effect before retuning the first",
-        )
-    finally:
-        state._efit_last_error = settings_error
+    p.smooth_iterations = 11
+    p.fit_amount = 0.29 if p.fit_amount > 0.5 else 0.84
+    error = fit_session.current(bpy.context)[1].status(test_cloth).error
+    _assert_true(reserved_name in error, f"{change}: live updates report the modifier to recover")
+    _assert_true("before Fit" in error, f"{change}: recovery directs Undo back to before Fit")
+    _assert_true(np.array_equal(_base_coordinates(test_cloth), before), f"{change}: live shape changes stop before writes")
+    _assert_equal(
+        [(modifier.name, modifier.type, modifier.iterations) for modifier in test_cloth.modifiers],
+        modifiers,
+        f"{change}: live sync validates the second effect before retuning the first",
+    )
 
     body = p.body_obj
     test_cloth.select_set(False)
@@ -1055,9 +1051,9 @@ def _check_preview_row_refusal(element):
             saved_uvs = mesh.uv_layers["ECF_OrderedUVs"]
             uv_before = [tuple(item.uv) for item in saved_uvs.data]
         if element == "VERT":
-            state._efit_last_error = ""
             p.fit_amount = 0.25 if p.fit_amount > 0.5 else 0.75
-            _assert_true("vertex order no longer matches" in state._efit_last_error, "vertex reorder: live update reports the conflict")
+            error = fit_session.current(bpy.context)[1].status(test_cloth).error
+            _assert_true("vertex order no longer matches" in error, "vertex reorder: live update reports the conflict")
             _assert_true(np.array_equal(_base_coordinates(test_cloth), before), "vertex reorder: live controls leave coordinates exact")
             _assert_equal(bpy.ops.efit.preview_cancel(), {"CANCELLED"}, "vertex reorder: Cancel refuses the wrong row order")
         _assert_equal(bpy.ops.efit.preview_apply(), {"CANCELLED"}, f"{element}: Apply refuses the wrong row order")
@@ -1092,9 +1088,9 @@ def _check_live_rewired_edge():
         edge.vertices = (count, count + 2)
         mesh.update()
         before = _base_coordinates(test_cloth)
-        state._efit_last_error = ""
         p.fit_amount = 0.25 if p.fit_amount > 0.5 else 0.75
-        _assert_true("topology changed" in state._efit_last_error, "rewired edge: live update rejects changed adjacency")
+        error = fit_session.current(bpy.context)[1].status(test_cloth).error
+        _assert_true("topology changed" in error, "rewired edge: live update rejects changed adjacency")
         _assert_true(np.array_equal(_base_coordinates(test_cloth), before), "rewired edge: live update leaves the mesh untouched")
         edge.vertices = before_endpoints
         mesh.update()
@@ -1211,6 +1207,17 @@ def _check_refit_after_apply():
     p.proxy_triangles = 10000
     try:
         _assert_equal(bpy.ops.efit.fit(), {"FINISHED"}, "re-fit: first Fit starts")
+        half = _base_coordinates(garment)
+        bpy.ops.object.mode_set(mode="EDIT")
+        try:
+            p.fit_amount = 0
+        finally:
+            bpy.ops.object.mode_set(mode="OBJECT")
+        _assert_equal(bpy.ops.efit.preview_apply(), {"CANCELLED"}, "Classic: Apply refuses the old shape after an Edit Mode adjustment")
+        _assert_true(np.array_equal(_base_coordinates(garment), half), "Classic: refusal keeps the last valid coordinates")
+        p.fit_amount = 0.25
+        _assert_true(np.allclose(_base_coordinates(garment), (original + half) / 2, rtol=0, atol=2e-6), "Classic: a valid adjustment recovers the live shape")
+        p.fit_amount = 0.5
         _assert_equal(bpy.ops.efit.preview_apply(), {"FINISHED"}, "re-fit: first Fit applies")
         applied = _base_coordinates(garment)
         previous_markers = _fit_row_markers(mesh)

@@ -4,7 +4,7 @@ Original coordinates have shape (N, 3). Displacement and normal row i belongs
 to fitted_indices[i], not mesh vertex i. Inputs stay unchanged during evaluation.
 Body distances and proximity weights have shape (M,) in the same fitted-row order.
 Mesh edges have shape (E, 2) and contain original vertex indices.
-Blender access and mesh writes belong to the callers.
+Callers resolve mesh groups and read and write mesh coordinates.
 """
 
 import time
@@ -150,12 +150,14 @@ class PreparedFit:
         original_offset=0.0,
         body_distances=None,
         offset_group_weights=None,
-        vg_membership=None,
         post_wrap_distances=None,
         *,
         follow_backend=None,
+        pose=None,
     ):
         self.originals = originals
+        self.pose = pose
+        self.positions = originals if pose is None else pose.positions
         self.displacements = displacements
         self.body_normals = body_normals
         self.fitted_indices = tuple(fitted_indices)
@@ -163,7 +165,6 @@ class PreparedFit:
         self.original_offset = original_offset
         self.body_distances = body_distances
         self.post_wrap_distances = post_wrap_distances
-        self.vg_membership = vg_membership if vg_membership is not None else {}
         count = len(self.fitted_indices)
         if originals.ndim != 2 or originals.shape[1] != 3:
             raise ValueError("Original coordinates must have shape (N, 3)")
@@ -175,7 +176,7 @@ class PreparedFit:
         if any(vi < 0 or vi >= len(originals) for vi in (*self.fitted_indices, *self.preserved_indices)):
             raise ValueError("Fit indices must refer to original vertices")
         self.fitted_array = np.array(self.fitted_indices, dtype=np.int32)
-        self.fitted_originals = originals[self.fitted_array]
+        self.fitted_originals = self.positions[self.fitted_array]
         self.row_of_vertex = {vi: row for row, vi in enumerate(self.fitted_indices)}
         vertex_rows = np.full(len(originals), -1, dtype=np.int32)
         vertex_rows[self.fitted_array] = np.arange(count, dtype=np.int32)
@@ -189,30 +190,50 @@ class PreparedFit:
         self.degree = np.where(degree > 0.0, degree, 1.0)
         self.has_neighbors = degree > 0.0
         self._follow_backend = follow_backend
-        self._preserve_follow = _PreserveFollow(originals, self.fitted_originals, self.preserved_indices) if count and self.preserved_indices else None
-        self.proximity_key = None
+        self._preserve_follow = _PreserveFollow(self.positions, self.fitted_originals, self.preserved_indices) if count and self.preserved_indices else None
+        self._global_falloff = None
         self.proximity_weights = None
         self.last_timings = {}
-        self.set_offset_weights(offset_group_weights if offset_group_weights is not None else {})
+        self._offset_arrays = {}
+        if offset_group_weights:
+            self.set_offset_weights(offset_group_weights)
 
-    def proximity_for(self, mode: str, start: float, end: float, curve: str, rows=None):
+    def proximity_for(self, falloff, rows=None):
         """Evaluate falloff against the requested fit-time measurement."""
-        distances = self.post_wrap_distances if mode == "POST_SHRINKWRAP" else self.body_distances
+        distances = self.post_wrap_distances if falloff.mode == "POST_SHRINKWRAP" else self.body_distances
         if distances is None:
-            raise ValueError(f"Prepared fit has no distances for {mode}")
-        return compute_proximity_weights(distances if rows is None else distances[rows], start, end, curve)
+            raise ValueError(f"Prepared fit has no distances for {falloff.mode}")
+        return compute_proximity_weights(distances if rows is None else distances[rows], falloff.start, falloff.end, falloff.curve)
+
+    def _offset_data(self, rows, weights):
+        return self.fitted_array[rows], self.body_normals[rows], weights
 
     def set_offset_weights(self, weights):
-        self.offset_group_weights = weights
+        """Prepare explicit vertex weights for evaluation without a clothing mesh."""
         self._offset_arrays = {}
         for name, group in weights.items():
             vertices = [vi for vi in group if vi in self.row_of_vertex]
             rows = np.array([self.row_of_vertex[vi] for vi in vertices], dtype=np.int32)
-            self._offset_arrays[name] = (
-                np.array(vertices, dtype=np.int32),
-                self.body_normals[rows],
-                np.array([group[vi] for vi in vertices], dtype=np.float64),
-            )
+            self._offset_arrays[name] = self._offset_data(rows, np.array([group[vi] for vi in vertices], dtype=np.float64))
+
+    def set_group_data(self, offsets, *, falloff, tuned, initial_fit):
+        """Replace offset rows and evaluate either global or ordered per-group falloff."""
+        self._offset_arrays.clear()
+        for name, rows, weights in offsets:
+            self._offset_arrays[name] = self._offset_data(rows, weights)
+        if tuned is not None:
+            # Untuned rows receive the full fit. Later groups win on overlaps.
+            weights = np.ones(len(self.fitted_indices), dtype=np.float64)
+            for rows, group_falloff in tuned:
+                if len(rows):
+                    weights[rows] = self.proximity_for(group_falloff, rows)
+            self.proximity_weights = weights
+        elif falloff is None:
+            self.proximity_weights = None
+        elif falloff != self._global_falloff:
+            self.proximity_weights = self.proximity_for(falloff)
+        self._global_falloff = None if initial_fit else falloff
+        return self.proximity_weights
 
     def _smooth(self, displacements, p):
         count = len(self.fitted_indices)
@@ -243,6 +264,10 @@ class PreparedFit:
             buf_a, buf_b = buf_b, buf_a
         return buf_a
 
+    def set_follow(self, follow):
+        """Select a per-fit Preserve-follow strategy before the first evaluation."""
+        self._preserve_follow = follow
+
     def clear_follow_cache(self):
         """Discard derived Preserve-follow data so a benchmark can measure a cold evaluation."""
         if self._preserve_follow is not None:
@@ -255,11 +280,12 @@ class PreparedFit:
             batch_tree = self._follow_backend() if self._follow_backend is not None else None
         self._preserve_follow.apply(coordinates, fitted_positions, p.follow_strength, p.follow_neighbors, batch_tree)
 
-    def evaluate(self, p, proximity_weights=None, batch_tree=_USE_CONFIGURED_BACKEND, profile=False, initial_fit=False):
-        """Evaluate the fit. An explicit batch_tree overrides the configured backend."""
+    def evaluate(self, p, proximity_weights=None, batch_tree=_USE_CONFIGURED_BACKEND, profile=False, initial_fit=False, *, posed=False):
+        """Return mesh coordinates, or keep them in fitting space for posed repair."""
         timings = {} if profile else None
         start = time.perf_counter() if timings is not None else 0.0
-        offset_delta = p.offset - self.original_offset
+        offset = p.offset
+        offset_delta = offset - self.original_offset
         adjusted = self.displacements + self.body_normals * offset_delta if offset_delta != 0.0 else self.displacements
         if timings is not None:
             timings["adj"] = time.perf_counter() - start
@@ -268,7 +294,7 @@ class PreparedFit:
         if timings is not None:
             timings["smooth"] = time.perf_counter() - start
             start = time.perf_counter()
-        coordinates = self.originals.copy()
+        coordinates = self.positions.copy()
         if proximity_weights is not None:
             fitted_positions = self.fitted_originals + smoothed * (p.fit_amount * proximity_weights[:, None])
         else:
@@ -279,17 +305,17 @@ class PreparedFit:
         if timings is not None:
             timings["cobuf"] = time.perf_counter() - start
             start = time.perf_counter()
-        if self.offset_group_weights and self.original_offset != 0.0:
+        if self._offset_arrays and offset != 0.0:
             groups = p.exclusive_groups if p.fit_mode == "EXCLUSIVE" else p.offset_groups
             for group in groups:
-                name = group.group_name or ""
+                name = (group.group_name or "").strip()
                 if not name or name not in self._offset_arrays:
                     continue
                 multiplier = group.influence / 100.0 - 1.0
                 if abs(multiplier) < 0.0001:
                     continue
                 vertices, normals, weights = self._offset_arrays[name]
-                deltas = normals * (self.original_offset * multiplier * weights[:, None])
+                deltas = normals * (offset * multiplier * weights[:, None])
                 np.add.at(coordinates, vertices, deltas)
         if timings is not None:
             timings["offgrp"] = time.perf_counter() - start
@@ -300,4 +326,6 @@ class PreparedFit:
         if timings is not None:
             timings["preserve"] = time.perf_counter() - start
             self.last_timings = timings
+        if self.pose is not None and not posed:
+            coordinates = self.pose.unpose(coordinates)
         return coordinates

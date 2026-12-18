@@ -6,6 +6,15 @@ Choose a `--check` group by the user action or risk. Pair each model with checks
 
 | User action or risk | Groups | Evidence and limits |
 | --- | --- | --- |
+| Adjust fit, follow, regional gap or detail | `fit-model`, `fit`, `regions`, `clearance` | Two scalar rows, unit follow, two poses, a plane and a translated accessory. No rotation, arbitrary contact or float guarantees. |
+| Reset, clear blockers and undo | `controls-model`, `controls` | Two settings rows, a distinct active body, one garment and shared mesh refusal. Undo and Redo retire Preview ownership. |
+| Diagnose pose and create a corrective | `pose-model`, `pose` | One triangle, three rows and signed unit responses. Treats evaluated errors and final contact as inputs. |
+| Split, join and merge rigs | `mesh-model`, `geometry` | Three quads, two materials and two chains. One transformed axis, not arbitrary Blender matrices. |
+| Edit weights, bake a pose or test eyes | `rig-model`, `avatar` | Separate four-bone, two-mesh and paired-eye cases. No mixed workflows or partial Edit Mode failures. |
+| Import, copy, reduce or export | `avatar-model`, `avatar`, `decimation` | Two archive choices, two panels, two textures and file conflicts. Assumes cleanup succeeds. Does not verify parsers or disk atomicity. |
+| Chain commands and publish a working copy | `session-model`, local `verify --check cli` when available | Two targets and one competing file claim. Checks Preview isolation, rollback and terminal errors. No live editor or network. |
+| Register native geometry | `backend-model`, `properties`, `installation` | Two registrations. Manifest, ABI and capability outcomes are inputs, not proofs of Rust or the loader. |
+| Accept a regression report and archive | `release-model`, `release` | Two suites, three required checks and two builds of one version. No actual GitHub publication. |
 | Fit, adjust, Apply, Cancel, Remove Fit | `preview-model`, `fit`, `blender-suites` | `tests/tla/FitLifecycle.tla` tracks pre-command buffers, Preview ownership, staged writes, rollback, row order, shared meshes and replacement modifiers. TLC explores repeated commands with one object, two scenes and two equal-size meshes. No new Fit over a detached Preview. It models coordinates as tokens, not UVs, Blender callbacks or partial modifier removal. |
 | Discover, download, unregister and restart | `update-model`, `updater`, `release` | `tests/tla/UpdateOwnership.tla` checks ownership, readiness, release identity and late callbacks across two registrations. Three releases include two nightly digests with one tag. Lock operations are atomic. Verification success is an input. No HTTP, actual restart or guarantees of eventual completion. |
 | Transfer displacement, change smoothing or falloff | `lean`, `properties`, `fit`, `geometry`, `blender-suites` | `tests/lean/ProxyTransfer.lean` covers aligned rows and neighbor bias. `tests/lean/Fitting.lean` covers positive weighted means, bounded smoothing, four monotone falloffs, active group offsets, affine maps and squared-distance order. It assumes exact arithmetic, selected rows and an exact transform solution. The runner checks named results with warnings as errors. It permits only `propext`, `Classical.choice` and `Quot.sound` in their dependencies. |
@@ -64,6 +73,15 @@ In a disposable copy of the trusted checkout, make one change per run. Use the l
 
 | Group | Scratch change | Expected failure |
 | --- | --- | --- |
+| `fit-model` | Add the group offset to the preserved row. | `FollowIsolation` |
+| `controls-model` | Clear blockers on a shared mesh. | `ControlScope` |
+| `pose-model` | Ignore blocked final faces at publication. | `CorrectiveResult` |
+| `mesh-model` | Drop the donor modifier target instead of redirecting it. | `LiveReferences` |
+| `rig-model` | Replace the saved eye value on a second test. | `FirstTestRestored` |
+| `avatar-model` | Link reduced copies only to the root collection. | `ReducedCopies` |
+| `session-model` | Remove the file claim guard at commit. | `NoOverwrite` |
+| `backend-model` | Discard native contact if the pool fails. | `IndependentFallback` |
+| `release-model` | Skip the digest comparison. | `ExactRelease` |
 | `restart-model` | In `Install`, use the source file instead of the staged copy. | `OnlyVerifiedCopy` reports an unchecked replacement. |
 | `preview-model` | Remove the scene comparison from `Editable`. | `PreviewOwner` reports a cross-scene command. |
 | `update-model` | In `Complete`, use `owner.offer` for the archive release instead of `worker.release`. | `ReleaseIdentity` reports the wrong download binding. |

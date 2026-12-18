@@ -68,7 +68,7 @@ import bpy
 import mathutils
 import numpy as np
 import elastic_fit.pipeline as pipeline
-from elastic_fit import fit_session
+from elastic_fit import fit_session, geometry
 
 
 def _setup_scene_for_fit():
@@ -132,7 +132,7 @@ def _assert_clean_failure(stage, *, reason=None):
 
 def _check_invalid_shrinkwrap_output(kind, reason):
     apply_modifier = pipeline._apply_proxy_modifier
-    read_coordinates = pipeline._read_coordinates
+    read_coordinates = geometry.read_coordinates
     wrapped_mesh = None
 
     def damage_after_shrinkwrap(context, proxy, name):
@@ -154,7 +154,7 @@ def _check_invalid_shrinkwrap_output(kind, reason):
 
     with (
         patch.object(pipeline, "_apply_proxy_modifier", damage_after_shrinkwrap),
-        patch.object(pipeline, "_read_coordinates", coordinates),
+        patch.object(geometry, "read_coordinates", coordinates),
         patch.object(pipeline, "_efit_transfer_displacements", side_effect=AssertionError("Invalid proxy reached surface transfer")) as transfer,
     ):
         _assert_clean_failure(f"shrinkwrap {kind}", reason=reason)
@@ -262,14 +262,14 @@ if _programmatic:
     p.use_proxy_hull = True
     previous_ids = _scene_ids()
     original_body = _mesh_coordinates(body)
-    acquire = pipeline._temporary_fit_mesh
+    acquire = geometry.temporary_mesh
 
-    def unavailable_hull(context, source, suffix):
+    def unavailable_hull(context, source, suffix, **options):
         if source == body:
-            raise pipeline._DuplicateUnavailable("injected hull acquisition failure")
-        return acquire(context, source, suffix)
+            raise geometry.DuplicateUnavailable("injected hull acquisition failure")
+        return acquire(context, source, suffix, **options)
 
-    with patch.object(pipeline, "_temporary_fit_mesh", unavailable_hull):
+    with patch.object(geometry, "temporary_mesh", unavailable_hull):
         with bpy.context.temp_override(window=_win, area=_area, region=_region):
             result = bpy.ops.efit.fit()
     _assert_equal(result, {"FINISHED"}, "unavailable hull still produces a fit")

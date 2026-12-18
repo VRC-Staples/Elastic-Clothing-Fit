@@ -82,6 +82,7 @@ def _assert_all_in_range(values, lo, hi, label):
     return ok
 
 
+import bmesh
 import bpy
 from mathutils import Matrix, Vector
 from elastic_fit import fit_session
@@ -447,7 +448,63 @@ def check_falloff_modes():
         bpy.ops.efit.preview_cancel()
         _assert_equal(bpy.ops.efit.fit(), {"FINISHED"}, "mixed group Modes start a preview")
         _assert_true(all((a - b).length < 1e-6 for a, b in zip(after, coordinates())), "initial fit honors mixed per-group proximity modes")
+
+        p.use_proximity_group_tuning = False
+        _assert_true(all((a - b).length < 1e-6 for a, b in zip(post, coordinates())), "turning off Tune Per Group immediately restores global falloff")
+        p.use_proximity_group_tuning = True
+        _assert_true(all((a - b).length < 1e-6 for a, b in zip(after, coordinates())), "turning on Tune Per Group immediately restores group falloff")
+
+        # Swap two assignments with a warm cache, without changing either group name.
+        a, b = first[0], second[0]
+        bpy.ops.object.mode_set(mode="EDIT")
+        try:
+            mesh = bmesh.from_edit_mesh(cloth.data)
+            mesh.verts.ensure_lookup_table()
+            deform = mesh.verts.layers.deform.active
+            del mesh.verts[a][deform][0]
+            mesh.verts[a][deform][1] = 1.0
+            del mesh.verts[b][deform][1]
+            mesh.verts[b][deform][0] = 1.0
+            bmesh.update_edit_mesh(cloth.data, loop_triangles=False, destructive=False)
+        finally:
+            bpy.ops.object.mode_set(mode="OBJECT")
+        p.fit_amount = 0.5
+        edited = coordinates()
+        _assert_true((edited[a] - original[a]).length < 1e-6, "after Edit Mode, a newly suppressed vertex returns to its original position")
+        _assert_true((edited[b] - original[b].lerp(post[b], 0.5)).length < 1e-6, "the same adjustment moves a newly fitted group member")
+
+        cloth.vertex_groups[1].remove([a])
+        p.proximity_groups[1].proximity_end = 0.06
+        _assert_true((coordinates()[a] - original[a].lerp(post[a], 0.5)).length < 1e-6, "changing End honors a warm Object Mode removal")
+        cloth.vertex_groups[1].add([a], 1.0, "REPLACE")
+        p.fit_amount = 0.75
+        _assert_true(coordinates()[a] == original[a], "Fit Amount honors a warm Object Mode assignment without changing falloff")
         bpy.ops.efit.preview_cancel()
+        p.fit_amount = 1.0
+
+        p.use_proximity_falloff = False
+        entry = p.offset_groups.add()
+        entry.group_name = cloth.vertex_groups[1].name
+        entry.influence = 200
+        for initial in (0.0, 0.005):
+            p.offset = initial
+            _assert_equal(bpy.ops.efit.fit(), {"FINISHED"}, f"offset {initial:g} starts a Preview")
+            p.offset = 0.002
+            doubled = coordinates()
+            entry.influence = 100
+            neutral = coordinates()
+            _assert_true(abs((doubled[a] - neutral[a]).length - 0.002) < 1e-6, f"200% adds the live 2 mm offset after starting at {initial:g}")
+            _assert_true(doubled[b] == neutral[b], "a vertex outside the offset group retains the base fit")
+            entry.influence = 200
+            cloth.vertex_groups[1].add([a], 0.5, "REPLACE")
+            entry.influence = 0
+            _assert_true(abs((coordinates()[a] - neutral[a]).length - 0.001) < 1e-6, "warm Object Mode weight edits scale the live offset")
+            bpy.ops.efit.preview_cancel()
+            cloth.vertex_groups[1].add([a], 1.0, "REPLACE")
+            entry.influence = 200
+        p.offset_groups.clear()
+        p.offset = 0.0
+        p.use_proximity_falloff = True
 
 
 check_falloff_modes()

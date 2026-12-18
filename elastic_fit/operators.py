@@ -8,10 +8,13 @@ from .preview import _efit_preview_update
 from .preview_smoothing import SmoothingOwnershipError
 
 
+_MISSING_GROUP = "Choose a clothing vertex group in 'Groups to Fit' below Exclusive Vertex Group Mode."
+
+
 class EFIT_OT_fit(Operator):
     bl_idname = "efit.fit"
     bl_label = "Fit Clothing"
-    bl_description = "Fit the clothing to the body with a smooth, elastic result"
+    bl_description = "Start a live preview. Adjust Fit Settings, then Apply to keep the fit or Cancel to restore the starting shape"
     bl_options = {"REGISTER", "UNDO"}
 
     @classmethod
@@ -23,7 +26,7 @@ class EFIT_OT_fit(Operator):
             cloth = p.clothing_obj
             has_valid = any(_resolve_vg_name(eg.group_name) and cloth.vertex_groups.get(_resolve_vg_name(eg.group_name)) for eg in p.exclusive_groups)
             if not has_valid:
-                cls.poll_message_set("Add at least one vertex group to 'Groups to Fit' (under Advanced Settings) before fitting.")
+                cls.poll_message_set(_MISSING_GROUP)
                 return False
         return True
 
@@ -50,19 +53,17 @@ class EFIT_OT_fit(Operator):
 
         has_sk, blocker_mods = fit_session.fit_blockers(cloth)
         if has_sk:
-            self.report({"ERROR"}, "Clothing has shape keys. Use 'Clear Blockers' to remove them first.")
+            self.report({"ERROR"}, "Clothing has shape keys. Save a copy before removing them.")
             return {"CANCELLED"}
         if blocker_mods:
             names = ", ".join(mod.name for mod in blocker_mods)
-            self.report({"ERROR"}, f"Clothing has unapplied modifiers: {names}. Review them before using 'Clear Blockers' to remove them.")
+            self.report({"ERROR"}, f"Clothing has unapplied modifiers: {names}. Save a copy and review them first.")
             return {"CANCELLED"}
 
         if p.fit_mode == "EXCLUSIVE":
             valid_groups = [eg for eg in p.exclusive_groups if _resolve_vg_name(eg.group_name) and cloth.vertex_groups.get(_resolve_vg_name(eg.group_name))]
             if not valid_groups:
-                self.report(
-                    {"ERROR"}, "Exclusive Vertex Group Fit requires at least one group in the 'Groups to Fit' list. Add a vertex group under Advanced Settings."
-                )
+                self.report({"ERROR"}, _MISSING_GROUP)
                 return {"CANCELLED"}
 
         try:
@@ -168,12 +169,33 @@ class EFIT_OT_clear_blockers(Operator):
     @classmethod
     def poll(cls, context):
         p = context.scene.efit_props
-        return p.clothing_obj is not None and p.clothing_obj.type == "MESH"
+        return not fit_session.has_live_preview() and p.clothing_obj is not None and p.clothing_obj.type == "MESH"
+
+    def invoke(self, context, event):
+        return context.window_manager.invoke_props_dialog(self, width=360)
+
+    def draw(self, context):
+        cloth = context.scene.efit_props.clothing_obj
+        has_keys, modifiers = fit_session.fit_blockers(cloth)
+        self.layout.label(text=f"Delete from {cloth.name}?", icon="ERROR")
+        if has_keys:
+            self.layout.label(text=f"All shape keys ({len(cloth.data.shape_keys.key_blocks)})")
+        if modifiers:
+            self.layout.label(text=f"Blocking modifiers ({len(modifiers)}) without applying them")
+        self.layout.label(text="Cancel Fit cannot restore these.")
+        self.layout.label(text="Save a separate copy first.")
 
     def execute(self, context):
         cloth = context.scene.efit_props.clothing_obj
         if not cloth or cloth.type != "MESH":
             self.report({"ERROR"}, "Select a valid clothing mesh first.")
+            return {"CANCELLED"}
+        if not self.poll(context):
+            return {"CANCELLED"}
+        try:
+            fit_session.require_private_clothing(cloth)
+        except fit_session.PreviewBakeError as exc:
+            self.report({"WARNING"}, str(exc))
             return {"CANCELLED"}
 
         if context.active_object and context.active_object.mode != "OBJECT":
@@ -219,6 +241,13 @@ class EFIT_OT_reset_defaults(Operator):
         p = context.scene.efit_props
         for prop_name in (
             "fit_mode",
+            "fit_solver",
+            "minimum_clearance",
+            "region_clearance",
+            "repair_strain",
+            "clearance_group",
+            "rigid_group",
+            "seam_group",
             "use_exclusive_mode",
             "ui_tab",
             "fit_amount",
@@ -254,6 +283,40 @@ class EFIT_OT_reset_defaults(Operator):
             p.property_unset(prop_name)
         _efit_preview_update(context)
         self.report({"INFO"}, "All sliders reset to defaults.")
+        return {"FINISHED"}
+
+
+class EFIT_OT_detail_group_add(Operator):
+    bl_idname = "efit.detail_group_add"
+    bl_label = "Add Rigid Detail"
+    bl_description = "Keep one bow, button or buckle in its original shape during Classic full mesh fitting"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        return not fit_session.has_live_preview()
+
+    def execute(self, context):
+        context.scene.efit_props.detail_groups.add()
+        return {"FINISHED"}
+
+
+class EFIT_OT_detail_group_remove(Operator):
+    bl_idname = "efit.detail_group_remove"
+    bl_label = "Remove Rigid Detail"
+    bl_description = "Stop protecting this detail without deleting the vertex group"
+    bl_options = {"REGISTER", "UNDO"}
+
+    index: IntProperty()
+
+    @classmethod
+    def poll(cls, context):
+        return not fit_session.has_live_preview()
+
+    def execute(self, context):
+        rows = context.scene.efit_props.detail_groups
+        if 0 <= self.index < len(rows):
+            rows.remove(self.index)
         return {"FINISHED"}
 
 

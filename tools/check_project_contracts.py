@@ -2,6 +2,7 @@
 
 import argparse
 from datetime import datetime, timezone
+from functools import cache
 from hashlib import sha256
 import json
 import math
@@ -23,17 +24,43 @@ from verify_run_all_json import DEFAULT_REQUIRED_SUITES, verify_payload
 ROOT = Path(__file__).resolve().parents[1]
 BLENDER_ENTRY = ROOT / "tests" / "blender_suites" / "_offline_entry.py"
 NATIVE = {
-    "controls": ("check_application.py", {"group_edits": 15, "reset": 6, "blockers": 8, "history": 2}),
+    "regions": ("check_regions.py", {"regional_cases": 6, "surface_checks": 9}),
+    "pose": ("check_pose.py", {"pose_diagnostics": 7, "posed_fits": 9, "pose_correctives": 4, "pose_guards": 7}),
+    "controls": ("check_application.py", {"group_edits": 20, "reset": 6, "blockers": 9, "history": 2}),
     "fit": ("check_fit_contracts.py", {"prepared_fit": 2304, "fit_lifecycle": 625, "saved_rows": 18}),
     "geometry": ("check_geometry_tools.py", {"split_join": 8, "armature_merge": 32, "surface": 6, "collapsed_proxy": 3}),
+    "avatar": ("check_avatar_tools.py", {
+        "fit_slider": 1, "seam_and_custom_selection": 1, "reduction_modes": 5, "protected_vertices": 1,
+        "shared_budget": 1, "reduction_collections": 1, "avatar_pose_cases": 1, "avatar_materials_cases": 1,
+        "avatar_atlas_cases": 1, "avatar_mesh_cases": 1, "avatar_bones_cases": 1, "avatar_face_cases": 1,
+        "avatar_repair_cases": 1, "avatar_import_cases": 1, "avatar_archive_cases": 1,
+    }),
 }
 HOST = {
     "updater": ("check_update_attempts.py", "PASS: 12,870 schedules of 13 events."),
     "release": ("_check_release_contracts.py", "PASS: 512 regression reports, 24 archive-note cases, 72 restart handoffs"),
 }
-MODELS = {"preview-model": "FitLifecycle", "update-model": "UpdateOwnership", "restart-model": "RestartHandoff"}
+MODELS = {
+    "preview-model": "FitLifecycle",
+    "fit-model": "FitPolicy",
+    "controls-model": "ControlLifecycle",
+    "pose-model": "PoseLifecycle",
+    "mesh-model": "MeshLifecycle",
+    "rig-model": "RigLifecycle",
+    "avatar-model": "AvatarLifecycle",
+    "session-model": "CommandSession",
+    "backend-model": "BackendLifecycle",
+    "release-model": "ReleaseGate",
+    "update-model": "UpdateOwnership",
+    "restart-model": "RestartHandoff",
+}
 PROOFS = {
-    "Application": ("partition_preserves_faces", "remove_group_row", "archive_bound"),
+    "Clearance": (
+        "triangle_lower_bound", "correction_noop", "correction_safe", "correction_minimal", "correction_idempotent",
+        "corridor_infeasible", "axis_pruning", "recenter_distance",
+    ),
+    "Application": ("partition_preserves_faces", "remove_group_row", "remaining_rejections", "archive_bound"),
+    "Decimation": ("share_bounds", "exact_budget", "reserved_budget", "account", "accepted_bound"),
     "ProxyTransfer": ("aligned_transfer", "neighbor_bias"),
     "Fitting": (
         "normalized_bounds", "normalized_constant", "follow_bounds", "mix_bounds", "smoothing_stable",
@@ -41,7 +68,13 @@ PROOFS = {
         "world_alignment", "displacement_transform", "nearest_order",
     ),
 }
-CHECKS = (*MODELS, "lean", "properties", *NATIVE, *HOST, "host", "installation", "quality", "blender-suites")
+MEASUREMENTS = {
+    "quality": ("check_fit_quality.py", "@@ECF_QUALITY@@ ", 1),
+    "decimation": ("check_decimation.py", "@@ECF_DECIMATION@@ ", 3),
+    "clearance": ("check_clearance.py", "@@ECF_CLEARANCE@@ ", 6),
+    "trials": ("check_refinement.py", "@@ECF_TRIALS@@ ", 4),
+}
+CHECKS = (*MODELS, "lean", "properties", *NATIVE, *HOST, "host", "installation", *MEASUREMENTS, "blender-suites")
 TOOLS = ROOT / ".venv" / "verification"
 TLC_SHA256 = "b6cd3c359d6b9f5ee8af6699fb8e0e87606cbbff644954fbe79fd8f4b68da6f7"
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -63,6 +96,12 @@ def run_process(command: list[str], scratch: Path, logs: Path, name: str, *, env
     return output
 
 
+@cache
+def _legacy_blender(blender):
+    version = subprocess.check_output([str(blender), "--version"], text=True, errors="replace", timeout=30, creationflags=CREATE_NO_WINDOW)
+    return version.startswith("Blender 3.")
+
+
 def run_blender(blender: Path, script: str, scratch: Path, logs: Path, *, native_dir: Path | None = None) -> str:
     profile = scratch / Path(script).stem
     profile.mkdir()
@@ -77,7 +116,7 @@ def run_blender(blender: Path, script: str, scratch: Path, logs: Path, *, native
         "--background",
         "--factory-startup",
         "--disable-autoexec",
-        "--offline-mode",
+        *([] if _legacy_blender(blender) else ["--offline-mode"]),
         "--threads",
         "2",
         "--python-exit-code",
@@ -104,6 +143,12 @@ def _receipt(output, marker):
 
 
 def _model(name, scratch, logs):
+    directory = ROOT / "tests" / "tla"
+    for suffix in (".tla", ".cfg"):
+        files = {path.stem for path in directory.glob("*" + suffix)}
+        unmatched = files.symmetric_difference(MODELS.values())
+        if unmatched:
+            raise ValueError(f"Model registry and {suffix} files disagree: {sorted(unmatched)}")
     jar = Path(os.environ.get("TLA2TOOLS_JAR", TOOLS / "tla2tools.jar")).resolve()
     if sha256(jar.read_bytes()).hexdigest() != TLC_SHA256:
         raise ValueError("Expected the official TLA+ tools v1.8.0 JAR. See TLA2TOOLS_JAR in the verification skill.")
@@ -111,7 +156,7 @@ def _model(name, scratch, logs):
     work = scratch / module
     work.mkdir()
     for suffix in (".tla", ".cfg"):
-        shutil.copyfile(ROOT / "tests" / "tla" / (module + suffix), work / (module + suffix))
+        shutil.copyfile(directory / (module + suffix), work / (module + suffix))
     command = ["java", "-Xmx512m", "-XX:+UseParallelGC", "-cp", str(jar), "tlc2.TLC", "-workers", "1", "-config", module + ".cfg", module + ".tla"]
     output = run_process(command, work, logs, name)
     stats = re.search(r"([\d,]+) distinct states found, 0 states left on queue", output)
@@ -143,39 +188,78 @@ def _lean(scratch, logs):
 def _properties(directory, scratch, logs):
     command = [sys.executable, "-B", str(ROOT / "tools" / "check_fit_properties.py"), str(directory)]
     counts = _receipt(run_process(command, scratch, logs, "properties"), "@@ECF_PROPERTIES@@ ")
-    if counts.keys() != {"falloff", "smoothing", "neighbors", "preview", "releases"} or not all(type(n) is int and n > 0 for n in counts.values()):
+    if counts.keys() != {"falloff", "smoothing", "neighbors", "preview", "releases", "contacts"} or not all(type(n) is int and n > 0 for n in counts.values()):
         raise RuntimeError(f"Incomplete generated cases: {counts!r}")
     return f"GENERATED · {sum(counts.values()):,} cases: " + ", ".join(f"{n} {k}" for k, n in counts.items())
 
 
-def run_native(name: str, blender: Path, scratch: Path, logs: Path) -> str:
+def run_native(name: str, blender: Path, scratch: Path, logs: Path, native_dir: Path | None) -> str:
     script, expected = NATIVE[name]
-    counts = _receipt(run_blender(blender, script, scratch, logs), "@@ECF_CONTRACTS@@ ")
+    output = run_blender(blender, script, scratch, logs, native_dir=native_dir if name == "regions" else None)
+    counts = _receipt(output, "@@ECF_CONTRACTS@@ ")
     if counts != expected:
         raise RuntimeError(f"Unexpected {name} contract counts: {counts!r}")
     return "BOUNDED · " + ", ".join(f"{n:,} {key.replace('_', ' ')}" for key, n in counts.items())
 
 
-def _quality(blender, scratch, logs, row):
-    output = run_blender(blender, "check_fit_quality.py", scratch, logs)
-    payload = _receipt(output, "@@ECF_QUALITY@@ ")
-    metrics = payload.get("metrics")
-    if not isinstance(metrics, list) or not payload.get("scope") or payload.get("cases") != 1:
-        raise ValueError("Missing garment measurements.")
-    expected = {
-        "max_penetration_depth", "max_clearance_error", "max_edge_distortion", "inverted_or_collapsed_triangles",
-        "absolute_area_change", "max_seam_separation", "median_fit_runtime", "peak_traced_fit_memory",
+def _metric_limits(name):
+    if name == "decimation":
+        return {f"{shape}_{mode}_{metric}": limit for shape in ("fold", "dimple", "broad")
+                for mode in ("uniform", "motion") for metric, limit in (("rms", 0.1 if mode == "motion" else None), ("triangles", 300))}
+    if name == "trials":
+        limits = {"training_including_simulations": None}
+        for method in ("geometric", "spring", "learned_spring"):
+            limits[method + "_max_gap_shortfall"] = 0.001
+            for metric in ("worst_panel_equilibrium_rms", "max_edge_distortion", "median_runtime"):
+                limits[f"{method}_{metric}"] = None
+        return limits
+    if name == "clearance":
+        limits = {}
+        for case in ("panel_67", "panel_100", "bump"):
+            for solver in ("classic", "constrained"):
+                prefix = f"{case}_{solver}_"
+                baseline = solver == "classic" and case != "panel_100"
+                limits[prefix + "inside_area"] = limits[prefix + "max_depth"] = None if baseline else 0
+                limits[prefix + "minimum_gap"] = None
+                if solver == "constrained":
+                    limits[prefix + "gap_shortfall"] = 0
+                limits[prefix + "max_position_error"] = limits[prefix + "max_edge_distortion"] = 0.01
+                for error in (("area_error", "depth_error") if baseline else ("gap_error",)):
+                    limits[prefix + error] = 0.01
+        return limits
+    return {
+        "max_penetration_depth": 0, "max_clearance_error": 0.5, "max_edge_distortion": 20, "inverted_or_collapsed_triangles": 0,
+        "absolute_area_change": 5, "max_seam_separation": 0.01, "median_fit_runtime": None, "peak_traced_fit_memory": None,
     }
+
+
+def _measure(name, blender, scratch, logs, row, native_dir):
+    script, marker, cases = MEASUREMENTS[name]
+    output = run_blender(blender, script, scratch, logs, native_dir=native_dir if name == "clearance" else None)
+    payload = _receipt(output, marker)
+    metrics = payload.get("metrics")
+    if not isinstance(metrics, list) or not payload.get("scope") or payload.get("cases") != cases:
+        raise ValueError("Missing garment measurements.")
+    expected = _metric_limits(name)
     for item in metrics:
         key, value, limit = item["name"], item["value"], item["limit"]
         if key not in expected or not math.isfinite(value) or value < 0:
             raise ValueError(f"Invalid measurement: {item!r}")
-        expected.remove(key)
-        if key not in ("median_fit_runtime", "peak_traced_fit_memory") and (limit is None or not math.isfinite(limit) or value > limit):
+        if expected.pop(key) != limit or (limit is not None and value > limit):
             raise ValueError(f"Outside fit limits: {item!r}")
     if expected:
         raise ValueError(f"Missing measurements: {sorted(expected)}")
     row.metrics = metrics
+    if name == "decimation":
+        values = {item["name"]: item["value"] for item in metrics}
+        for shape, ratio in (("fold", 0.5), ("dimple", 0.5), ("broad", 0.95)):
+            uniform, motion = (values[f"{shape}_{mode}_triangles"] for mode in ("uniform", "motion"))
+            # A single interior collapse removes two triangles.
+            if min(uniform, motion) < 298 or abs(uniform - motion) > 1:
+                raise ValueError(f"{shape}: unmatched triangle budgets ({uniform} uniform, {motion} motion)")
+            baseline, weighted = (values[f"{shape}_{mode}_rms"] for mode in ("uniform", "motion"))
+            if weighted > ratio * baseline:
+                raise ValueError(f"{shape}: motion RMS {weighted:g} mm exceeds {ratio:g} × uniform RMS {baseline:g} mm")
     return "MEASURED · " + payload["scope"]
 
 
@@ -268,11 +352,11 @@ def _check(name, args, scratch, logs, row):
     if args.blender is None:
         raise RuntimeError("Blender not found. Pass --blender with the path to an existing executable.")
     if name in NATIVE:
-        return run_native(name, args.blender, scratch, logs)
+        return run_native(name, args.blender, scratch, logs, args.native_dir)
     if name == "installation":
         return _installation(args, scratch, logs, row)
-    if name == "quality":
-        return _quality(args.blender, scratch, logs, row)
+    if name in MEASUREMENTS:
+        return _measure(name, args.blender, scratch, logs, row, args.native_dir)
     return run_suites(args.blender, scratch, logs, row, args.native_dir)
 
 
@@ -305,11 +389,14 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--blender", type=Path, help="Existing Blender executable. Defaults to BLENDER_PATH or blender on PATH.")
     parser.add_argument("--check", action="append", choices=CHECKS, help="Select one or more check groups. Default: all.")
+    parser.add_argument("--models", action="store_true", help="Run all TLA+ models plus any explicitly selected checks.")
     parser.add_argument("--native-dir", type=Path, help="Trusted build_native.py output for Rust checks and offline Blender suites.")
     parser.add_argument("--archive", type=Path, help="Trusted add-on ZIP to test instead of building a temporary host ZIP.")
     parser.add_argument("--functional-report", type=Path, help="Validate a tests/run_all.py JSON receipt instead of rerunning source suites.")
     parser.add_argument("--log-dir", type=Path, help="New directory for HTML, JSON and logs. Full runs default to artifacts/verification/<UTC time>.")
     args = parser.parse_args()
+    if args.models:
+        args.check = [*MODELS, *(args.check or [])]
     if args.native_dir is None and (not args.check or {"properties", "installation"}.intersection(args.check)):
         args.native_dir = ROOT / "dist" / "native"
     fallback = os.environ.get("BLENDER_PATH") or shutil.which("blender")

@@ -32,6 +32,20 @@ theorem remove_group_row {α : Type} (rows : List α) (index j : Nat) :
       | succ j =>
         by_cases h : j < index <;> simp [List.eraseIdx, ih, h]
 
+-- A control is identified by its group, row and field, not just its name.
+-- Successful requests remove just their own controls, even in a batch.
+def correct {α : Type} [DecidableEq α] (blocked : List α) : List α → List α
+  | [] => blocked
+  | key :: rest => correct (blocked.filter (· != key)) rest
+
+theorem remaining_rejections {α : Type} [DecidableEq α] (blocked edits : List α) (key : α) :
+    key ∈ correct blocked edits ↔ key ∈ blocked ∧ key ∉ edits := by
+  induction edits generalizing blocked with
+  | nil => simp [correct]
+  | cons first rest ih =>
+    simp only [correct, ih, List.mem_filter, bne_iff_ne, List.mem_cons]
+    simp [and_assoc]
+
 -- _stage_verified_archive checks the remaining byte budget before each write.
 -- This is a size check, not a proof about SHA-256, files or installation.
 def withinBudget : Nat → List Nat → Bool

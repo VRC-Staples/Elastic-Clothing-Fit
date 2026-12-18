@@ -10,28 +10,12 @@ from bpy.props import (
 )
 from bpy.types import AddonPreferences, PropertyGroup
 
-from . import state
+from .preview import _on_preview_prop_update, _on_smooth_mod_update
 from .state import _mesh_poll, _armature_poll
 
 
 def _on_exclusive_mode_toggle(self, context):
     self.fit_mode = "EXCLUSIVE" if self.use_exclusive_mode else "FULL"
-
-
-def _on_preview_prop_update(self, context):
-    state.call_handler("preview_prop_update", self, context)
-
-
-def _on_smooth_mod_update(self, context):
-    state.call_handler("smooth_mod_update", self, context)
-
-
-def _on_offset_group_influence_update(self, context):
-    state.call_handler("offset_group_influence_update", self, context)
-
-
-def _on_offset_group_name_update(self, context):
-    state.call_handler("offset_group_name_update", self, context)
 
 
 def _on_show_merge_armatures(self, context):
@@ -142,7 +126,7 @@ class EFitExclusiveGroup(PropertyGroup):
         min=0,
         max=1000,
         subtype="PERCENTAGE",
-        update=_on_offset_group_influence_update,
+        update=_on_preview_prop_update,
     )
 
 
@@ -154,7 +138,7 @@ class EFitOffsetGroup(PropertyGroup):
         description="Vertex group to adjust the offset for",
         default="",
         search=_group_name_search,
-        update=_on_offset_group_name_update,
+        update=_on_preview_prop_update,
     )
     influence: IntProperty(
         name="Influence",
@@ -163,7 +147,18 @@ class EFitOffsetGroup(PropertyGroup):
         min=0,
         max=1000,
         subtype="PERCENTAGE",
-        update=_on_offset_group_influence_update,
+        update=_on_preview_prop_update,
+    )
+
+
+class EFitDetailGroup(PropertyGroup):
+    group_name: StringProperty(
+        name="Rigid Detail", description="Select one whole accessory, including its loose parts",
+        search=_group_name_search,
+    )
+    detail_gap: FloatProperty(
+        name="Detail Gap", description="Target distance from the body at detail vertices, even at zero Fit Amount",
+        default=0.0005, min=0.0, precision=5, subtype="DISTANCE", update=_on_preview_prop_update,
     )
 
 
@@ -310,6 +305,38 @@ class EFitProperties(PropertyGroup):
         description="The clothing mesh to be fitted",
     )
 
+    fit_solver: EnumProperty(
+        name="Solver",
+        items=[
+            ("CLASSIC", "Classic", "Use the original elastic fit"),
+            ("CONSTRAINED", "Constrained", "Check body clearance after smoothing. Use a closed body in the fitting pose"),
+        ],
+        default="CLASSIC",
+    )
+    minimum_clearance: FloatProperty(
+        name="Minimum Gap", description="Minimum distance from the body in world units, even at zero Fit Amount",
+        default=0.001, min=0.000001, precision=5, subtype="DISTANCE", update=_on_preview_prop_update,
+    )
+    clearance_group: StringProperty(
+        name="Gap Group", description="Use a separate gap for this region. Triangles across the boundary use the larger gap",
+        search=_group_name_search,
+    )
+    region_clearance: FloatProperty(
+        name="Region Gap", default=0.003, min=0.000001, precision=5, subtype="DISTANCE", update=_on_preview_prop_update,
+    )
+    rigid_group: StringProperty(
+        name="Rigid Group", description="Move this attachment as one piece without rotating or stretching it",
+        search=_group_name_search,
+    )
+    seam_group: StringProperty(
+        name="Seam Pairs", description="Keep paired vertices together. Include both copies of each coincident vertex",
+        search=_group_name_search,
+    )
+    repair_strain: FloatProperty(
+        name="Max Edge Change", description="Reject repairs that change any triangle edge by more than this percentage of its length before repair",
+        default=20, min=0, max=100, subtype="PERCENTAGE", update=_on_preview_prop_update,
+    )
+
     fit_mode: EnumProperty(
         name="Fit Mode",
         description="Choose whether to fit the whole clothing or only specific parts",
@@ -419,6 +446,8 @@ class EFitProperties(PropertyGroup):
         max=50,
         update=_on_smooth_mod_update,
     )
+
+    detail_groups: CollectionProperty(name="Rigid Details", type=EFitDetailGroup)
 
     preserve_group: StringProperty(
         name="Preserve Group",
@@ -545,6 +574,7 @@ class EFitProperties(PropertyGroup):
         name="Tune Per Group",
         description="Set different proximity falloff settings for individual vertex groups",
         default=False,
+        update=_on_preview_prop_update,
     )
     proximity_groups: CollectionProperty(
         name="Proximity Groups",

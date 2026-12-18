@@ -28,7 +28,7 @@ For developer documentation, see the [Wiki](../../wiki).
 - **Preserve Group.** Exclude vertex groups from fitting (e.g. waistbands, collars) with smooth blending at the border.
 - **Proximity Falloff.** Scale the fit effect by how close each clothing vertex is to the body. Vertices far from the body receive less (or no) displacement. Supports per-vertex-group overrides with independent Mode, Start, End, and Curve settings per group.
 - **Crease smoothing.** Automatically softens sharp pinches in tight areas (like between legs) while leaving smooth regions untouched.
-- **Live smoothing.** Preview shape correction and extra smoothing as modifiers. **Apply** bakes them into the mesh.
+- **Live smoothing.** Classic shows smoothing modifiers in Preview and bakes them on Apply. Constrained smooths a temporary copy before it corrects the gap.
 - **Offset fine-tuning.** Per-vertex-group offset overrides (0-1000%) for precise local control of the body gap.
 - **Hull Fit.** Optional convex-hull proxy of the body fills concave regions (crotch, inner thigh, armpits) so clothing conforms to the body center instead of being pulled toward individual limbs.
 - **Preserve-follow performance.** Live adjustments reuse the neighbor lookup for the current Preview. A change to the effective neighbor count or search backend rebuilds the lookup. The add-on tries Rust first, then `pykdtree`, then Blender's KDTree.
@@ -65,7 +65,7 @@ Tab switching is disabled while a preview is active.
 ### Fitting Clothing
 
 1. Select the **Body** and **Clothing** meshes in the panel
-2. Click **Fit Clothing**. The fit runs and enters **Preview Mode**
+2. Click **Fit Clothing** to start **Preview Mode**. The garment name replaces the mesh pickers. Cancel to change either mesh or the solver.
 3. In Preview Mode, adjust the live controls in **Fit Settings**, **Shape Preservation**, **Preserve Group**, and **Advanced Settings**:
    - **Fit Amount.** How far clothing moves toward the body (0 = none, 1 = full snap)
    - **Offset.** Gap between fitted clothing and body surface
@@ -78,6 +78,19 @@ Tab switching is disabled while a preview is active.
 
 > **Note:** To change **Proxy Resolution**, **Preserve UVs**, **Hull Fit**, or the selected groups, end the Preview and fit again.
 
+### Check and correct clipping
+
+**Classic** remains the default. Select **Constrained** before Fit Clothing to correct body clipping after smoothing. Use a single-user garment and a closed body with outward normals. Put both meshes in their fitting pose. Do not use intersecting body shells.
+
+- **Minimum Gap** sets a world-space floor, even at zero Fit Amount. **Offset** still sets the wrap target.
+- **Gap Group** assigns a different minimum to one vertex group. Boundary triangles use the larger minimum.
+- **Seam Pairs** keeps split seams together. Select both coincident vertices of each pair in one group. Preserve-follow travels along edges and these stitches, not across nearby disconnected layers.
+- **Rigid Group** moves one attachment by translation. **Max Edge Change** limits the combined effect of seam alignment, rigid motion and gap repair relative to the smoothed garment in its current pose.
+
+Preview uses the body at the start of Fit. On rigged clothing, ECF corrects the posed mesh and checks that the rig can reproduce the change. If a seam opens in that pose, match the weights on both sides. Apply checks the evaluated triangles again. If a repair fails, adjust the gap or cancel and change the starting fit. The test can reject close triangles conservatively. It does not check cloth against itself, other garments or motion between poses.
+
+Outside Preview, **Check Pose** reports body contact, insufficient gaps and missing deform weights in the current pose. **Create Corrective Copy** adds a relative shape key to a duplicate. It uses the global minimum gap, not group rules. Only Armature modifiers can be active on the clothing. Set the new key to zero to see the original shape. Do not clear existing keys for this operation.
+
 ### Restore or cancel a fit
 
 **Cancel** returns the clothing to its coordinates at the start of that Preview. If you fit a garment again after Apply, Cancel restores the previously applied shape, not the shape from before the first Fit.
@@ -86,7 +99,11 @@ After Apply, use **Remove Fit** in Object Mode to restore the saved original coo
 
 **Remove Fit** leaves all modifiers in place. If you saved during Preview, inspect the smoothing modifiers after reopening the file. **Replace Previous** removes only smoothing modifiers with a matching Elastic Fit name and type when a new Preview starts. Other non-armature modifiers block Fit, even if their names start with `EFit_`. Review them before using **Clear Blockers**, which deletes them and all shape keys.
 
-If you renamed a Preview smoothing modifier, restore its original name before applying or canceling. A new modifier with the same name does not count as the original. If you cannot restore the original modifier or mesh order, undo back to before Fit. If another object owns a Saved fit on the same mesh, make the clothing mesh single-user or unlink the shared copy before fitting.
+If you renamed a Preview smoothing modifier, restore its original name before applying or canceling. A new modifier with the same name does not count as the original. If you cannot restore the original modifier or mesh order, undo back to before Fit.
+
+Use local, single-user clothing. If you create a linked duplicate during Preview, cancel before you make the clothing mesh single-user. Fit, live changes, Apply and Clear Blockers refuse shared clothing. Cancel restores the original coordinates on the shared mesh.
+
+Fit uses the current pose of the clothing and body. Use fixed bone weights and single-segment deform bones. Disable bone envelopes and envelope multiplication. Exclusive smoothing keeps unselected vertices in place.
 
 ### Fit Mode
 
@@ -111,6 +128,25 @@ EVGF is useful when you want to fit specific panels or regions of a garment with
 5. Add as many groups as needed; only vertices in those groups will be moved
 
 Vertices outside the listed groups are completely frozen and are never touched by the fit.
+
+### Keep bows and other small details in shape
+
+Use **Classic** with **Exclusive Vertex Group Mode** off. Each rigid detail follows the nearest fitted fabric vertex.
+It can turn and move away from the body without flattening. This option is off until you add a detail.
+
+1. In Edit Mode, select one whole bow on the clothing. Include its knot, loops and tails. Leave the strap out.
+2. Assign the selection to a new vertex group. Use a separate group for each bow. Any positive weight includes the vertex.
+3. In Object Mode, open **Shape Preservation**. Click **Add Rigid Detail** and choose the group. Repeat for other accessories.
+4. Click **Fit Clothing**. Orbit around each attachment. If a bow clips, increase **Detail Gap** in small steps.
+5. If the bow floats, reduce its gap. To change the selection, cancel Preview first.
+
+Detail Gap targets the distance from the body at the selected vertices, even at zero Fit Amount.
+Keep the body and clothing in the same pose until you apply. If either mesh changes, restore it or cancel and fit again.
+It does not test whole faces, collisions with other clothing, or animated poses. Inspect those separately.
+Keep each detail separate from the Preserve Group and other details. Leave fitted fabric near each attachment.
+Offset Fine Tuning can move the supporting strap. It does not reshape the bow.
+Remove a detail row to return to normal fitting. The mesh keeps its vertex group.
+Constrained and Exclusive fits ignore these rows.
 
 ### Preserve Group
 
@@ -157,12 +193,74 @@ These options can be set before fitting or adjusted during preview, and are fina
 
 ### Tools Tab
 
-The **Tools** tab provides mesh and armature utilities independent of the fitting workflow:
+Finish or cancel Preview before you use the **Tools** tab. Save a copy of your Blender file before you edit an avatar.
 
 - **Armature Display.** Set the active armature's display style and **In Front** setting.
 - **Merge Armatures.** Pick the armature to keep under **Base** and the donor under **To Merge**. With **Merge Bones** off, the tool reparents the donor's child meshes without merging bones.
 - **Mesh Split** — separate a mesh object into multiple objects by loose parts, material, or vertex group
 - **Mesh Join** — join multiple mesh objects into a single object, with optional merge-by-distance
+
+#### Save a fit as a slider
+
+1. Fit the garment and click **Apply**.
+2. Select the fitted clothing in Object Mode.
+3. Choose **Tools → Saved Fit to Shape Key** and enter a name.
+4. Open **Object Data Properties → Shape Keys**. Set the new key to 0 for the original or 1 for the applied fit.
+
+The slider replaces **Remove Fit**. The mesh must be local, single-user and free of shape keys. Keep a copy without keys if you plan to fit again.
+
+#### Reduce triangles
+
+Select the meshes that share a triangle budget and choose **Reduce Triangles**. The budget includes protected meshes but excludes modifier results. Enter a target or choose a legacy preset: Good (70,000), Excellent (32,000) or Quest (5,000). These presets are not current platform limits.
+
+| Method | What happens to shape keys |
+| --- | --- |
+| Smart | Keeps keys and interpolates their offsets as edges collapse. Test the expressions after reduction. |
+| Safe | Skips meshes with any keys other than Basis. |
+| Half | Skips meshes with three or more keys besides Basis. Reduced copies lose their keys. |
+| Full | Removes keys from reduced copies. |
+| Custom | Skips named meshes and meshes with any listed key. Reduced copies lose their keys. Use comma-separated names. |
+
+**Protect motion** favors joints and localized changes in expressions. **Protect finger groups** locks points with weights in recognized finger groups. **Weld matching duplicates** merges coincident points only when their weights and retained offsets match.
+
+The target covers all selected meshes. If protected fingers prevent one mesh from shrinking, another mesh may lose more triangles. ECF keeps each copy in the original collections, selects it and hides its original in the current view layer and in renders. Other view layers keep the original visible where it was visible before. Undo restores the originals. If protection prevents reduction, raise the target or reduce protection. Convert a Saved fit to a key before reduction and choose Smart to keep it.
+
+#### Prepare an avatar
+
+**Import Avatar Model** accepts OBJ, glTF, GLB, VRM, PMX, PMD and Source reference SMD files. Keep textures and other referenced files in the model folder or its subfolders. Use **Import Avatar ZIP** for a bundle of these files. If it contains several models, enter the exact path, such as `outfit/body.obj`. ZIP imports pack the textures. Use **Import Avatar FBX** separately for FBX files.
+
+- VRM uses the glTF mesh and rig, not VRM runtime settings. MMD import reads rest bones, weights and vertex expressions. It approximates SDEF and QDEF with linear skinning and does not simulate physics.
+- Use a version 1 reference SMD, not an animation. ECF converts inches to meters and imports the skeleton, skin, normals, UVs and material slots. Assign the textures in Blender.
+- **Translate Avatar** opens a new scene with translated copies of the rig and its meshes, or of the selected unrigged meshes. Choose a category, or translate all names. The offline Japanese vocabulary leaves unknown words alone. Use **Name Map** for exact replacements, such as `{"髪飾り":"Hair Pin"}`. Bone names and their matching weight groups change together.
+- **Fix Model** creates a new scene from a static rig and its meshes at rest. Review the options for humanoid parenting, hips, weights, unused bones, shading and joining meshes. The copy excludes constraints and physics. Check the result in Pose Mode before export. The original scene remains available in Blender's scene selector.
+
+#### Edit bones and weights
+
+Select a rig or a bound mesh. Use a neutral, unanimated rig for hierarchy changes. Enter bone names separated by commas or select the bones in Pose Mode.
+
+- **Create Root Bone** groups siblings under a new nondeforming parent.
+- **Merge Weights to Parents** deletes the chosen bones and transfers weights to surviving parents. **Reduce Bone Chains** keeps each named start, removes a percentage along its chain and stops before a fork.
+- **Remove Zero-Weight Bones** checks the bound meshes and keeps weighted bones, their parents and referenced controls. **Remove Bone Constraints** affects **all** bones if the list is blank.
+- **Attach Mesh to Bone** binds an unparented accessory to one deforming bone. Position it in Object Mode first. Use a mesh without modifiers.
+
+#### Make expressions
+
+Select the face mesh in Object Mode. Keep the original keys and choose unused output names by renaming any existing `vrc.*` targets first.
+
+1. **Create Visemes** blends the A, OH and CH mouth shapes into 15 `vrc.v_*` lip-sync keys. Adjust **Intensity** to scale them.
+2. **Create Eye Tracking** can add movement, blinking or both. For movement, choose the head and two weighted eye bones on a neutral rig. The new `LeftEye` and `RightEye` bones take over deformation. For blinking, choose four lid shapes. Choose Basis for a neutral lid.
+3. **Test Eyes** adjusts gaze, iris height and lid values. **Reset Eye Test** restores the starting values. To move the pivots, reset the test and adjust the eye movement speed. A speed of 0 uses the weighted centers and 1 uses the original eye pivots.
+
+#### Export and cleanup
+
+- Static FBX imports keep your scene frame rate. Select the meshes and armature to export to a new FBX. The export keeps shape keys and omits animation, extra leaf bones and unapplied mesh modifiers. Relative texture links need files on disk. Enable **Embed Textures** for packed images such as an atlas. Give different embedded images distinct filenames, even across folders. For a library-relative image, pack it in the source library or use an absolute path before embedding.
+- Recalculate normals on closed meshes. Flip normals to reverse the selected meshes. Apply transforms to a static rig and its meshes or to all models. Resolve modifiers other than Armature first.
+- Start or stop a pose with **Reset Pose** off to keep the bone transforms. Reset also clears Bendy Bone adjustments. Save a pose to a key, then reset the pose before you raise the key. Otherwise the rig can apply the same deformation twice. Pose conversion does not support rig constraints, drivers or Armature stacks that use **Multi Modifier**.
+- Apply a pose as the rest pose on a local, single-user rig without animation or constraints. Each bound mesh needs one enabled Armature modifier first in the stack. ECF rejects unsupported bindings rather than discard expressions.
+- Make a relative shape key the Basis to change the neutral shape. Use the reverse key to return to the old shape.
+- Repair simple Principled materials on copies. Select **Keep** for Alpha to leave transparency unchanged. Combine equivalent materials or convert textures to new PNG files. PNG clips values outside 0 to 1. Undo does not delete exported files.
+- Create an atlas on the active mesh. Choose static Principled colors or direct base color textures with optional alpha from the same image. ECF packs a PNG and remaps the chosen faces on the first UV map. It keeps distinct shader settings in separate material slots. Bake complex shaders separately first.
+  If the estimated image buffers exceed 1 GiB, use smaller textures or atlas fewer materials at a time.
 
 ### Offset Fine Tuning
 
@@ -173,9 +271,9 @@ Available under **Advanced Settings**, this lets you override the body gap for s
 3. Select a vertex group from the clothing mesh
 4. Set the **Influence** slider (0-1000%):
    - **100%** - No change from the base offset (neutral)
-   - **0%** - Those vertices are pulled flush to the body surface
-   - **200%** - Those vertices are pushed twice as far as the base offset
-   - Values above 200% push vertices progressively further out, up to 10x the base offset at 1000%
+   - **0%** - Subtract the current offset at full group weight
+   - **200%** - Add the current offset at full group weight
+   - Lower weights scale the adjustment. Overlapping groups add their adjustments. Smoothing, Fit Amount and minimum clearance can change the final gap.
 5. Add as many groups as needed; click the minus button on an entry to remove it
 
 Influence sliders update during Preview. End the Preview before adding or removing entries or changing which vertex group an entry uses.
@@ -248,7 +346,7 @@ To switch channels, enable Developer Mode in Blender Preferences and toggle **Ni
 ## Requirements
 
 - Blender 3.2 or newer.
-- A clothing mesh without shape keys or blocking modifiers. If Blender shows a blocker warning, review it before using **Clear Blockers**. That command removes or applies mesh data.
+- A clothing mesh without shape keys or blocking modifiers. Save a separate copy first. **Clear Blockers** asks for confirmation in the panel, then deletes all clothing shape keys and blocking modifiers without applying them. **Cancel Fit** cannot restore them.
 
 ## Run offline verification
 

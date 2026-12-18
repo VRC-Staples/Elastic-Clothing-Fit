@@ -4,15 +4,31 @@
 
 These changes are in the development checkout. They are not part of the published v1.0.6 release.
 
+### Avatar tools
+
+- Import OBJ, glTF, GLB, VRM geometry, PMX, PMD and reference SMD models, including from ZIP archives. Static and failed FBX imports keep the scene frame rate. Embedded FBX export checks for conflicting texture filenames.
+- Translate avatar names offline or repair a static model in a new scene. Create roots, merge weights, shorten chains, remove unused bones or constraints, and attach an accessory to a bone.
+- Create 15 lip-sync keys, set up eye tracking and test or reset the gaze and lids.
+- Pose to Rest refuses bones too short for Blender to retain. Apply Transforms checks Bendy Bone adjustments and dependent shape key drivers.
+
 ### Fit and Preview
 
+- Classic remains the default. Constrained fitting checks body clearance after smoothing and again on Apply. It supports a regional gap, paired seams and a rigid attachment group.
+- Fit measures the posed clothing and body together. Exclusive smoothing leaves unselected vertices fixed. Use local, single-user clothing for Fit and Clear Blockers.
+- Offset group influence follows the current offset, including when Preview starts at zero. Check Pose and Constrained fitting now detect buried faces at shared triangle edges.
+- Constrained fitting now checks the posed garment. Max Edge Change includes seam and rigid-group adjustments. Follow Neighbors can reach fitted vertices behind the boundary. Classic refuses to apply rigid details if the body or clothing no longer matches Preview.
+- Check Pose accounts for Armature masks. Reset Pose clears Bendy Bone adjustments. Pose conversion and Apply Transforms reject unsupported setups before editing the avatar.
+- Reduce Triangles shares the budget across protected and editable meshes and keeps copies in their original collections. Atlas creation respects unused alpha and checks the image memory estimate. FBX export warns about missing texture sources before writing.
+- Check Pose reports possible clipping and missing deform weights. Create Corrective Copy adds a relative shape key on a duplicate instead of changing the original garment.
 - Renaming the clothing object keeps its Preview attached. Switching scenes or replacing the mesh does not transfer the Preview to another object. Loading a file or using Blender Undo or Redo retires the live session.
 - Fit prepares the result before showing a Preview. Failed fits clean up temporary proxy objects and meshes. A failed setup does not leave new Saved fit markers behind.
 - Apply bakes smoothing on a temporary copy before writing the result to the clothing. If a smoothing modifier is renamed, deleted, or replaced during Preview, Apply and Cancel refuse to modify it. Restore the original modifier or undo back to before Fit.
 - Apply refuses to restore UVs if the face-corner order changed. Apply and Cancel also refuse changed vertex order or topology rather than writing to the wrong rows.
 - Remove Fit leaves all modifiers intact. Replace Previous recognizes smoothing by name and type. Other non-armature modifiers block Fit even if their names start with `EFit_`.
 - Cancel restores the clothing to the start of the current Preview. After Apply, Remove Fit can restore the recorded original coordinates even after saving and reopening the file. It refuses reordered vertices, changed topology, and older Saved fits that lack vertex identities. Fit also refuses to overwrite another object's Saved fit on a shared mesh, even if that object is in another scene.
-- Proximity Falloff measures both distance modes in clothing-local units. Tests on closed bodies confirm that inside points receive full falloff weight and outside gaps retain their measured distance. Removing a configured Proximity override refreshes its former vertices. Editing membership within an unchanged vertex group can still leave cached weights stale.
+- Proximity Falloff measures both distance modes in clothing-local units. Inside points receive full falloff weight. Outside gaps retain their measured distance.
+- Tune Per Group now updates Preview immediately. After editing group weights in Edit Mode, return to Object Mode and adjust a fit slider. Preview reads the new offset and falloff weights. Start a new fit to change which vertices belong to a seam, rigid detail, Preserve Group or Exclusive selection.
+- If a live adjustment fails, Apply stays blocked until Preview updates successfully. You can still cancel the fit if the original mesh and smoothing modifiers are intact.
 
 ### Performance and compatibility
 

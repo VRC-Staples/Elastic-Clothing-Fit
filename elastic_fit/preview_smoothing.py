@@ -5,6 +5,7 @@ from uuid import uuid4
 
 import bpy
 
+from . import geometry
 from .state import EFIT_PREFIX
 
 _RESERVED_PREFIX = f"{EFIT_PREFIX}Preview_"
@@ -124,3 +125,21 @@ class PreviewSmoothing:
             owned, obsolete = self.stage(cloth, settings, rollback)
             self.finish(cloth, owned, obsolete)
             rollback.pop_all()
+
+
+def smooth_candidate(context, cloth, coordinates, preserve_name, settings):
+    # Bake on a scratch copy so a later modifier cannot distort a solved gap.
+    if not settings.smooth_iterations and not settings.post_laplacian:
+        return coordinates
+    with geometry.temporary_mesh(context, cloth, "Constrained", keep_modifiers=False) as staged:
+        staged.data.vertices.foreach_set("co", coordinates.ravel())
+        staged.data.update()
+        smoothing = PreviewSmoothing(preserve_name)
+        smoothing.sync(staged, settings)
+        with context.temp_override(object=staged, active_object=staged):
+            for modifier in smoothing.resolve(staged).values():
+                if bpy.ops.object.modifier_apply(modifier=modifier.name) != {"FINISHED"}:
+                    raise ValueError("Could not smooth the temporary garment.")
+        if any(face.area == 0 for face in staged.data.polygons):
+            raise ValueError("Smoothing collapsed a face. Reduce Elastic Strength or the number of smoothing iterations.")
+        return geometry.read_coordinates(staged.data)
