@@ -9,15 +9,19 @@
 
 Fit a clothing mesh to a body in Blender. Adjust the fit in Preview before you apply it.
 
-**Minimum Blender version: 3.2.** The current development checkout was verified locally on Blender 5.2.4. That run does not establish compatibility with every earlier version.
+This README covers the [nightly build from `dev`](https://github.com/VRC-Staples/Elastic-Clothing-Fit/releases/tag/nightly). For the stable version, use the [latest release](https://github.com/VRC-Staples/Elastic-Clothing-Fit/releases/latest). The nightly includes tools that v1.0.6 does not have.
 
 A **video tutorial** is available on the [Jinxxy product page](https://jinxxy.com/Staples3D/uvtcA).
 
-See the [patch notes](PATCH_NOTES.md) for unreleased changes and published version history. This README describes the development checkout. Some safeguards below are not in the v1.0.6 release.
+| What do you want to do? | Start here |
+| --- | --- |
+| Fit a garment for the first time | [Install the add-on](#installation), then [try Classic](#fitting-clothing). |
+| Keep bows or buttons from flattening | [Mark each rigid detail](#keep-bows-and-other-small-details-in-shape) in Classic. |
+| Fix clipping at a seam or joint | [Use Constrained or make a corrective copy](https://github.com/VRC-Staples/Elastic-Clothing-Fit/wiki/Constrained-Fit). |
+| Save a fit as a slider or prepare an avatar for export | [Follow the Tools walkthrough](https://github.com/VRC-Staples/Elastic-Clothing-Fit/wiki/Avatar-Tools). |
+| Find a change or trace it in the code | Read the [patch notes](PATCH_NOTES.md) or the [developer wiki](https://github.com/VRC-Staples/Elastic-Clothing-Fit/wiki). |
 
 See the [AI tooling policy](AIPOLICY.MD) for this project's use of AI tools.
-
-For developer documentation, see the [Wiki](../../wiki).
 
 ## Features
 
@@ -28,20 +32,21 @@ For developer documentation, see the [Wiki](../../wiki).
 - **Preserve Group.** Exclude vertex groups from fitting (e.g. waistbands, collars) with smooth blending at the border.
 - **Proximity Falloff.** Scale the fit effect by how close each clothing vertex is to the body. Vertices far from the body receive less (or no) displacement. Supports per-vertex-group overrides with independent Mode, Start, End, and Curve settings per group.
 - **Crease smoothing.** Automatically softens sharp pinches in tight areas (like between legs) while leaving smooth regions untouched.
-- **Live smoothing.** Classic shows smoothing modifiers in Preview and bakes them on Apply. Constrained smooths a temporary copy before it corrects the gap.
+- **Solver choice.** Classic is the default. Constrained checks the gap between the clothing and a closed body after smoothing and again on Apply.
+- **Live smoothing.** Classic uses live modifiers for a full fit without rigid details. Exclusive, rigid detail and Constrained fits smooth a temporary copy.
 - **Offset fine-tuning.** Per-vertex-group offset overrides (0-1000%) for precise local control of the body gap.
 - **Hull Fit.** Optional convex-hull proxy of the body fills concave regions (crotch, inner thigh, armpits) so clothing conforms to the body center instead of being pulled toward individual limbs.
 - **Preserve-follow performance.** Live adjustments reuse the neighbor lookup for the current Preview. A change to the effective neighbor count or search backend rebuilds the lookup. The add-on tries Rust first, then `pykdtree`, then Blender's KDTree.
 - **Safe restoration.** **Cancel** restores the coordinates from the start of the current Preview. **Remove Fit** restores a matching Saved fit after Apply, even after reopening the file. See [restore or cancel a fit](#restore-or-cancel-a-fit) for the limits.
 - **Reset Defaults.** One-click reset of all sliders to default values.
 - **Update checker.** The add-on checks for updates when Blender starts with a user interface. It verifies the release's SHA-256 checksum before offering **Restart and Install** and checks the staged copy again before installing. See [update the add-on](#update-the-add-on).
-- **Mesh and armature tools.** Utilities for splitting meshes (by loose parts, material, or vertex group), joining meshes, displaying armature settings, and merging armature hierarchies.
+- **Mesh and avatar tools.** Split or join meshes, merge armatures, repair a rig, create expressions, reduce triangles, pack textures or export an FBX.
 
 ## Installation
 
-Starting with the next release, Elastic Clothing Fit supports Windows x64 and Linux x64 only. It no longer supports macOS.
+The development build supports Windows x64 and Linux x64, not macOS. The add-on declares Blender 3.2 as its minimum. [CI tested this revision](https://github.com/VRC-Staples/Elastic-Clothing-Fit/actions/runs/50222218041) on Blender 3.6.23, 4.2.19, 5.1.0 and 5.2.5 on Linux.
 
-1. Download the `ElasticClothingFit-v<version>.zip` asset from [Releases](../../releases).
+1. Download the `ElasticClothingFit-v…zip` asset from [Nightly](https://github.com/VRC-Staples/Elastic-Clothing-Fit/releases/tag/nightly) or [Stable](https://github.com/VRC-Staples/Elastic-Clothing-Fit/releases/latest). Do not use GitHub’s source ZIP.
 2. In Blender, open **Edit > Preferences > Add-ons**.
 3. Use **Install from Disk** (called **Install** in older versions) and select the ZIP.
 4. Enable **.Staples. Elastic Clothing Fit** in the add-on list.
@@ -57,18 +62,18 @@ The release ZIP includes native Preserve-follow libraries for both platforms. Yo
 The panel has three tabs in the sidebar:
 
 - **Fit** - Fitting workflow (default). Includes a toggle for Exclusive Vertex Group mode.
-- **Tools** - Mesh and armature utilities
+- **Tools** - Mesh, armature and avatar utilities
 - **Update** - Update checker
 
 Tab switching is disabled while a preview is active.
 
 ### Fitting Clothing
 
-1. Select the **Body** and **Clothing** meshes in the panel
-2. Click **Fit Clothing** to start **Preview Mode**. The garment name replaces the mesh pickers. Cancel to change either mesh or the solver.
+1. Save a separate working copy. In Object Mode, choose two different visible meshes under **Body** and **Clothing**. Use local, single-user clothing. If you need its shape keys, do not use **Clear Blockers**. It deletes them.
+2. Leave **Classic** selected for your first fit. Click **Fit Clothing** to start **Preview Mode**. The garment name replaces the mesh pickers. Cancel to change either mesh or the solver.
 3. In Preview Mode, adjust the live controls in **Fit Settings**, **Shape Preservation**, **Preserve Group**, and **Advanced Settings**:
-   - **Fit Amount.** How far clothing moves toward the body (0 = none, 1 = full snap)
-   - **Offset.** Gap between fitted clothing and body surface
+   - **Fit Amount.** Scale the measured movement. Zero does not undo smoothing, group offsets or gap corrections.
+   - **Offset.** Set the wrap target, not a guaranteed final gap.
    - **Elastic Strength / Iterations.** Shape correction visible live in the viewport
    - **Laplacian Smooth.** Toggle and tune extra smoothing visible live in the viewport
    - **Displacement Smoothing.** Controls for crease softening (under Advanced Settings)
@@ -121,10 +126,7 @@ EVGF is useful when you want to fit specific panels or regions of a garment with
 1. Click the **Exclusive Vertex Group Mode** toggle in the Fit tab
 2. Click **Add Group** in the **Groups to Fit** list
 3. Select a vertex group from the clothing mesh
-4. Set the **Influence** slider for that group (0-1000%):
-   - **100%** - neutral, uses the base offset
-   - **0%** - pulls those vertices flush to the body
-   - **200%** - doubles the gap from the body
+4. Set **Influence** for each group. At full vertex weight, 0% subtracts the current offset, 100% leaves it unchanged and 200% adds it. This [adjustment](#offset-fine-tuning) does not set the final distance.
 5. Add as many groups as needed; only vertices in those groups will be moved
 
 Vertices outside the listed groups are completely frozen and are never touched by the fit.
@@ -182,7 +184,7 @@ Enable **Tune Per Group** to assign each vertex group its own independent proxim
 4. Add groups as needed. If a vertex belongs to more than one listed group, the last matching entry wins.
 5. Vertices outside the listed groups receive full proximity weight (1.0).
 
-Finish the Preview before changing the configured group list. If you edit vertex membership in Blender, fit again to refresh the cached weights.
+Finish Preview before changing the group list. After editing offset or falloff weights, return to Object Mode and adjust a fit slider. Start a new fit to change a Preserve Group, Exclusive selection, seam, gap region or rigid detail.
 
 ### Post-Fit Options
 
@@ -253,7 +255,8 @@ Select the face mesh in Object Mode. Keep the original keys and choose unused ou
 
 #### Export and cleanup
 
-- Static FBX imports keep your scene frame rate. Select the meshes and armature to export to a new FBX. The export keeps shape keys and omits animation, extra leaf bones and unapplied mesh modifiers. Relative texture links need files on disk. Enable **Embed Textures** for packed images such as an atlas. Give different embedded images distinct filenames, even across folders. For a library-relative image, pack it in the source library or use an absolute path before embedding.
+- In **Import FBX**, choose **Avatar** to skip animation and keep the scene frame rate. Choose **Animated Avatar** to import motion. The older importer can change the scene rate. ECF corrects fractional frame timing only on the actions it imports.
+- Select the meshes and armature, then choose **Export FBX**. Use a new filename. The export keeps shape keys and omits animation, extra leaf bones and unapplied mesh modifiers. Relative texture links need files on disk. Enable **Embed Textures** for packed images such as an atlas. Give different embedded images distinct filenames, even across folders. For a library-relative image, pack it in the source library or use an absolute path before embedding.
 - Recalculate normals on closed meshes. Flip normals to reverse the selected meshes. Apply transforms to a static rig and its meshes or to all models. Resolve modifiers other than Armature first.
 - Start or stop a pose with **Reset Pose** off to keep the bone transforms. Reset also clears Bendy Bone adjustments. Save a pose to a key, then reset the pose before you raise the key. Otherwise the rig can apply the same deformation twice. Pose conversion does not support rig constraints, drivers or Armature stacks that use **Multi Modifier**.
 - Apply a pose as the rest pose on a local, single-user rig without animation or constraints. Each bound mesh needs one enabled Armature modifier first in the stack. ECF rejects unsupported bindings rather than discard expressions.
@@ -285,7 +288,11 @@ Influence sliders update during Preview. End the Preview before adding or removi
 | Slider | Default | Description |
 |--------|---------|-------------|
 | Fit Amount | 0.67 | How far clothing moves toward the body |
-| Offset | 0.005 | Gap between clothing and body |
+| Offset | 0.005 | Wrap target before smoothing and corrections |
+| Detail Gap | 0.0005 | Target at the vertices of one Classic rigid detail |
+| Minimum Gap | 0.001 | World-space minimum for Constrained and the pose tools |
+| Region Gap | 0.003 | Minimum for the selected Gap Group in Constrained |
+| Max Edge Change | 20% | Limit on edge length changes during Constrained repair |
 | Proxy Resolution | 300,000 | Resolution of the internal fitting mesh |
 | Preserve UVs | On | Keep UVs unchanged after fitting |
 | Hull Fit | Off | Build a convex-hull proxy to fill concave body regions |
@@ -325,6 +332,9 @@ When a fit is active, the panel enters **Preview Mode**. The following controls 
 |---------|----------------|
 | Fit Amount | Yes |
 | Offset | Yes |
+| Detail Gap | Yes, for each Classic rigid detail |
+| Minimum Gap, Region Gap and Max Edge Change | Yes, in Constrained. Region Gap needs a Gap Group. |
+| Solver, seam pairs and rigid group selection | No (re-fit required) |
 | Elastic Strength | Yes |
 | Elastic Iterations | Yes |
 | Laplacian Smooth (toggle + sliders) | Yes |
@@ -358,7 +368,7 @@ python -B tools/check_project_contracts.py
 
 If Blender is not on `PATH` or in `BLENDER_PATH`, pass its executable path with `--blender`. Open the printed `index.html` path to inspect measurements, results and skips. The runner uses generated meshes. It installs a temporary test ZIP only in disposable Blender profiles.
 
-For the garment measurements alone, use `--check quality --log-dir artifacts/garment` with a new output folder. This needs only Python and Blender. See the [feature map](.agents/skills/elastic-clothing-fit/COVERAGE.md) for the limits of each check.
+For the garment measurements alone, use `--check quality --log-dir artifacts/garment` with a new output folder. This needs only Python and Blender. To run all 12 bounded TLA+ models, use `--models`. Use `--check lean` for the mathematical proofs. Neither replaces testing a garment in Blender. See the [command guide](https://github.com/VRC-Staples/Elastic-Clothing-Fit/wiki/Dev-CLI) and the [feature map](.agents/skills/elastic-clothing-fit/COVERAGE.md).
 
 ## License
 
