@@ -1,3 +1,4 @@
+from hashlib import sha256
 import json
 from pathlib import Path
 import subprocess
@@ -43,7 +44,7 @@ def runner(monkeypatch, tmp_path, capsys):
             script = Path(command[command.index("--python") + 1]).name
             if "--skip" in command:
                 return subprocess.CompletedProcess(command, 0, "[SKIP] Fit Pipeline did not pass\n", "")
-            outcome = outcomes.get(script, (0, healthy_output))
+            outcome = outcomes.get(script, (0, healthy_output + f"@@ECF_COMPLETE@@ {script}\n"))
             if isinstance(outcome, Exception):
                 raise outcome
             return subprocess.CompletedProcess(command, outcome[0], outcome[1], "")
@@ -63,10 +64,15 @@ def runner(monkeypatch, tmp_path, capsys):
     [
         (1, "[PASS] before abnormal exit\n"),
         (0, ""),
+        (0, "[PASS] setup only\n"),
+        (0, "[PASS] setup\n@@ECF_COMPLETE@@ suite_mesh_tools.py\n"),
+        (0, "[PASS] setup\n@@ECF_COMPLETE@@ suite_ux_tabs.py\n[PASS] after checkpoint\n"),
+        (0, "[PASS] setup\n@@ECF_COMPLETE@@ suite_ux_tabs.py\n@@ECF_COMPLETE@@ suite_ux_tabs.py\n"),
         subprocess.TimeoutExpired("test-blender", 300, output=b"[PASS] before timeout\n"),
         OSError("executable could not start"),
     ],
-    ids=["nonzero-after-pass", "empty-success", "timeout-after-pass", "could-not-start"],
+    ids=["nonzero-after-pass", "empty-success", "early-zero", "wrong-checkpoint", "premature-checkpoint",
+         "duplicate-checkpoint", "timeout-after-pass", "could-not-start"],
 )
 def test_incomplete_suite_fails_despite_other_suites_exceeding_minimum(runner, outcome):
     code, payload, text, _calls = runner({"suite_ux_tabs.py": outcome})
@@ -94,14 +100,16 @@ def test_supplied_archive_reaches_install_without_rebuilding(runner, monkeypatch
 
     def install(_blender, path, *, env):
         assert Path(env["BLENDER_USER_CONFIG"]).is_dir()
-        installed.append(path)
+        archive.write_bytes(b"another build replaced the caller's path")
+        installed.append(path.read_bytes())
         return 0
 
     monkeypatch.setattr(run_all.deploy, "_run_install", install)
     code, payload, _text, _calls = runner(extra_args=["--zip", str(archive)])
     assert code == 0
     assert payload["setup"]["returncode"] == 0
-    assert installed == [archive]
+    assert installed == [b"archive selected by the caller"]
+    assert payload["archive_sha256"] == sha256(installed[0]).hexdigest()
 
 
 def test_installed_receipt_cannot_be_reused_for_different_bytes_or_blender(runner, tmp_path, monkeypatch):
@@ -119,6 +127,14 @@ def test_installed_receipt_cannot_be_reused_for_different_bytes_or_blender(runne
     assert len(row.notes) == len(payload["suites"])
     with pytest.raises(ValueError, match="Blender version"):
         checks._packaged_report(report, row, archive, (4, 2, 0))
+    report.write_text(json.dumps(payload | {"platform": "linux" if sys.platform == "win32" else "win32"}))
+    with pytest.raises(ValueError, match="platform"):
+        checks._packaged_report(report, row, archive, (4, 1, 1))
+    for change in ({"suite_sha256": "0" * 64}, {"programmatic": False}):
+        report.write_text(json.dumps(payload | change))
+        with pytest.raises(ValueError, match="programmatic"):
+            checks._packaged_report(report, row, archive, (4, 1, 1))
+    report.write_text(json.dumps(payload))
     archive.write_bytes(b"rebuilt with same name")
     with pytest.raises(ValueError, match="archive"):
         checks._packaged_report(report, row, archive, (4, 1, 1))
@@ -140,7 +156,7 @@ def test_failed_install_fails_and_records_suites_that_did_not_run(runner, monkey
     assert code == 1
     assert not calls
     assert payload["total_failed"] == 0
-    assert all(suite["skipped"] and suite["skip_reason"] for suite in payload["suites"])
+    assert all(suite["skipped"] and suite["skip_reasons"] for suite in payload["suites"])
     assert payload["setup"]["returncode"] == 1
     assert "ALL SUITES PASSED" not in text
 
@@ -161,7 +177,7 @@ def test_abnormal_fit_execution_prevents_dependent_suite(runner):
     code, payload, _text, _calls = runner({"suite_fit_pipeline.py": (1, "[PASS] before exit\n")})
     assert code == 1
     proximity = next(s for s in payload["suites"] if s["name"] == "Proximity")
-    assert proximity["skipped"] and proximity["skip_reason"]
+    assert proximity["skipped"] and proximity["skip_reasons"]
     assert proximity["passed"] == 0
 
 
@@ -174,19 +190,20 @@ def test_complete_success_remains_accepted_by_independent_verifier(runner):
     assert verify_payload(payload, expected_suites=7, min_checks=240, required_suite_names=DEFAULT_REQUIRED_SUITES) == []
 
 
-@pytest.mark.parametrize(("reason", "expected_code"), [("fixture unavailable", 0), ("", 1)])
-def test_partial_skip_needs_a_reason_on_the_first_skip_marker(runner, reason, expected_code):
-    output = f"[PASS] completed check\n  [SKIP] {reason}\n[SKIP] later reason\n"
+@pytest.mark.parametrize(("first", "last", "expected_code"), [("fixture unavailable", "optional", 0), ("", "optional", 1), ("optional", "", 1)])
+def test_partial_skip_needs_a_reason_on_every_skip_marker(runner, first, last, expected_code):
+    output = f"[PASS] completed check\n  [SKIP] {first}\n[SKIP] {last}\n@@ECF_COMPLETE@@ suite_ux_tabs.py\n"
     code, payload, _text, _calls = runner({"suite_ux_tabs.py": (0, output)})
     assert code == expected_code
     suite = payload["suites"][0]
     assert suite["passed"] == 1
     assert suite["skipped"] is True
-    assert suite["skip_reason"] == reason
+    assert suite["skip_reasons"] == [first, last]
+    assert bool(verify_payload(payload, expected_suites=7, min_checks=240, required_suite_names=DEFAULT_REQUIRED_SUITES)) == bool(expected_code)
 
 
 def test_failed_check_is_reported_in_json_and_fails_a_successful_exit(runner):
-    output = "[PASS] completed check\n  [FAIL] expected [PASS] but value differs  \n"
+    output = "[PASS] completed check\n  [FAIL] expected [PASS] but value differs  \n@@ECF_COMPLETE@@ suite_ux_tabs.py\n"
     code, payload, _text, _calls = runner({"suite_ux_tabs.py": (0, output)})
     assert code == 1
     suite = payload["suites"][0]
@@ -204,7 +221,8 @@ def test_real_child_that_prints_pass_then_exits_one_fails_run(runner):
         if first:
             first = False
             return real_run([sys.executable, "-c", "print('[PASS] real child check');raise SystemExit(1)"], **kwargs)
-        return subprocess.CompletedProcess(command, 0, "[PASS] other completed check\n" * 40, "")
+        script = Path(command[command.index("--python") + 1]).name
+        return subprocess.CompletedProcess(command, 0, "[PASS] other completed check\n" * 40 + f"@@ECF_COMPLETE@@ {script}\n", "")
 
     code, payload, text, _calls = runner(transport=transport)
     assert code == 1

@@ -249,12 +249,14 @@ for m in list(bpy.data.meshes):
 
 print("\n=== STEP 5 COMPLETE ===")
 
-print("\n=== STEP 6: join with merge-by-distance collapses coincident vertices ===")
+print("\n=== STEP 6: join respects Merge Distance ===")
 
 mesh_a_data = bpy.data.meshes.new("ECF_Merge_AData")
 mesh_a_data.from_pydata([(0, 0, 0), (1, 0, 0), (0, 1, 0)], [], [(0, 1, 2)])
 mesh_b_data = bpy.data.meshes.new("ECF_Merge_BData")
-mesh_b_data.from_pydata([(0, 0, 0), (1, 0, 0), (0, -1, 0)], [], [(0, 1, 2)])
+# The three pairs are coincident, about 0.002 apart, and about 0.008 apart.
+# Only the first would merge at the default distance.
+mesh_b_data.from_pydata([(0, 0, 0), (1, 0, 1 / 512), (0, 1, 1 / 128)], [], [(0, 2, 1)])
 
 obj_a = bpy.data.objects.new("ECF_Merge_A", mesh_a_data)
 obj_b = bpy.data.objects.new("ECF_Merge_B", mesh_b_data)
@@ -269,14 +271,15 @@ bpy.context.view_layer.objects.active = obj_a
 
 p = bpy.context.scene.efit_props
 p.mesh_join_merge = True
-p.mesh_join_threshold = 0.001
+p.mesh_join_threshold = 0.004
 
 result = bpy.ops.efit.mesh_join()
 _assert_equal(result, {"FINISHED"}, "efit.mesh_join with merge returned FINISHED")
 
 joined = bpy.context.view_layer.objects.active
-vert_count = len(joined.data.vertices)
-_assert_equal(vert_count, 4, f"merge-by-distance collapsed 2 coincident vertices (expected 4, got {vert_count})")
+# Blender may keep either endpoint of a merged pair.
+columns = sorted((v.co.x, v.co.y) for v in joined.data.vertices)
+_assert_equal(columns, [(0, 0), (0, 1), (0, 1), (1, 0)], "only the exact and near pairs weld at Merge Distance 0.004")
 
 p.mesh_join_merge = False
 for o in list(bpy.context.scene.objects):
@@ -287,7 +290,7 @@ for m in list(bpy.data.meshes):
         bpy.data.meshes.remove(m)
 
 print("\n=== STEP 6 COMPLETE ===")
-print("\n=== ALL MESH TOOLS TESTS COMPLETE ===")
+print("@@ECF_COMPLETE@@ suite_mesh_tools.py")
 
 print(f"\n=== MESH TOOLS SUITE {'PASSED' if _failed == 0 else 'FAILED'} ({_failed} failure(s)) ===")
 sys.exit(0 if _failed == 0 else 1)

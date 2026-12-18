@@ -4,9 +4,11 @@
 #   0 — all assertions passed
 #   1 — one or more [FAIL] lines were printed
 
+from functools import partial
 from pathlib import Path
 import sys
 import tempfile
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 _blend_root = None
@@ -66,8 +68,44 @@ def _assert_all_in_range(mapping, lo, hi, label):
 
 
 import bpy
+from elastic_fit import panels
 
 p = bpy.context.scene.efit_props
+
+
+class _PanelProbe:
+    """Draw the real panel. A control is absent, disabled, or enabled by its entire layout branch."""
+
+    def __init__(self):
+        self.controls = {}
+        self._labels = []
+        self.layout = self._section()
+        panels.SVRC_PT_elastic_fit.draw(self, bpy.context)
+
+    def _section(self, *parents, **kwargs):
+        layout = Mock(enabled=True, active=True)
+        branch = (*parents, layout)
+        layout.row = layout.column = layout.box = layout.split = partial(self._section, *branch)
+
+        def record(name):
+            self.controls[name] = self.controls.get(name, False) or all(item.enabled and item.active for item in branch)
+
+        def prop(owner, name, *args, **kwargs):
+            if owner == p:
+                record(name)
+
+        def operator(name, **kwargs):
+            record(name)
+            return SimpleNamespace()
+
+        layout.prop = layout.prop_search = prop
+        layout.operator = operator
+        layout.label = lambda *, text="", icon=None: self._labels.append((text, icon))
+        return layout
+
+    def labels(self, icon=None):
+        return [text for text, kind in self._labels if icon is None or kind == icon]
+
 
 print("\n=== STEP 1: Verify defaults ===")
 _assert_equal(type(p).bl_rna.properties["ui_tab"].default, "FULL", "ui_tab default is FULL")
@@ -82,84 +120,109 @@ _assert_true("TOOLS" in tab_items, "TOOLS tab still present")
 _assert_true("UPDATE" in tab_items, "UPDATE tab still present")
 _assert_equal(len(tab_items), 3, "ui_tab has exactly 3 items (FULL, TOOLS, UPDATE)")
 
-print("\n=== STEP 3: use_exclusive_mode toggle syncs fit_mode ===")
-p.use_exclusive_mode = False
-p.fit_mode = "FULL"
-_assert_equal(p.use_exclusive_mode, False, "use_exclusive_mode starts False")
-_assert_equal(p.fit_mode, "FULL", "fit_mode starts FULL")
-
+print("\n=== STEP 3: Exclusive fitting changes the group controls ===")
 p.use_exclusive_mode = True
-_assert_equal(p.use_exclusive_mode, True, "use_exclusive_mode set to True")
 _assert_equal(p.fit_mode, "EXCLUSIVE", "fit_mode synced to EXCLUSIVE when toggle enabled")
+exclusive = _PanelProbe().controls
+_assert_true(exclusive.get("efit.exclusive_group_add") and "show_preserve_group" not in exclusive, "exclusive fitting offers groups to fit instead of Preserve Group")
+
+print("\n=== STEP 4: Switch tabs without leaving exclusive fitting ===")
+for tab, control in (("TOOLS", "show_mesh_split"), ("UPDATE", "efit.check_update"), ("FULL", "efit.exclusive_group_add")):
+    p.ui_tab = tab
+    controls = _PanelProbe().controls
+    _assert_true(controls.get("ui_tab") and controls.get(control), f"{tab} exposes {control} and the tab selector")
+    _assert_equal((p.fit_mode, p.use_exclusive_mode), ("EXCLUSIVE", True), f"{tab} keeps exclusive fitting selected")
 
 p.use_exclusive_mode = False
-_assert_equal(p.use_exclusive_mode, False, "use_exclusive_mode set back to False")
 _assert_equal(p.fit_mode, "FULL", "fit_mode synced back to FULL when toggle disabled")
-
-print("\n=== STEP 4: Switching tabs does not alter use_exclusive_mode or fit_mode ===")
-p.ui_tab = "FULL"
-p.use_exclusive_mode = True
-_assert_equal(p.fit_mode, "EXCLUSIVE", "fit_mode is EXCLUSIVE before tab switch")
-
-p.ui_tab = "TOOLS"
-_assert_equal(p.ui_tab, "TOOLS", "ui_tab set to TOOLS")
-_assert_equal(p.fit_mode, "EXCLUSIVE", "fit_mode unchanged when switching to TOOLS")
-_assert_equal(p.use_exclusive_mode, True, "use_exclusive_mode unchanged when switching to TOOLS")
-
-p.ui_tab = "UPDATE"
-_assert_equal(p.ui_tab, "UPDATE", "ui_tab set to UPDATE")
-_assert_equal(p.fit_mode, "EXCLUSIVE", "fit_mode unchanged when switching to UPDATE")
-_assert_equal(p.use_exclusive_mode, True, "use_exclusive_mode unchanged when switching to UPDATE")
-
-p.ui_tab = "FULL"
-_assert_equal(p.ui_tab, "FULL", "ui_tab back to FULL")
-_assert_equal(p.fit_mode, "EXCLUSIVE", "fit_mode still EXCLUSIVE after returning to FULL tab")
-_assert_equal(p.use_exclusive_mode, True, "use_exclusive_mode still True after returning to FULL tab")
-
-p.use_exclusive_mode = False
-
-print("\n=== STEP 5: Verify collapse toggles exist and respond ===")
-toggle_props = [
-    "show_fit_settings",
-    "show_shape_preservation",
-    "show_preserve_group",
-    "show_displacement_smoothing",
-    "show_offset_fine_tuning",
-    "show_misc",
-]
-for prop in toggle_props:
-    _assert_true(hasattr(p, prop), f"property {prop!r} exists")
-    original = getattr(p, prop)
-    setattr(p, prop, not original)
-    _assert_equal(getattr(p, prop), not original, f"{prop!r} toggles correctly")
-    setattr(p, prop, original)
-
-from elastic_fit import panels
-
-print("\n=== STEP 6: Advanced Settings controls visibility ===")
-p.show_displacement_smoothing = True
-for expanded in (False, True):
-    p.show_advanced = expanded
-    layout = Mock()
-    panels._full_tab(layout, p, bpy.context, None)
-    shows_passes = any(call[0].endswith(".prop") and call.args == (p, "disp_smooth_passes") for call in layout.mock_calls)
-    _assert_equal(shows_passes, expanded, f"Advanced expanded={expanded}: shows displacement smoothing controls")
+full = _PanelProbe().controls
+_assert_true(full.get("show_preserve_group") and "efit.exclusive_group_add" not in full, "full fitting restores Preserve Group")
 
 
-def _labels(layout, icon=None):
-    return [
-        call.kwargs.get("text", "")
-        for call in layout.mock_calls
-        if call[0].split(".")[-1] == "label" and (icon is None or call.kwargs.get("icon") == icon)
-    ]
+def _check_sections():
+    ordinary = (
+        ("show_fit_settings", "fit_amount"),
+        ("show_shape_preservation", "smooth_iterations"),
+        ("show_preserve_group", "preserve_group"),
+    )
+    advanced = (
+        ("show_displacement_smoothing", "disp_smooth_passes"),
+        ("show_offset_fine_tuning", "efit.offset_group_add"),
+        ("show_misc", "efit.reset_defaults"),
+    )
+    p.show_advanced = True
+    for toggle, control in (*ordinary, *advanced):
+        setattr(p, toggle, False)
+        folded = _PanelProbe().controls
+        _assert_true(folded.get(toggle) and control not in folded, f"collapsed {toggle} hides {control} and can be expanded")
+        setattr(p, toggle, True)
+        expanded = _PanelProbe().controls
+        _assert_true(expanded.get(toggle) and expanded.get(control), f"expanded {toggle} makes {control} available")
+
+    p.show_advanced = False
+    folded = _PanelProbe().controls
+    _assert_true(folded.get("show_advanced") and folded.get("fit_amount"), "ordinary Fit controls stay available outside Advanced Settings")
+    for toggle, control in advanced:
+        _assert_true(toggle not in folded and control not in folded, f"collapsed Advanced Settings hides expanded {toggle}")
 
 
-def _check_mesh_picker_guidance():
-    original = (p.body_obj, p.clothing_obj)
-    mesh = bpy.data.meshes.new("ECF_PickerFixture")
-    body = bpy.data.objects.new("ECF_PickerBody", mesh)
-    clothing = bpy.data.objects.new("ECF_PickerClothing", mesh)
+def _check_tool_sections():
+    p.ui_tab = "TOOLS"
+    sections = {
+        "show_mesh_split": "mesh_split",
+        "show_mesh_join": "mesh_join",
+        "show_mesh_cleanup": "recalculate_normals flip_normals apply_transforms",
+        "show_avatar_repair": "fix_model translate_avatar",
+        "show_material_tools": "repair_materials combine_materials convert_textures_png create_atlas",
+        "show_armature_display": "armature_display",
+        "show_merge_armatures": "merge_armatures",
+        "show_bone_tools": "create_root_bone remove_zero_weight_bones merge_weights_to_parents reduce_bone_chains remove_bone_constraints attach_mesh_to_bone",
+        "show_pose_tools": "start_pose stop_pose pose_to_shape_key pose_to_rest shape_key_to_basis",
+        "show_face_tools": "create_eye_tracking adjust_eyes test_eye_tracking reset_eye_tracking create_visemes",
+    }
+    for toggle, tools in sections.items():
+        names = {"efit." + tool for tool in tools.split()}
+        setattr(p, toggle, False)
+        hidden = _PanelProbe().controls
+        _assert_true(hidden.get(toggle) and names.isdisjoint(hidden), f"{toggle} collapses its tools")
+        setattr(p, toggle, True)
+        visible = _PanelProbe().controls
+        _assert_true(all(visible.get(name) for name in names), f"{toggle} exposes {tools}")
+    for weld in (True, False):
+        p.mesh_join_merge = weld
+        _assert_equal("mesh_join_threshold" in _PanelProbe().controls, weld, f"weld distance follows Merge: {weld}")
+    p.ui_tab = "FULL"
+
+
+def _check_solver_controls():
+    p.use_proximity_falloff = True
+    p.use_proximity_group_tuning = True
+    controls = _PanelProbe().controls
+    _assert_true(controls.get("efit.proximity_group_add") and controls.get("proximity_start"), "Global falloff stays available until a group is added")
+    p.use_proximity_group_tuning = p.use_proximity_falloff = False
+    _assert_true("proximity_start" not in _PanelProbe().controls, "Disabling falloff hides distance tuning")
+    p.fit_solver = "CONSTRAINED"
+    groups = {"seam_group", "rigid_group", "clearance_group"}
+    p.show_constraint_groups = False
+    hidden = _PanelProbe().controls
+    _assert_true(hidden.get("minimum_clearance") and groups.isdisjoint(hidden), "Global clearance stays visible when groups collapse")
+    p.show_constraint_groups = True
+    controls = _PanelProbe().controls
+    _assert_true(all(controls.get(key) for key in groups) and "efit.detail_group_add" not in controls, "Constrained exposes region pickers instead of Classic details")
+    p.fit_solver = "CLASSIC"
+    controls = _PanelProbe().controls
+    _assert_true(controls.get("efit.detail_group_add") and groups.isdisjoint(controls), "Classic restores detail controls without region pickers")
+
+
+def _check_fit_panel():
+    sys.path.insert(0, str(Path(__file__).parent))
+    from _programmatic_geometry import make_icosphere
+
+    body = make_icosphere("Preview body", subdivisions=1)
+    clothing = make_icosphere("Preview clothing", radius=1.25, subdivisions=1)
+    bpy.context.view_layer.update()
     try:
+        print("\n=== STEP 5: Mesh selection and collapsible Fit controls ===")
         for body_obj, clothing_obj, missing in (
             (None, None, "both"),
             (body, None, "clothing"),
@@ -167,38 +230,34 @@ def _check_mesh_picker_guidance():
             (body, clothing, "none"),
         ):
             p.body_obj, p.clothing_obj = body_obj, clothing_obj
-            layout = Mock()
-            panels._draw_mesh_pickers(layout, p)
-            info = " ".join(_labels(layout, icon="INFO")).lower()
+            panel = _PanelProbe()
+            info = " ".join(panel.labels(icon="INFO")).lower()
             _assert_equal(("body" in info, "clothing" in info), (body_obj is None, clothing_obj is None), f"mesh picker identifies missing inputs: {missing}")
-    finally:
-        p.body_obj, p.clothing_obj = original
-        bpy.data.objects.remove(body)
-        bpy.data.objects.remove(clothing)
-        bpy.data.meshes.remove(mesh)
+            _assert_equal(panel.controls.get("efit.fit"), missing == "none", f"Fit availability with missing inputs: {missing}")
 
+        p.use_exclusive_mode = True
+        _assert_equal(_PanelProbe().controls.get("efit.fit"), False, "Fit is disabled without any groups to fit")
+        p.use_exclusive_mode = False
+        _check_sections()
+        _check_solver_controls()
+        _check_tool_sections()
 
-_check_mesh_picker_guidance()
-
-
-def _check_preview_exits():
-    # Starting Fit via search must not strand the user on a disabled Tools or Update tab.
-    sys.path.insert(0, str(Path(__file__).parent))
-    from _programmatic_geometry import make_icosphere
-    body = make_icosphere("Preview body", subdivisions=1)
-    clothing = make_icosphere("Preview clothing", radius=1.25, subdivisions=1)
-    p.body_obj, p.clothing_obj = body, clothing
-    p.proxy_triangles = 10000
-    p.smooth_iterations = 0
-    bpy.context.view_layer.update()
-    try:
+        print("\n=== STEP 6: Preview exits stay accessible from other tabs ===")
+        p.proxy_triangles = 10000
+        p.smooth_iterations = 0
         for tab in ("TOOLS", "UPDATE"):
             p.ui_tab = tab
+            p.show_fit_settings = False
             _assert_equal(bpy.ops.efit.fit(), {"FINISHED"}, f"start a fit from {tab}")
-            panel = Mock()
-            panels.SVRC_PT_elastic_fit.draw(panel, bpy.context)
-            actions = {call.args[0] for call in panel.layout.mock_calls if call[0].endswith("operator")}
-            _assert_true({"efit.preview_apply", "efit.preview_cancel"} <= actions, f"both Preview exits are visible from {tab}")
+            controls = _PanelProbe().controls
+            _assert_true(controls.get("efit.preview_apply") and controls.get("efit.preview_cancel"), f"both Preview exits are enabled from {tab}")
+            _assert_true(controls.get("fit_amount") and "proxy_triangles" not in controls, "Preview keeps Fit Amount editable but hides proxy setup")
+            linked = bpy.data.objects.new("Linked clothing", clothing.data)
+            try:
+                controls = _PanelProbe().controls
+                _assert_equal((controls.get("efit.preview_apply"), controls.get("efit.preview_cancel")), (False, True), "sharing the clothing mesh disables only Apply")
+            finally:
+                bpy.data.objects.remove(linked)
             _assert_equal(bpy.ops.efit.preview_cancel(), {"FINISHED"}, f"leave Preview from {tab}")
     finally:
         p.body_obj = p.clothing_obj = None
@@ -208,20 +267,34 @@ def _check_preview_exits():
             bpy.data.meshes.remove(mesh)
 
 
-_check_preview_exits()
+_check_fit_panel()
 
 print("\n=== STEP 7: Update tab shows progress through rediscovery ===")
 
+p.ui_tab = "UPDATE"
+for developer, local, nightly in ((False, False, False), (False, False, True), (True, False, False), (True, True, False)):
+    p.use_nightly_channel = nightly
+    with patch.object(panels, "_cached_developer_mode", developer), patch.object(panels.updater, "_is_dev_mode", return_value=local):
+        controls = _PanelProbe().controls
+        _assert_equal(("use_nightly_channel" in controls, "dev_update_url" in controls), (developer or nightly, developer and local),
+                      f"Channel and server visibility: developer={developer}, local={local}, nightly={nightly}")
 state = dict(panels.updater.get_state(), status="available", tag="v9.1.0", transfer_tag="v9.0.0", progress=0.42, can_download=False)
-layout = Mock()
 with patch.object(panels.updater, "get_state", return_value=state):
-    panels._draw_update_tab(layout, bpy.context)
-labels = _labels(layout)
+    panel = _PanelProbe()
+labels = panel.labels()
 _assert_true("Downloading v9.0.0... 42%" in labels, "tab shows progress for active download")
 _assert_true("Update available: v9.1.0" in labels, "tab also shows the newly discovered release")
-_assert_true(not any("efit.download_update" in call.args for call in layout.mock_calls), "tab does not offer a second download during the active transfer")
+_assert_true("efit.download_update" not in panel.controls, "tab does not offer a second download during the active transfer")
 major, minor, patchlevel = bpy.app.version
 _assert_true(("Blender", f"v{major}.{minor}.{patchlevel}") in zip(labels, labels[1:]), "Update tab displays the running Blender version with the v prefix")
+
+for reason, blocked, available in (("compatible", False, True), ("worker busy", False, False), ("requires newer Blender", True, False)):
+    offer = dict(state, transfer_tag="", blender_blocked=blocked, blender_min_required=(99, 0, 0) if blocked else (3, 6, 0), can_download=available)
+    with patch.object(panels.updater, "get_state", return_value=offer):
+        panel = _PanelProbe()
+    _assert_equal(panel.controls.get("efit.download_update"), available, f"{reason}: Download availability")
+    _assert_equal(panel.controls.get("efit.check_update"), True, f"{reason}: a new check is still available")
+    _assert_equal(any("99.0.0" in label for label in panel.labels(icon="ERROR")), blocked, f"{reason}: show unmet Blender requirement")
 
 
 def _check_update_save_guidance():
@@ -232,12 +305,12 @@ def _check_update_save_guidance():
             if saved:
                 path = Path(directory) / "Local Update Fixture.blend"
                 _assert_equal(bpy.ops.wm.save_as_mainfile(filepath=str(path)), {"FINISHED"}, "temporary update guidance fixture saves")
-            layout = Mock()
-            panels._draw_update_tab(layout, bpy.context)
-            warnings = [text.lower() for text in _labels(layout)]
+            panel = _PanelProbe()
+            warnings = [text.lower() for text in panel.labels()]
             untitled = any("untitled" in label and "unsaved" in label for label in warnings)
-            can_reopen = any(call[0].endswith("prop") and "update_reopen_file" in call.args for call in layout.mock_calls)
-            _assert_equal((untitled, can_reopen), (not saved, saved), f"saved={saved}: update warning and reopen control match file state")
+            reopen = panel.controls.get("update_reopen_file")
+            _assert_equal((untitled, reopen), (not saved, True if saved else None), f"saved={saved}: update warning and reopen control match file state")
+            _assert_equal(panel.controls.get("efit.install_restart"), True, "a Verified archive offers Restart and Install")
 
 
 _check_update_save_guidance()
@@ -265,6 +338,6 @@ def _check_failed_save():
 
 _check_failed_save()
 
-print("\n=== ALL UX TAB TESTS COMPLETE ===")
+print("@@ECF_COMPLETE@@ suite_ux_tabs.py")
 
 sys.exit(0 if _failed == 0 else 1)

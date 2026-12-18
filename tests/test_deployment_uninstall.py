@@ -35,4 +35,4 @@ if os.path.isdir(addon_dir):
 else:
     print("  [PASS] addon directory not present (already clean)")
 
-print("\n=== UNINSTALL COMPLETE ===")
+print("@@ECF_COMPLETE@@ test_deployment_uninstall.py")

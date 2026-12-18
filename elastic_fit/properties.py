@@ -50,6 +50,11 @@ def _group_name_search(self, context, edit_text):
     return []
 
 
+# Blender 3.2 accepts typed group names but cannot register a search callback.
+_GROUP_SEARCH = {"search": _group_name_search} if bpy.app.version >= (3, 3, 0) else {}
+_PRESERVE_SEARCH = {"search": _preserve_group_search} if bpy.app.version >= (3, 3, 0) else {}
+
+
 def _resolve_vg_name(value):
     return value or ""
 
@@ -61,7 +66,7 @@ class EFitProximityGroup(PropertyGroup):
         name="Vertex Group",
         description="Vertex group with its own proximity falloff settings",
         default="",
-        search=_group_name_search,
+        **_GROUP_SEARCH,
         update=_on_preview_prop_update,
     )
     proximity_mode: EnumProperty(
@@ -117,7 +122,7 @@ class EFitExclusiveGroup(PropertyGroup):
         name="Vertex Group",
         description="Vertex group to fit to the body",
         default="",
-        search=_group_name_search,
+        **_GROUP_SEARCH,
     )
     influence: IntProperty(
         name="Influence",
@@ -137,7 +142,7 @@ class EFitOffsetGroup(PropertyGroup):
         name="Vertex Group",
         description="Vertex group to adjust the offset for",
         default="",
-        search=_group_name_search,
+        **_GROUP_SEARCH,
         update=_on_preview_prop_update,
     )
     influence: IntProperty(
@@ -154,7 +159,7 @@ class EFitOffsetGroup(PropertyGroup):
 class EFitDetailGroup(PropertyGroup):
     group_name: StringProperty(
         name="Rigid Detail", description="Select one whole accessory, including its loose parts",
-        search=_group_name_search,
+        **_GROUP_SEARCH,
     )
     detail_gap: FloatProperty(
         name="Detail Gap", description="Target distance from the body at detail vertices, even at zero Fit Amount",
@@ -327,18 +332,18 @@ class EFitProperties(PropertyGroup):
     )
     clearance_group: StringProperty(
         name="Gap Group", description="Use a separate gap for this region. Triangles across the boundary use the larger gap",
-        search=_group_name_search,
+        **_GROUP_SEARCH,
     )
     region_clearance: FloatProperty(
         name="Region Gap", default=0.003, min=0.000001, precision=5, subtype="DISTANCE", update=_on_preview_prop_update,
     )
     rigid_group: StringProperty(
         name="Rigid Group", description="Move this attachment as one piece without rotating or stretching it",
-        search=_group_name_search,
+        **_GROUP_SEARCH,
     )
     seam_group: StringProperty(
         name="Seam Pairs", description="Keep paired vertices together. Include both copies of each coincident vertex",
-        search=_group_name_search,
+        **_GROUP_SEARCH,
     )
     repair_strain: FloatProperty(
         name="Max Edge Change", description="Reject repairs that change any triangle edge by more than this percentage of its length before repair",
@@ -461,7 +466,7 @@ class EFitProperties(PropertyGroup):
         name="Preserve Group",
         description="Vertex group to keep unfitted. These areas will gently follow the movement of nearby fitted parts instead",
         default="",
-        search=_preserve_group_search,
+        **_PRESERVE_SEARCH,
     )
     follow_strength: FloatProperty(
         name="Follow Strength",

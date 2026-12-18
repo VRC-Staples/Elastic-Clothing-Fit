@@ -13,7 +13,8 @@
       "failures": [],
       "returncode": 0,
       "timed_out": false,
-      "skip_reason": null
+      "completed": true,
+      "skip_reasons": []
     },
     {
       "name": "Fit Pipeline",
@@ -23,7 +24,8 @@
       "failures": [],
       "returncode": 0,
       "timed_out": false,
-      "skip_reason": null
+      "completed": true,
+      "skip_reasons": []
     },
     {
       "name": "Proximity",
@@ -33,7 +35,8 @@
       "failures": [],
       "returncode": 0,
       "timed_out": false,
-      "skip_reason": null
+      "completed": true,
+      "skip_reasons": []
     },
     {
       "name": "Armature Tools",
@@ -43,7 +46,8 @@
       "failures": [],
       "returncode": 0,
       "timed_out": false,
-      "skip_reason": null
+      "completed": true,
+      "skip_reasons": []
     },
     {
       "name": "Mesh Tools",
@@ -53,7 +57,8 @@
       "failures": [],
       "returncode": 0,
       "timed_out": false,
-      "skip_reason": null
+      "completed": true,
+      "skip_reasons": []
     },
     {
       "name": "Proxy Hull",
@@ -63,7 +68,8 @@
       "failures": [],
       "returncode": 0,
       "timed_out": false,
-      "skip_reason": null
+      "completed": true,
+      "skip_reasons": []
     },
     {
       "name": "VG Stability",
@@ -73,7 +79,8 @@
       "failures": [],
       "returncode": 0,
       "timed_out": false,
-      "skip_reason": null
+      "completed": true,
+      "skip_reasons": []
     }
   ],
   "total_passed": 247,

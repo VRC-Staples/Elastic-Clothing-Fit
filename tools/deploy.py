@@ -230,12 +230,12 @@ def _run_tests(blender, zip_path):
         print("\n--- PHASE 1 ---")
         rc1, out1 = _run_phase(blender, _PHASE1_SCRIPT, zip_path, env)
         print(out1)
-        r1 = evaluate_blender_output(out1, rc1)
+        r1 = evaluate_blender_output(out1, rc1, script=_PHASE1_SCRIPT.name)
 
         print("\n--- PHASE 2 ---")
         rc2, out2 = _run_phase(blender, _PHASE2_SCRIPT, zip_path, env)
         print(out2)
-        r2 = evaluate_blender_output(out2, rc2)
+        r2 = evaluate_blender_output(out2, rc2, script=_PHASE2_SCRIPT.name)
 
     phases = (("PHASE_1", r1), ("PHASE_2", r2))
     _print_summary(*phases)
@@ -267,7 +267,7 @@ def _run_install(blender, zip_path, *, env=None):
     print(out_u)
     if result_u.returncode != 0:
         print(f"  [FAIL] Uninstall subprocess exited with code {result_u.returncode}")
-    r_u = evaluate_blender_output(out_u, result_u.returncode)
+    r_u = evaluate_blender_output(out_u, result_u.returncode, script=_UNINSTALL_SCRIPT.name)
 
     # Load saved preferences so the install script can persist the enabled add-on.
     # The install step runs even if the uninstall step reported failure.
@@ -284,7 +284,7 @@ def _run_install(blender, zip_path, *, env=None):
     print(out_i)
     if result_i.returncode != 0:
         print(f"  [FAIL] Install subprocess exited with code {result_i.returncode}")
-    r_i = evaluate_blender_output(out_i, result_i.returncode)
+    r_i = evaluate_blender_output(out_i, result_i.returncode, script=_INSTALL_SCRIPT.name)
 
     # Try to remove stale bytecode. Timestamp-based caches can appear valid
     # when replacement source files have the same timestamp and size.

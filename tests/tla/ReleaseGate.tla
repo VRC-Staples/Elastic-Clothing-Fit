@@ -11,7 +11,8 @@ Good == [name |-> "fit", passed |-> 2, failed |-> 0, status |-> "ok"]
 Other == [Good EXCEPT !.name = "tools", !.passed = 1]
 Faults(s) == {s, [s EXCEPT !.name = "unknown"], [s EXCEPT !.passed = 0],
              [s EXCEPT !.failed = 1], [s EXCEPT !.status = "timeout"],
-             [s EXCEPT !.status = "exit"], [s EXCEPT !.status = "unexplained"]}
+             [s EXCEPT !.status = "exit"], [s EXCEPT !.status = "unexplained"],
+             [s EXCEPT !.status = "incomplete"]}
 Init ==
     /\ archive \in Builds
     /\ notes \in [digest: Builds, minimum: {3, 99}]

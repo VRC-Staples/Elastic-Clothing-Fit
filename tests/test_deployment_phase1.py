@@ -102,4 +102,4 @@ print("\n=== STEP 7: Uninstall addon ===")
 removed = _uninstall_addon("elastic_fit")
 _assert_true(removed, "addon directory removed from user addons path")
 
-print("\n=== PHASE 1 COMPLETE ===")
+print("@@ECF_COMPLETE@@ test_deployment_phase1.py")

@@ -30,7 +30,8 @@ def report_fixture() -> dict:
         "total_passed": 240,
         "total_failed": 0,
         "suites": [
-            {"name": name, "passed": passed, "failed": 0, "returncode": 0, "timed_out": False, "skipped": False, "failures": []}
+            {"name": name, "passed": passed, "failed": 0, "returncode": 0, "timed_out": False,
+             "completed": True, "skipped": False, "skip_reasons": [], "failures": []}
             for name, passed in zip(SUITES, (36, 34, 34, 34, 34, 34, 34))
         ],
     }
@@ -39,8 +40,8 @@ def report_fixture() -> dict:
 def check_reports() -> int:
     baseline = report_fixture()
     cases = 0
-    for flags in product((False, True), repeat=9):
-        setup_exit, setup_timeout, setup_error, wrong_suite, suite_exit, suite_timeout, failing_check, too_few, wrong_total = flags
+    for flags in product((False, True), repeat=11):
+        setup_exit, setup_timeout, setup_error, wrong_suite, suite_exit, suite_timeout, failing_check, too_few, wrong_total, early, unexplained = flags
         payload = deepcopy(baseline)
         setup, row = payload["setup"], payload["suites"][0]
         if setup_exit:
@@ -55,6 +56,10 @@ def check_reports() -> int:
             row["returncode"] = 1
         if suite_timeout:
             row["timed_out"] = True
+        if early:
+            row["completed"] = False
+        if unexplained:
+            row.update(skipped=True, skip_reasons=["Optional fixture", " "])
         if failing_check:
             payload["total_failed"] = row["failed"] = 1
             row["failures"] = ["Synthetic check failure"]
@@ -102,7 +107,8 @@ def check_archives(root: Path) -> int:
     digests = [sha256(path.read_bytes()).hexdigest() for path in archives]
     assert digests[0] != digests[1], "The fixture archives must have distinct digests"
     notes = root / "notes.txt"
-    packaged_minimum = deploy._read_blender_min(root / "elastic_fit" / "__init__.py")
+    # Release policy, independent of the parser under test.
+    packaged_minimum = "3.2.0"
     cases = 0
     for archive_index, digest_index, wrong_minimum, extra_field in product(range(2), range(3), (False, True), (False, True)):
         digest = digests[digest_index] if digest_index < 2 else "0" * 64

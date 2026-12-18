@@ -36,6 +36,10 @@ def check_details(body, p):
     p.smooth_iterations = 2
     p.smooth_factor = 0.2
     original = coordinates(cloth)
+    support = cloth.vertex_groups.new(name='Left knot support')
+    support.add([2], 0.5, 'REPLACE')
+    offset = p.offset_groups.add()
+    offset.group_name, offset.influence = support.name, 100
     for label, ids in [('Left', range(8, 14)), ('Right', range(14, 17))]:
         assert bpy.ops.efit.detail_group_add() == {'FINISHED'}
         p.detail_groups[-1].group_name = group(cloth, label, list(ids))
@@ -77,10 +81,31 @@ def check_details(body, p):
     np.testing.assert_array_equal(first[14:], raised[14:])
     assert raised[8:14, 2].min() > first[8:14, 2].min()
     assert raised[8:14, 2].min() * cloth.scale.z >= 0.003 - 1e-6
+
+    # Isolate attachment from collision response. At a 12 mm world offset
+    # even the tail (7.2 mm below its support) clears the 3 mm detail gap.
+    # Moving ONLY the half-weight support at 200% must carry both loose
+    # loops by 6 mm, not just keep their shape somewhere over the fabric.
+    p.smooth_iterations = 0
+    p.offset = 0.015
+    clear = coordinates(cloth)
+    np.testing.assert_allclose(clear[8:14] - clear[2], original[8:14] - original[2], atol=1e-6, rtol=0)
+    offset.influence = 200
+    expected = np.zeros_like(clear)
+    expected[[2, 8, 9, 10, 11, 12, 13], 2] = 0.006
+    np.testing.assert_allclose((coordinates(cloth) - clear) * tuple(cloth.scale), expected, atol=1e-6, rtol=0)
+    offset.influence = 100
+    p.offset = 0.005
+    p.smooth_iterations = 2
     p.fit_amount = 0.8
     p.post_laplacian = True
     final = coordinates(cloth)
     for sample in (first, raised, final):
+        # A tip may pivot out of contact, but the knot must stay on its
+        # own corner. Allow 0.2 mm of lift beyond its 0.8 mm stand-off,
+        # far less than the several mm needed to clear the tail by translation.
+        knot_gap = np.linalg.norm((sample[8] - sample[2]) * tuple(cloth.scale))
+        assert knot_gap <= 0.001, f'Left bow detached by {knot_gap * 1000:g} mm'
         for detail in (slice(8, 14), slice(14, 17)):
             np.testing.assert_allclose(distances(sample[detail]), distances(original[detail]), atol=1e-7)
     for point in (body.location, body.data.vertices[0].co, cloth.location, cloth.data.vertices[10].co):

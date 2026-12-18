@@ -390,7 +390,7 @@ if _programmatic:
             _assert_equal(bpy.ops.efit.preview_cancel(), {"FINISHED"}, f"cancel notch fit with hull={hull}")
     p.use_proxy_hull = False
 
-print("\n=== ALL PROXY HULL TESTS COMPLETE ===")
+print("@@ECF_COMPLETE@@ suite_proxy_hull.py")
 
 print(f"\n=== PROXY HULL SUITE {'PASSED' if _failed == 0 else 'FAILED'} ({_failed} failure(s)) ===")
 sys.exit(0 if _failed == 0 else 1)

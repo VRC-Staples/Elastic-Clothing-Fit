@@ -4,7 +4,7 @@
 
 - [ ] Compare the candidate with the last stable tag. Check the version in `elastic_fit/_meta.py`, the Blender add-on listing, README and patch notes. Use a higher version for a new release.
 - [ ] Run the [offline checks](../README.md#run-offline-verification). Review failures, missing results and skips. Keep the report and the exact ZIP tested. Never use a host-only build for distribution.
-- [ ] Check the Windows x64 and Linux x64 libraries, license notices and fallback. Run the installed suites on every Blender version in the [build matrix](workflows/build.yml). Match each receipt to the archive SHA-256 and the Blender version.
+- [ ] Check the Windows x64 and Linux x64 libraries, license notices and fallback. Require both 3.2.0 smoke checks and all eight full rows in the [build matrix](workflows/build.yml). Match each installed suite receipt to the archive SHA-256, Blender version and suite fingerprint. Review every skip reason.
 - [ ] In disposable profiles, try a clean install and an upgrade from the last stable release. Check a real garment, detail groups, Apply, Cancel, reopening, Remove Fit, a corrective copy and FBX round-trip. Check Undo and Redo. Inspect the result in motion.
 - [ ] Check offline behavior, cancelled saves, download verification and restart on a test machine. Do not test updates on a working project.
 - [ ] Review the tutorial and promo at normal speed, including the audio and credits. Confirm distribution rights before posting either file.

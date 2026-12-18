@@ -77,11 +77,11 @@ def _exercise_fit(bpy, addon):
     layer = mesh.uv_layers.new(name="Native UV")
     coords = np.empty(len(mesh.vertices) * 3, dtype=np.float32)
     uvs = np.linspace(0, 1, len(mesh.loops) * 2, dtype=np.float32)
-    layer.uv.foreach_set("vector", uvs)
+    layer.data.foreach_set("uv", uvs)
 
     def snapshot():
         mesh.vertices.foreach_get("co", coords)
-        mesh.uv_layers["Native UV"].uv.foreach_get("vector", uvs)
+        mesh.uv_layers["Native UV"].data.foreach_get("uv", uvs)
         return coords.tobytes(), uvs.tobytes()
 
     hem = cloth.vertex_groups.new(name="Hem")
@@ -156,7 +156,15 @@ def main():
                     runpy.run_path(worker, run_name="__main__")
                 else:
                     _exercise_fit(bpy, addon)
-                    Path("result.json").write_text(json.dumps({"blender": bpy.app.version_string}), encoding="utf-8")
+                    if upgrade:
+                        from tools.verification_coverage import check_surface
+
+                        check_surface({
+                            "operators": [op for op in dir(bpy.ops.efit) if not op.startswith("_")],
+                            "settings": sorted(set(bpy.context.scene.efit_props.bl_rna.properties.keys()) - set(bpy.types.PropertyGroup.bl_rna.properties.keys())),
+                        })
+                        importlib.import_module("avatar_archive_cases").check()
+                    Path("result.json").write_text(json.dumps({"blender": bpy.app.version_string, "avatar": upgrade}), encoding="utf-8")
         finally:
             assert ops.addon_disable(module="elastic_fit") == {"FINISHED"}
         assert "elastic_fit" not in bpy.context.preferences.addons and not hasattr(bpy.context.scene, "efit_props")

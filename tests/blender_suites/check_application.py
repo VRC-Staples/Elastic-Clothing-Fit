@@ -105,16 +105,24 @@ def check_history(settings, body, clothing):
     assert bpy.ops.efit.fit() == {"FINISHED"}
     assert fit_session.has_live_preview() and not bpy.ops.efit.check_update.poll()
     assert bpy.ops.ed.undo_push(message="After fitting") == {"FINISHED"}
+    history = ["live" if fit_session.has_live_preview() else "retired"]
     for operation in (bpy.ops.ed.undo, bpy.ops.ed.redo):
         assert operation() == {"FINISHED"}
         assert not fit_session.has_live_preview() and not bpy.ops.efit.preview_apply.poll() and not bpy.ops.efit.preview_cancel.poll()
         assert bpy.ops.efit.reset_defaults.poll() and bpy.ops.efit.check_update.poll()
         assert not bpy.ops.efit.download_update.poll() and not bpy.ops.efit.install_restart.poll()
+        history.append("live" if fit_session.has_live_preview() else "retired")
+    print("@@ECF_TRACE@@ " + json.dumps({"states": history}))
     return 2
 
 
 def main():
     settings = bpy.context.scene.efit_props
+    surface = {
+        "operators": sorted(name for name in dir(bpy.ops.efit) if not name.startswith("_")),
+        "settings": sorted(set(settings.bl_rna.properties.keys()) - set(bpy.types.PropertyGroup.bl_rna.properties.keys())),
+    }
+    print("@@ECF_SURFACE@@ " + json.dumps(surface))
     settings.body_obj = body = make_icosphere("Body", subdivisions=1)
     settings.clothing_obj = clothing = make_icosphere("Clothing", radius=1.25, subdivisions=1)
     results = {

@@ -77,7 +77,7 @@ def read_mesh(clothing):
     coords = np.empty(len(mesh.vertices) * 3, dtype=np.float32)
     uvs = np.empty(len(mesh.loops) * 2, dtype=np.float32)
     mesh.vertices.foreach_get("co", coords)
-    mesh.uv_layers["Contract UV"].uv.foreach_get("vector", uvs)
+    mesh.uv_layers["Contract UV"].data.foreach_get("uv", uvs)
     assert len(coords) and len(uvs), "The fixture must contain vertices and UVs"
     return coords.tobytes(), uvs.tobytes()
 
@@ -95,7 +95,7 @@ def garment(body, *, loose_points=False):
         if loose_points:
             edit_mesh(mesh, add_loose_points)
         layer = mesh.uv_layers.new(name="Contract UV")
-        layer.uv.foreach_set("vector", np.linspace(0, 1, len(mesh.loops) * 2, dtype=np.float32))
+        layer.data.foreach_set("uv", np.linspace(0, 1, len(mesh.loops) * 2, dtype=np.float32))
         settings = bpy.context.scene.efit_props
         settings.body_obj = body
         settings.clothing_obj = clothing
@@ -145,6 +145,44 @@ def check_trace(body, trace):
                     assert after == active_settings, f"{name} did not restore exact pre-Fit coordinates and UVs after {prefix}"
                     state = "original"
             assert after[1] == original_uvs, f"{name} changed UVs after {prefix}"
+
+
+def check_refit_remove(body):
+    # FitLifecycle.SavedFitBound and OriginalsRestored: the second Publish
+    # replaces the restoration point. This five-command path exceeds TRACE_LENGTH.
+    # UV buffers are a Blender-only observation, not modeled coordinate tokens.
+    states = []
+
+    def execute(operation):
+        assert operation() == {"FINISHED"}
+        states.append("preview" if bpy.ops.efit.preview_apply.poll() else "applied" if bpy.ops.efit.remove.poll() else "original")
+
+    with garment(body) as (clothing, _):
+        original = read_mesh(clothing)
+        execute(bpy.ops.efit.fit)
+        execute(bpy.ops.efit.preview_apply)
+        applied = read_mesh(clothing)
+        assert applied[0] != original[0] and applied[1] == original[1]
+
+        # A distinct UV map at the second Fit exposes reuse of the first snapshot.
+        mesh = clothing.data
+        mesh.uv_layers["Contract UV"].data.foreach_set("uv", np.linspace(1, 0, len(mesh.loops) * 2, dtype=np.float32))
+        before_refit = read_mesh(clothing)
+        assert before_refit[0] == applied[0] and before_refit[1] != original[1]
+        execute(bpy.ops.efit.fit)
+        preview = read_mesh(clothing)
+        assert preview[0] not in (original[0], applied[0]) and preview[1] == before_refit[1]
+
+        # Make Preserve UVs observable: Apply must recover the second Fit's UVs,
+        # not keep this edit or restore the first Fit's map.
+        mesh.uv_layers["Contract UV"].data.foreach_set("uv", np.zeros(len(mesh.loops) * 2, dtype=np.float32))
+        assert read_mesh(clothing)[1] not in (original[1], before_refit[1])
+        execute(bpy.ops.efit.preview_apply)
+        assert read_mesh(clothing) == preview, "Re-fit Apply must keep Preview coordinates and recover the second Fit's UVs"
+        execute(bpy.ops.efit.remove)
+        print("@@ECF_TRACE@@ " + json.dumps({"states": states}))
+        assert read_mesh(clothing) == before_refit, "Remove Fit must return to the exact shape and UVs immediately before re-fitting"
+        assert not bpy.ops.efit.remove.poll() and not bpy.ops.efit.preview_cancel.poll() and bpy.ops.efit.fit.poll()
 
 
 def check_recovery(body):
@@ -234,8 +272,18 @@ def check_smoothing_order(body):
         settings.smooth_iterations = 3
         corrective = next(m for m in clothing.modifiers if m.type == "CORRECTIVE_SMOOTH")
         corrective.use_only_smooth = True
-        evaluated = clothing.evaluated_get(bpy.context.evaluated_depsgraph_get())
-        expected = [v.co[:] for v in evaluated.data.vertices]
+
+        def preview():
+            evaluated = clothing.evaluated_get(bpy.context.evaluated_depsgraph_get())
+            return [v.co[:] for v in evaluated.data.vertices]
+
+        expected = preview()
+        for key, value in (("smooth_factor", 0.2), ("smooth_iterations", 1), ("laplacian_iterations", 3), ("laplacian_factor", 0.1)):
+            previous = getattr(settings, key)
+            setattr(settings, key, value)
+            assert not np.allclose(preview(), expected, atol=1e-6), f"{key} had no effect on the evaluated shape"
+            setattr(settings, key, previous)
+            assert preview() == expected, f"{key} accumulated deformation"
         assert bpy.ops.efit.preview_apply() == {"FINISHED"}
         assert [v.co[:] for v in clothing.data.vertices] == expected, "Apply baked a different smoothing order from Preview"
 
@@ -290,6 +338,7 @@ def check_lifecycle() -> int:
     body = make_icosphere("ECF_ContractBody", subdivisions=1)
     try:
         cases = 0
+        check_refit_remove(body)
         check_recovery(body)
         check_preview_owner(body)
         check_preview_blockers(body)

@@ -24,12 +24,18 @@ runs:
         ADDON_ARCHIVE: ${{ inputs.archive }}
       run: |
         BLENDER_BIN="$HOME/blender-cache/$BLENDER_DIR/blender"
+        display=()
+        if [[ "$RUNNER_OS" == Windows ]]; then
+          BLENDER_BIN+=.exe
+        else
+          display=(xvfb-run -a)
+        fi
         args=(--blender "$BLENDER_BIN" --programmatic)
         args+=(--json-out "$RUN_ALL_JSON")
         if [[ -n "$ADDON_ARCHIVE" ]]; then
           args+=(--zip "$ADDON_ARCHIVE")
         fi
-        xvfb-run -a python tests/run_all.py "${args[@]}"
+        "${display[@]}" python tests/run_all.py "${args[@]}"
 
     - name: Verify functional run_all JSON contract
       if: ${{ always() }}
@@ -37,13 +43,20 @@ runs:
       env:
         RUN_ALL_JSON: >-
           ${{ runner.temp }}/run-all-${{ inputs.blender-version }}.json
-      run: python tools/verify_run_all_json.py --json "$RUN_ALL_JSON"
+        ADDON_ARCHIVE: ${{ inputs.archive }}
+        EXPECTED_VERSION: ${{ inputs.blender-version }}
+      run: |
+        args=(--json "$RUN_ALL_JSON" --blender-version "$EXPECTED_VERSION")
+        if [[ -n "$ADDON_ARCHIVE" ]]; then
+          args+=(--archive "$ADDON_ARCHIVE")
+        fi
+        python tools/verify_run_all_json.py "${args[@]}"
 
-    - name: Upload run_all JSON artifact on failure
-      if: ${{ failure() }}
-      uses: actions/upload-artifact@v4
+    - name: Keep the installed-suite receipt
+      if: ${{ always() }}
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
       with:
-        name: run-all-json-${{ inputs.blender-version }}
+        name: run-all-json-${{ runner.os }}-${{ inputs.blender-version }}
         path: ${{ runner.temp }}/run-all-${{ inputs.blender-version }}.json
         if-no-files-found: warn
         retention-days: 14

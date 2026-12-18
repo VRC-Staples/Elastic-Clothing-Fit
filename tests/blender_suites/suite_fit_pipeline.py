@@ -187,50 +187,74 @@ _assert_true(moved > 0, f"at least one vertex moved after fit_amount change ({mo
 
 p.fit_amount = old_amount
 
-print("\n=== STEP 5: Verify no clipping (ray cast inside-test) ===")
+print("\n=== STEP 5: Check fitted vertices against the body surface ===")
 from mathutils.bvhtree import BVHTree
 import mathutils
 
-MAX_CLIP_FRACTION = 0.50 if _programmatic else 0.10
-if _programmatic:
-    print("[INFO] programmatic MAX_CLIP_FRACTION override: 50%")
 
-p = bpy.context.scene.efit_props
-cloth = bpy.data.objects[CLOTHING_NAME_LOCAL]
-body = bpy.data.objects[BODY_NAME_LOCAL]
+def _check_clipping():
+    body = bpy.data.objects[BODY_NAME_LOCAL]
+    to_body = body.matrix_world.inverted() @ cloth.matrix_world
+    indices = prepared.fitted_indices
+    normals = prepared.body_normals
+    if not _assert_true(len(indices) > 0, "Fit publishes fitted vertices"):
+        return
+    _assert_true(
+        normals is not None and normals.shape == (len(indices), 3) and np.isfinite(normals).all() and np.all(np.linalg.norm(normals, axis=1) >= 1e-6),
+        "Every fitted vertex has a usable body normal",
+    )
+    if _programmatic:
+        # Full Fit on an ungrouped fixture must cover every original row once.
+        expected = range(len(before_fit))
+        _assert_true(sorted(indices) == list(expected), "Fitted rows cover exactly the original clothing vertices")
+        # The generated icosphere is convex and centered on the origin. A point
+        # is inside only if it lies behind every outward face plane. Use the
+        # actual facets, not the circumscribed sphere or the fit's normals.
+        centers = np.array([face.center[:] for face in body.data.polygons])
+        planes = np.array([face.normal[:] for face in body.data.polygons])
+        offsets = np.einsum("ij,ij->i", planes, centers)
 
-body_verts = [v.co.copy() for v in body.data.vertices]
-body_faces = [tuple(f.vertices) for f in body.data.polygons]
-bvh = BVHTree.FromPolygons(body_verts, body_faces)
+        def inside(point):
+            return np.all(planes @ point < offsets)
 
-fitted_indices = prepared.fitted_indices
-body_normals = prepared.body_normals
+        # Both probes are closer than the former 0.001 ray-origin nudge.
+        shallow = planes[0] * 0.00025
+        _assert_true(inside(np.zeros(3)) and inside(centers[0] - shallow), "Body center and shallow penetration count as inside")
+        _assert_true(not inside(centers[0] + shallow) and not inside(2 * centers[0]), "Near and far exterior points stay outside")
+        # The concentric clothing starts 0.1 units out and only partially wraps.
+        limit = 0.0
+    else:
+        expected = indices
+        # A loaded body may be concave. Use the side of the closest surface,
+        # not a hit on a distant fold along a ray from outside.
+        bvh = BVHTree.FromPolygons([v.co.copy() for v in body.data.vertices], [tuple(f.vertices) for f in body.data.polygons])
 
-_assert_true(len(fitted_indices) > 0, "fitted_indices non-empty in cache")
-if not _assert_true(body_normals is not None and len(body_normals) > 0, "cloth_body_normals non-empty in cache") or body_normals is None:
-    sys.exit(1)
+        def inside(point):
+            location, normal, _, _ = bvh.find_nearest(point)
+            return (point - location).dot(normal) < 0
 
-RAY_NUDGE = 1e-3
-clipping = 0
-checked = 0
+        limit = 0.10
 
-for vi, normal in zip(fitted_indices, body_normals):
-    n_len = np.linalg.norm(normal)
-    if not np.isfinite(n_len) or n_len < 1e-6:
-        continue
+    clipping = checked = 0
+    for vi in expected:
+        point = to_body @ cloth.data.vertices[vi].co
+        if np.isfinite(point).all():
+            clipping += int(inside(point))
+            checked += 1
+    _assert_true(checked == len(expected) and checked > 0, f"Checked every expected fitted vertex ({checked}/{len(expected)})")
+    if checked:
+        fraction = clipping / checked
+        _assert_true(fraction <= limit, f"Clipping at fitted vertices: {clipping}/{checked} ({fraction:.1%}) <= {limit:.1%}")
+    if _programmatic:
+        # A chord can enter the body even when both endpoints are outside.
+        vertices = cloth.data.vertices
+        midpoints = ((vertices[a].co + vertices[b].co) * 0.5 for a, b in (edge.vertices for edge in cloth.data.edges))
+        for label, points in (("edge midpoints", midpoints), ("face centers", (face.center for face in cloth.data.polygons))):
+            invalid = sum(not np.isfinite(q).all() or inside(q) for q in (to_body @ point for point in points))
+            _assert_equal(invalid, 0, f"Every fitted {label} sample is finite and outside the body")
 
-    co = cloth.data.vertices[vi].co
-    direction = mathutils.Vector(normal / n_len)
-    hit_loc, _, _, _ = bvh.ray_cast(co + direction * RAY_NUDGE, direction)
-    checked += 1
-    if hit_loc is not None:
-        clipping += 1
 
-total = len(fitted_indices)
-_assert_true(checked == total and checked > 0, f"clipping ray cast checked every fitted vertex ({checked}/{total})")
-if checked:
-    fraction = clipping / checked
-    _assert_true(fraction <= MAX_CLIP_FRACTION, f"clipping within tolerance: {clipping}/{checked} ({fraction:.1%}) <= {MAX_CLIP_FRACTION:.1%}")
+_check_clipping()
 
 cloth = bpy.data.objects[CLOTHING_NAME_LOCAL]
 
@@ -1273,4 +1297,5 @@ if _programmatic:
         _check_proxy_at_resolution_boundary()
 
 print(f"\n=== FIT PIPELINE SUITE {'PASSED' if _failed == 0 else 'FAILED'} ({_failed} failure(s)) ===")
+print("@@ECF_COMPLETE@@ suite_fit_pipeline.py")
 sys.exit(0 if _failed == 0 else 1)

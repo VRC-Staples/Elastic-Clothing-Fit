@@ -33,6 +33,10 @@ def main():
         )
     result = run_backend(blender, "rust", archive, inputs)
     print(f"PASS: Blender {result['blender']} native installation, disable, reinstall, Preview, cleanup and removal", flush=True)
+    if not args.body:
+        if result.get("avatar") is not True:
+            raise ValueError("Installed avatar checks did not complete.")
+        print("PASS: installed operators, settings, avatar skinning and packed textures", flush=True)
     if args.wheel:
         control = run_backend(blender, "pykdtree", archive, dict(inputs, fault="missing", wheel=str(args.wheel.resolve(strict=True))))
         if args.body and result["digests"] != control["digests"]:

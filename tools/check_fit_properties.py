@@ -70,6 +70,17 @@ def smoothing(order, motions, passes, blend):
     np.testing.assert_array_equal(got[isolated], motions[-1])
     np.testing.assert_array_equal(got[frozen], [0, 0, 0])
 
+    # A single pair's gradient is always its own median. At half the
+    # median threshold the pair saturates, at twice the median it stays
+    # flat. Keep both gaps above the absolute floor through eight passes.
+    pair = np.array([[0, 0, 0], [8, 0, 0]], dtype=float) + moves[0]
+    fit = PreparedFit(originals, pair, [a, b], edges[:1], originals[:2])
+    for threshold, ratio in ((0.5, 0.25), (2.0, 0.75)):
+        p = controls(disp_smooth_passes=passes, disp_smooth_min=0.125, disp_smooth_max=0.375, disp_smooth_threshold=threshold)
+        got = fit.evaluate(p)
+        np.testing.assert_array_equal(got[a] + got[b], pair.sum(axis=0))
+        np.testing.assert_array_equal(got[b] - got[a], [8 * ratio**passes, 0, 0])
+
 
 def neighbors(pool, points, query, k, scale):
     # Exact squared distances on a small lattice. Any permutation of tied

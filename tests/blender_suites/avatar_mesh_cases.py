@@ -1,5 +1,6 @@
 """Disposable avatar fixtures for the Tools operators."""
 
+from contextlib import ExitStack
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -228,21 +229,31 @@ def _check_transforms():
         assert tuple(key.data[1].co) == (1, 0.25, 0)
         guarded.modifiers.remove(modifier)
 
-    # Fail after all mesh writes and the armature bake. The same shape key,
-    # reflected winding and object channels must still describe the source.
-    reset = avatar_mesh._reset_channels
+    # Interrupt the commit only once the writes are visible in Blender.
+    # An earlier validation failure would leave the same pristine scene.
     winding = [tuple(face.vertices) for face in clothing.data.polygons]
+    interrupted = False
 
-    def fail_after_rig(obj, rollback):
-        reset(obj, rollback)
-        if obj == rig:
-            raise RuntimeError("Failed after resetting the rig")
+    class InterruptCommit(ExitStack):
+        def pop_all(self):
+            nonlocal interrupted
+            if (tuple(rig.location) == (0, 0, 0)
+                    and tuple(rig.data.bones["Root"].head_local) == (1, -2, 3)
+                    and tuple(clothing.data.vertices[0].co) == (4, 5, 6)
+                    and [tuple(face.vertices) for face in clothing.data.polygons] != winding
+                    and tuple(key.data[1].co) != (1, 0.25, 0)):
+                interrupted = True
+                raise RuntimeError("Interrupted transform commit")
+            return super().pop_all()
 
-    with patch.object(avatar_mesh, "_reset_channels", fail_after_rig):
-        assert bpy.ops.efit.apply_transforms(scope="RIG") == {"CANCELLED"}
+    with patch.object(avatar_mesh, "ExitStack", InterruptCommit):
+        result = bpy.ops.efit.apply_transforms(scope="RIG")
+    assert interrupted, "Apply Transforms never reached the fault after baking the meshes and rig"
+    assert result == {"CANCELLED"}
     assert tuple(rig.location) == (1, -2, 3) and tuple(clothing.scale) == (-1, 2, 0.5)
     assert tuple(key.data[1].co) == (1, 0.25, 0)
     assert [tuple(face.vertices) for face in clothing.data.polygons] == winding
+    np.testing.assert_array_equal(helper.matrix_world, helper_world)
     np.testing.assert_array_equal(_bone_ends(rig), bones)
     for obj, expected in points.items():
         np.testing.assert_array_equal(_world_points(obj), expected)

@@ -709,6 +709,6 @@ _assert_true("ECF_Align8_Mesh" not in bpy.data.objects, "STEP 8 parented mesh cl
 _assert_true("ECF_Align8_UnparentedMesh" not in bpy.data.objects, "STEP 8 unparented mesh cleaned up")
 
 print("\n=== STEP 8 COMPLETE ===")
-print("\n=== ALL ARMATURE TOOLS TESTS COMPLETE ===")
+print("@@ECF_COMPLETE@@ suite_armature_tools.py")
 
 sys.exit(0 if _failed == 0 else 1)

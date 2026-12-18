@@ -7,6 +7,11 @@ import json
 from pathlib import Path
 import platform
 
+if __package__:
+    from .verification_coverage import coverage_rows
+else:
+    from verification_coverage import coverage_rows
+
 
 @dataclass
 class Result:
@@ -15,6 +20,19 @@ class Result:
     notes: list[str] = field(default_factory=list)
     skips: list[str] = field(default_factory=list)
     metrics: list[dict] = field(default_factory=list)
+    trace: list = field(default_factory=list)
+
+
+def compare_trace(results, model, implementation):
+    if model not in results or results[model].status != "Passed":
+        return
+    expected, actual = results[model].trace, results[implementation]
+    if actual.status == "Passed":
+        if not expected or actual.trace != expected:
+            actual.status = "Failed"
+            actual.detail = f"{model} expected {expected!r}, observed {actual.trace!r}"
+        else:
+            actual.notes.append(f"Matched {len(expected)} states from {model}: {expected!r}")
 
 
 _TITLES = {
@@ -42,7 +60,7 @@ _TITLES = {
     "geometry": "Mesh, armature and surface operations",
     "updater": "Update event orders",
     "release": "Archives, reports and restart handoffs",
-    "quality": "Two-panel garment",
+    "quality": "Two-panel garment, layered strap and folded strip",
     "clearance": "Classic vs. Constrained",
     "regions": "Seams, attachments, frozen panels and recovery",
     "pose": "Current pose and corrective copies",
@@ -89,10 +107,25 @@ def _evidence(key, result):
 <small>Check group: <code>--check {key}</code></small></details>'''
 
 
+def _coverage(title, rows):
+    items = []
+    for row in rows:
+        names = ", ".join(row["contracts"])
+        groups = ", ".join(row["groups"])
+        gaps = ", ".join(row["missing_or_failed"])
+        skips = ", ".join(row["with_skips"])
+        notice = (" · Missing or failed: " + gaps if gaps else "") + (" · Skips: " + skips if skips else "")
+        items.append(f'<li>{escape(names)}<br><small>{escape(groups)}</small><span class="skip">{escape(notice)}</span></li>')
+    count = sum(len(row["contracts"]) for row in rows)
+    return f'<details><summary>{escape(title)} ({count})</summary><ul>{"".join(items)}</ul></details>'
+
+
 def write_report(folder: Path, results: dict[str, Result]) -> None:
     timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     host = f"{platform.system()} {platform.machine()} · Python {platform.python_version()}"
     report = {"time": timestamp, "host": host, "checks": {key: asdict(row) for key, row in results.items()}}
+    report["coverage"] = coverage_rows(results)
+    coverage = "".join(_coverage(title, rows) for title, rows in report["coverage"].items())
     (folder / "results.json").write_text(json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8")
     failed = sum(r.status == "Failed" for r in results.values())
     passed = sum(r.status == "Passed" for r in results.values())
@@ -110,9 +143,12 @@ def write_report(folder: Path, results: dict[str, Result]) -> None:
 <title>Elastic Clothing Fit · Verification</title><style>{css}</style>
 <main><header><small>Elastic Clothing Fit / {timestamp} · {escape(host)}</small>
 <h1>Application verification</h1><strong class="{'Failed' if failed else 'Passed'}">{summary}</strong>
-<nav>{'<a href="#garment">Garment measurements</a>' if metrics else ''}<a href="#checks">Check results</a><a href="#scope">Limits</a></nav></header>
+<nav>{'<a href="#garment">Garment measurements</a>' if metrics else ''}<a href="#checks">Check results</a><a href="#coverage">Coverage</a><a href="#scope">Limits</a></nav></header>
 {'' if failed else metrics}
 <section id="checks"><h2>Check results</h2>{evidence}</section>{metrics if failed else ''}
+<section id="coverage"><h2>Coverage map</h2>
+<p>Each row lists related checks, not a pass for every control or path. Only the trace comparisons in the results replay model states.
+The private CLI runs locally, outside public CI.</p>{coverage}</section>
 <section id="scope"><h2>What this run covers</h2>
 <p>TLA+ explores finite models. Lean proves exact mathematical statements under assumptions. Neither runs Blender or proves its floating-point results.</p>
 <p>Bounded checks cover the listed inputs. Generated cases and garment samples can expose bugs, but cannot rule out clipping on other outfits.</p>

@@ -2,7 +2,7 @@
 
 import argparse
 from datetime import datetime, timezone
-from hashlib import file_digest, sha256
+from hashlib import sha256
 import json
 import math
 import os
@@ -17,8 +17,10 @@ from xml.etree import ElementTree
 from blender_outcome import evaluate_blender_output
 from blender_runtime import blender_version, host_environment, offline_flags
 from functional_regression import MINIMUM_TOTAL_CHECKS, REQUIRED_SUITES
-from verification_report import Result, write_report
-from verify_run_all_json import DEFAULT_REQUIRED_SUITES, verify_payload
+from verification_coverage import MODEL_EVIDENCE, check_surface
+from verification_report import Result, compare_trace, write_report
+from verification_traces import PATHS, prepare_replay, read_replay
+from verify_run_all_json import DEFAULT_REQUIRED_SUITES, verify_identity, verify_payload
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -30,7 +32,7 @@ NATIVE = {
     "fit": ("check_fit_contracts.py", {"prepared_fit": 2304, "fit_lifecycle": 625, "saved_rows": 18}),
     "geometry": ("check_geometry_tools.py", {"split_join": 8, "armature_merge": 32, "surface": 6, "collapsed_proxy": 3}),
     "avatar": ("check_avatar_tools.py", {
-        "fit_slider": 1, "seam_and_custom_selection": 1, "reduction_modes": 5, "protected_vertices": 1,
+        "fit_slider": 1, "seam_and_custom_selection": 4, "reduction_modes": 5, "reduction_history": 2, "protected_vertices": 1,
         "shared_budget": 1, "reduction_collections": 1, "avatar_pose_cases": 1, "avatar_materials_cases": 1,
         "avatar_atlas_cases": 1, "avatar_mesh_cases": 1, "avatar_bones_cases": 1, "avatar_face_cases": 1,
         "avatar_repair_cases": 1, "avatar_import_cases": 1, "avatar_archive_cases": 1,
@@ -38,7 +40,7 @@ NATIVE = {
 }
 HOST = {
     "updater": ("check_update_attempts.py", "PASS: 12,870 schedules of 13 events."),
-    "release": ("_check_release_contracts.py", "PASS: 512 regression reports, 24 archive-note cases, 144 restart handoffs"),
+    "release": ("_check_release_contracts.py", "PASS: 2048 regression reports, 24 archive-note cases, 144 restart handoffs"),
 }
 MODELS = {
     "preview-model": "FitLifecycle",
@@ -69,7 +71,7 @@ PROOFS = {
     ),
 }
 MEASUREMENTS = {
-    "quality": ("check_fit_quality.py", "@@ECF_QUALITY@@ ", 1),
+    "quality": ("check_fit_quality.py", "@@ECF_QUALITY@@ ", 5),
     "decimation": ("check_decimation.py", "@@ECF_DECIMATION@@ ", 3),
     "clearance": ("check_clearance.py", "@@ECF_CLEARANCE@@ ", 6),
     "trials": ("check_refinement.py", "@@ECF_TRIALS@@ ", 4),
@@ -138,7 +140,7 @@ def _receipt(output, marker):
     return payload
 
 
-def _model(name, scratch, logs):
+def _model(name, scratch, logs, row):
     directory = ROOT / "tests" / "tla"
     for suffix in (".tla", ".cfg"):
         files = {path.stem for path in directory.glob("*" + suffix)}
@@ -153,11 +155,22 @@ def _model(name, scratch, logs):
     work.mkdir()
     for suffix in (".tla", ".cfg"):
         shutil.copyfile(directory / (module + suffix), work / (module + suffix))
-    command = ["java", "-Xmx512m", "-XX:+UseParallelGC", "-cp", str(jar), "tlc2.TLC", "-workers", "1", "-config", module + ".cfg", module + ".tla"]
-    output = run_process(command, work, logs, name)
+    declarations = (work / (module + ".cfg")).read_text(encoding="utf-8").split()
+    properties = [word for word in declarations[4:] if word not in {"INVARIANTS", "INVARIANT", "PROPERTIES", "PROPERTY"}]
+    if set(MODELS) != MODEL_EVIDENCE.keys() or sorted(properties) != sorted(MODEL_EVIDENCE[name][1].split()):
+        raise ValueError(f"Unmapped or missing model properties in {module}: {properties}")
+    command = ["java", "-Xmx512m", "-XX:+UseParallelGC", "-cp", str(jar), "tlc2.TLC", "-workers", "1"]
+    output = run_process([*command, "-config", module + ".cfg", module + ".tla"], work, logs, name)
     stats = re.search(r"([\d,]+) distinct states found, 0 states left on queue", output)
     if "Model checking completed. No error has been found." not in output or not stats:
         raise RuntimeError(f"TLC did not finish exploring {module}. See {name}.log.")
+    if name in PATHS or name == "release-model":
+        prepare_replay(work, module, name)
+        # Replay terminates at the last requested state. The unrestricted run above checks deadlock.
+        replay = run_process([*command, "-deadlock", "Replay.tla"], work, logs, name + "-replay")
+        row.trace = read_replay(replay, name)
+        if name == "release-model":
+            row.notes.append("The JSON verifier agreed with TLC on 648 report cases.")
     return f"TLA+ · {module}: {stats[1]} distinct states"
 
 
@@ -165,6 +178,8 @@ def _lean(scratch, logs):
     portable = TOOLS / "lean-4.24.0-windows" / "bin" / "lean.exe"
     lean = os.environ.get("ECF_LEAN") or (str(portable) if portable.is_file() else "lean")
     verified = []
+    if {path.stem for path in (ROOT / "tests" / "lean").glob("*.lean")} != PROOFS.keys():
+        raise ValueError("Lean modules and proof registry disagree.")
     for module, theorems in PROOFS.items():
         # Ask Lean for the transitive axioms of each exported result. An empty
         # file, missing theorem or custom axiom must not count as a proof.
@@ -189,10 +204,14 @@ def _properties(directory, scratch, logs):
     return f"GENERATED · {sum(counts.values()):,} cases: " + ", ".join(f"{n} {k}" for k, n in counts.items())
 
 
-def run_native(name: str, blender: Path, scratch: Path, logs: Path, native_dir: Path | None) -> str:
+def run_native(name: str, blender: Path, scratch: Path, logs: Path, native_dir: Path | None, row: Result) -> str:
     script, expected = NATIVE[name]
     output = run_blender(blender, script, scratch, logs, native_dir=native_dir if name == "regions" else None)
     counts = _receipt(output, "@@ECF_CONTRACTS@@ ")
+    if name in ("fit", "controls"):
+        row.trace = _receipt(output, "@@ECF_TRACE@@ ")["states"]
+    if name == "controls":
+        check_surface(_receipt(output, "@@ECF_SURFACE@@ "))
     if counts != expected or any(type(value) is not int for value in counts.values()):
         raise RuntimeError(f"Unexpected {name} contract counts: {counts!r}")
     return "BOUNDED · " + ", ".join(f"{n:,} {key.replace('_', ' ')}" for key, n in counts.items())
@@ -223,10 +242,16 @@ def _metric_limits(name):
                 for error in (("area_error", "depth_error") if baseline else ("gap_error",)):
                     limits[prefix + error] = 0.01
         return limits
-    return {
+    limits = {
         "max_penetration_depth": 0, "max_clearance_error": 0.5, "max_edge_distortion": 20, "inverted_or_collapsed_triangles": 0,
         "absolute_area_change": 5, "max_seam_separation": 0.01, "median_fit_runtime": None, "peak_traced_fit_memory": None,
     }
+    for solver in ("classic", "constrained"):
+        for key in ("position", "layer_gap", "strap_width"):
+            limits[f"layered_{solver}_max_{key}_error"] = 0.01
+        limits[f"folded_{solver}_max_position_error"] = 0.01
+        limits[f"folded_{solver}_max_edge_distortion"] = 16.0
+    return limits
 
 
 def _measure(name, blender, scratch, logs, row, native_dir):
@@ -269,16 +294,16 @@ def run_suites(blender: Path, scratch: Path, logs: Path, row: Result, native_dir
     for suite in REQUIRED_SUITES:
         try:
             output = run_blender(blender, suite.script, scratch, logs, native_dir=native_dir)
-            outcome = evaluate_blender_output(output, 0)
-            if not outcome.ok:
-                details = "\n".join(outcome.failures) or "No passing checks."
-                raise RuntimeError(details)
-            passed += outcome.passed
-            skips = [line.strip() for line in output.splitlines() if line.lstrip().startswith("[SKIP]")]
-            if any(not skip.removeprefix("[SKIP]").strip() for skip in skips):
+            outcome = evaluate_blender_output(output, 0, script=suite.script)
+            row.skips.extend(f"{suite.name}: {reason}" for reason in outcome.skip_reasons)
+            if not outcome.completed:
+                raise RuntimeError("Missing, duplicate or incorrect final checkpoint.")
+            if not all(outcome.skip_reasons):
                 raise RuntimeError("A skipped check has no reason.")
+            if not outcome.ok:
+                raise RuntimeError("\n".join(outcome.failures) or "No passing checks.")
+            passed += outcome.passed
             row.notes.append(f"{suite.name}: {outcome.passed} passed")
-            row.skips.extend(f"{suite.name}: {skip}" for skip in skips)
         except (OSError, RuntimeError) as exc:
             errors.append(f"{suite.name}: {exc}")
     if errors:
@@ -288,24 +313,21 @@ def run_suites(blender: Path, scratch: Path, logs: Path, row: Result, native_dir
     return f"FUNCTIONAL · {passed} checks in {len(REQUIRED_SUITES)} offline source suites"
 
 
-def _packaged_report(path, row, archive, blender):
+def _packaged_report(path, row, archive, blender, *, fresh=False):
     payload = json.loads(path.read_text(encoding="utf-8"))
     errors = verify_payload(payload, expected_suites=len(REQUIRED_SUITES), min_checks=MINIMUM_TOTAL_CHECKS, required_suite_names=DEFAULT_REQUIRED_SUITES)
     if errors:
         raise RuntimeError("\n".join(errors))
     if archive is None:
         raise ValueError("Use --archive with --functional-report.")
-    with archive.open("rb") as stream:
-        digest = file_digest(stream, "sha256").hexdigest()
-    if payload.get("archive_sha256") != digest:
-        raise ValueError("The functional report does not identify the selected archive. Rerun tests/run_all.py with --zip.")
-    if blender is None or payload.get("blender_version") != list(blender_version(blender)):
-        raise ValueError("The functional report is not from the selected Blender version.")
+    if blender is None:
+        raise ValueError("Select Blender to verify the report's Blender version.")
+    verify_identity(payload, archive, ".".join(map(str, blender_version(blender))))
     for suite in payload["suites"]:
         row.notes.append(f"{suite['name']}: {suite['passed']} passed")
-        if suite["skipped"]:
-            row.skips.append(f"{suite['name']}: {suite['skip_reason']}")
-    return f"FUNCTIONAL · {payload['total_passed']} checks in the supplied installed ZIP report (not rerun)"
+        row.skips.extend(f"{suite['name']}: {reason}" for reason in suite["skip_reasons"])
+    source = "installed ZIP" if fresh else "supplied installed ZIP report (not rerun)"
+    return f"FUNCTIONAL · {payload['total_passed']} checks in the {source}"
 
 
 def _host_tests(logs, row):
@@ -321,7 +343,10 @@ def _host_tests(logs, row):
     for case in cases:
         skip = case.find("skipped")
         if skip is not None:
-            row.skips.append(f"{case.get('name')}: {skip.get('message')}")
+            reason = (skip.get("message") or "").strip()
+            if not reason:
+                raise ValueError(f"{case.get('name')} skipped without a reason")
+            row.skips.append(f"{case.get('name')}: {reason}")
     if len(cases) <= len(row.skips) or any(case.find("failure") is not None or case.find("error") is not None for case in cases):
         raise ValueError("The host test receipt contains failures or no passing tests.")
     return f"HOST · {len(cases) - len(row.skips)} Python tests passed"
@@ -335,12 +360,23 @@ def _installation(args, scratch, logs, row):
     if archive is None:
         members = build_native.archive_members(args.native_dir, host_only=True)
         archive = deploy._build_zip(deploy._read_version() + "-local", native_members=members, output_dir=scratch)
-    command = [sys.executable, "-B", str(ROOT / "tools/check_installed.py"), "--blender", str(args.blender), "--zip", str(archive.resolve())]
-    output = run_process(command, scratch, logs, "installation")
+    else:
+        archive = Path(shutil.copyfile(archive, scratch / "candidate.zip"))
+    target = ["--blender", str(args.blender), "--zip", str(archive.resolve())]
+    output = run_process([sys.executable, "-B", str(ROOT / "tools/check_installed.py"), *target], scratch, logs, "installation")
     receipts = [line.removeprefix("PASS: ") for line in output.splitlines() if line.startswith("PASS: ")]
-    if len(receipts) != 4:
+    expected = {f"{fault} library without a wheel selects Blender KDTree" for fault in ("missing", "corrupt", "incompatible")}
+    expected.add("installed operators, settings, avatar skinning and packed textures")
+    if len(receipts) != 5 or not receipts[0].startswith("Blender ") or set(receipts[1:]) != expected:
         raise RuntimeError("Missing installation or fallback results.")
     row.notes.extend(receipts)
+    if not args.functional_report and (not args.check or "blender-suites" in args.check):
+        report = logs / "installed-suites.json"
+        run_process([sys.executable, "-B", str(ROOT / "tests/run_all.py"), *target, "--programmatic", "--json-out", str(report)],
+                    scratch, logs, "installed-suites")
+        row.notes.append(_packaged_report(report, row, archive, args.blender, fresh=True))
+    if args.functional_report:
+        args.archive = archive
     return f"INSTALLED · {archive.name} in disposable Blender profiles"
 
 
@@ -348,7 +384,7 @@ def _check(name, args, scratch, logs, row):
     if name == "host":
         return _host_tests(logs, row)
     if name in MODELS:
-        return _model(name, scratch, logs)
+        return _model(name, scratch, logs, row)
     if name == "lean":
         return _lean(scratch, logs)
     if name == "properties":
@@ -358,13 +394,15 @@ def _check(name, args, scratch, logs, row):
         output = run_process([sys.executable, "-B", str(ROOT / "tools" / filename)], scratch, logs, name)
         if not output.strip().startswith(expected):
             raise RuntimeError(f"Unexpected {name} result: {output.strip()!r}")
-        return f"BOUNDED · {output.strip().removeprefix('PASS: ')}"
+        if name == "updater":
+            row.trace = _receipt(output, "@@ECF_TRACE@@ ")["states"]
+        return f"BOUNDED · {output.splitlines()[0].removeprefix('PASS: ')}"
     if name == "blender-suites" and args.functional_report:
         return _packaged_report(args.functional_report, row, args.archive, args.blender)
     if args.blender is None:
         raise RuntimeError("Blender not found. Pass --blender with the path to an existing executable.")
     if name in NATIVE:
-        return run_native(name, args.blender, scratch, logs, args.native_dir)
+        return run_native(name, args.blender, scratch, logs, args.native_dir, row)
     if name == "installation":
         return _installation(args, scratch, logs, row)
     if name in MEASUREMENTS:
@@ -384,6 +422,9 @@ def run_checks(args, scratch: Path, logs: Path) -> int:
                 row.notes.append("Blender " + ".".join(map(str, blender_version(args.blender))))
             row.detail = _check(name, args, scratch, logs, row)
             row.status = "Passed"
+            for model, (implementation, *_) in PATHS.items():
+                if name == implementation:
+                    compare_trace(results, model, name)
         except (OSError, RuntimeError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as exc:
             row.status = "Failed"
             row.detail = str(exc)
@@ -409,6 +450,8 @@ def main() -> int:
     parser.add_argument("--functional-report", type=Path, help="Validate a tests/run_all.py JSON receipt instead of rerunning source suites.")
     parser.add_argument("--log-dir", type=Path, help="New directory for HTML, JSON and logs. Full runs default to artifacts/verification/<UTC time>.")
     args = parser.parse_args()
+    if args.functional_report and not args.archive:
+        parser.error("Use --archive with --functional-report.")
     if args.models:
         args.check = [*MODELS, *(args.check or [])]
     if args.native_dir is None and (not args.check or {"properties", "installation"}.intersection(args.check)):

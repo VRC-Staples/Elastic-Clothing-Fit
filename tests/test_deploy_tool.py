@@ -278,17 +278,26 @@ def test_archive_metadata_requires_a_blender_minimum_in_bl_info(tmp_path):
         [(1, "[PASS] before abnormal exit"), (0, "[PASS] next phase")],
         [(0, "[PASS] first phase"), (2, "[PASS] before abnormal exit")],
         [(0, ""), (0, "[PASS] next phase")],
+        [(0, "[PASS] early"), (0, "[PASS] next phase")],
+        [(0, "[PASS] first phase\n[SKIP] optional\n[SKIP]"), (0, "[PASS] next phase")],
     ],
-    ids=["first-phase-nonzero", "second-phase-nonzero", "empty-phase"],
+    ids=["first-phase-nonzero", "second-phase-nonzero", "empty-phase", "early-success", "blank-skip"],
 )
 def test_deployment_rejects_incomplete_phases(monkeypatch, phases):
     results = iter(phases)
-    monkeypatch.setattr(deploy, "_run_phase", lambda *_args: next(results))
+
+    def run_phase(_blender, script, *_args):
+        code, output = next(results)
+        if output != "[PASS] early":
+            output += f"\n@@ECF_COMPLETE@@ {script.name}"
+        return code, output
+
+    monkeypatch.setattr(deploy, "_run_phase", run_phase)
     assert deploy._run_tests("test-blender", pathlib.Path("test.zip")) == 1
 
 
 def test_deployment_accepts_two_completed_phases(monkeypatch):
-    monkeypatch.setattr(deploy, "_run_phase", lambda *_args: (0, "[PASS] completed check\n[SKIP]"))
+    monkeypatch.setattr(deploy, "_run_phase", lambda _, script, *_args: (0, f"[PASS] completed check\n[SKIP] optional\n@@ECF_COMPLETE@@ {script.name}"))
     assert deploy._run_tests("test-blender", pathlib.Path("test.zip")) == 0
 
 
@@ -299,7 +308,11 @@ def test_deployment_reports_failed_checks_even_with_successful_exit(monkeypatch,
             (0, "[PASS] next phase"),
         ]
     )
-    monkeypatch.setattr(deploy, "_run_phase", lambda *_args: next(phases))
+    def run_phase(_blender, script, *_args):
+        code, output = next(phases)
+        return code, output + f"\n@@ECF_COMPLETE@@ {script.name}"
+
+    monkeypatch.setattr(deploy, "_run_phase", run_phase)
     assert deploy._run_tests("test-blender", pathlib.Path("test.zip")) == 1
     output = capsys.readouterr().out
     assert "  [PHASE_1] [FAIL] efit_props not found\n" in output
@@ -328,7 +341,8 @@ def test_test_installations_share_a_disposable_profile_and_never_clean_the_live_
         else:
             marker.write_bytes(b"first phase")
         profiles.append((config, scripts))
-        return subprocess.CompletedProcess(command, 0, "[PASS] tested", "")
+        script = pathlib.Path(command[command.index("--python") + 1]).name
+        return subprocess.CompletedProcess(command, 0, f"[PASS] tested\n@@ECF_COMPLETE@@ {script}", "")
 
     monkeypatch.setattr(deploy.subprocess, "run", execute)
     if functional:
@@ -352,7 +366,7 @@ def test_install_reports_uninstall_check_failure_and_still_clears_cache(monkeypa
             "test_deployment_uninstall.py": "[PASS] checked preferences\n[FAIL] could not disable old addon",
             "test_deployment_install.py": "[PASS] installed new addon",
         }[script]
-        return subprocess.CompletedProcess(command, 0, stdout, "")
+        return subprocess.CompletedProcess(command, 0, stdout + f"\n@@ECF_COMPLETE@@ {script}", "")
 
     monkeypatch.setattr(deploy.subprocess, "run", execute)
     assert deploy._run_install("test-blender", pathlib.Path("test.zip")) == 1

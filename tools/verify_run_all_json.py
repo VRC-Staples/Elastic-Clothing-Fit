@@ -2,14 +2,16 @@
 from __future__ import annotations
 
 import argparse
+from hashlib import file_digest
 import json
 from pathlib import Path
+import sys
 from typing import Any
 
 if __package__:
-    from .functional_regression import MINIMUM_TOTAL_CHECKS, REQUIRED_SUITES
+    from .functional_regression import MINIMUM_TOTAL_CHECKS, REQUIRED_SUITES, suite_fingerprint
 else:
-    from functional_regression import MINIMUM_TOTAL_CHECKS, REQUIRED_SUITES
+    from functional_regression import MINIMUM_TOTAL_CHECKS, REQUIRED_SUITES, suite_fingerprint
 
 DEFAULT_REQUIRED_SUITES = [suite.name for suite in REQUIRED_SUITES]
 
@@ -97,15 +99,16 @@ def verify_payload(
             errors.append(f"{prefix} did not exit successfully or returncode is missing")
         if suite.get("timed_out") is not False:
             errors.append(f"{prefix} timed out or timeout evidence is missing")
+        if suite.get("completed") is not True:
+            errors.append(f"{prefix} did not reach its final checkpoint")
         if passed == 0:
             errors.append(f"{prefix} completed no passing checks")
         skipped = suite.get("skipped")
         if not isinstance(skipped, bool):
             errors.append(f"{prefix}.skipped must be a bool")
-        elif skipped:
-            reason = suite.get("skip_reason")
-            if not isinstance(reason, str) or not reason.strip():
-                errors.append(f"{prefix} skipped checks without a reason")
+        reasons = suite.get("skip_reasons")
+        if not isinstance(reasons, list) or bool(reasons) != skipped or any(not isinstance(r, str) or not r.strip() for r in reasons):
+            errors.append(f"{prefix} has inconsistent or unexplained skips")
         failures = suite.get("failures")
         if not isinstance(failures, list) or not all(isinstance(line, str) for line in failures):
             errors.append(f"{prefix}.failures must be a list of strings")
@@ -149,12 +152,28 @@ def verify_payload(
     return errors
 
 
+def verify_identity(payload, archive: Path | None, version: str):
+    if payload.get("programmatic") is not True or payload.get("suite_sha256") != suite_fingerprint():
+        raise ValueError("The functional report is not from the current programmatic suites.")
+    if payload.get("platform") != sys.platform:
+        raise ValueError("The functional report is not from the current platform.")
+    if archive is not None:
+        with archive.open("rb") as stream:
+            digest = file_digest(stream, "sha256").hexdigest()
+        if payload.get("archive_sha256") != digest:
+            raise ValueError("The functional report does not identify the selected archive. Rerun tests/run_all.py with --zip.")
+    if payload.get("blender_version") != [int(part) for part in version.split(".")]:
+        raise ValueError("The functional report is not from the selected Blender version.")
+
+
 def verify_json_file(
     json_path: Path,
     *,
     expected_suites: int,
     min_checks: int,
     required_suite_names: list[str] | None = None,
+    archive: Path | None = None,
+    blender_version: str | None = None,
 ) -> list[str]:
     """Load and verify a JSON artifact, returning invariant violations."""
     try:
@@ -167,17 +186,27 @@ def verify_json_file(
     except json.JSONDecodeError as exc:
         return [f"Invalid JSON in '{json_path}' at line {exc.lineno}, column {exc.colno}: {exc.msg}"]
 
-    return verify_payload(
+    errors = verify_payload(
         payload,
         expected_suites=expected_suites,
         min_checks=min_checks,
         required_suite_names=required_suite_names,
     )
+    if archive and not blender_version:
+        errors.append("Use --blender-version with --archive.")
+    elif not errors and blender_version:
+        try:
+            verify_identity(payload, archive, blender_version)
+        except (OSError, ValueError) as exc:
+            errors.append(str(exc))
+    return errors
 
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Validate tests/run_all.py --json-out artifacts for nightly CI.")
     parser.add_argument("--json", required=True, help="Path to run_all JSON artifact.")
+    parser.add_argument("--archive", type=Path, help="Require this ZIP's SHA-256 digest.")
+    parser.add_argument("--blender-version", help="Require this Blender version and the current programmatic suites.")
     parser.add_argument(
         "--expected-suites",
         type=int,
@@ -217,6 +246,8 @@ def main(argv: list[str] | None = None) -> int:
         expected_suites=args.expected_suites,
         min_checks=args.min_checks,
         required_suite_names=required_suite_names,
+        archive=args.archive,
+        blender_version=args.blender_version,
     )
 
     if errors:

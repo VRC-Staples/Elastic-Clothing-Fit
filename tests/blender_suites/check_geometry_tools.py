@@ -29,10 +29,17 @@ def mesh_object(name, points, faces):
 
 def face_signature(obj):
     mesh = obj.data
-    return Counter(
-        (mesh.materials[face.material_index].name, frozenset(tuple(obj.matrix_world @ mesh.vertices[index].co) for index in face.vertices))
-        for face in mesh.polygons
-    )
+    uv = mesh.uv_layers.active.data
+    signature = Counter()
+    for face in mesh.polygons:
+        corners = tuple(
+            (tuple(obj.matrix_world @ mesh.vertices[mesh.loops[i].vertex_index].co), tuple(uv[i].uv))
+            for i in face.loop_indices
+        )
+        # Blender may rotate the first loop but must not reverse the face.
+        first = corners.index(min(corners))
+        signature[mesh.materials[face.material_index].name, corners[first:] + corners[:first]] += 1
+    return signature
 
 
 def check_split_join(labels):
@@ -46,9 +53,18 @@ def check_split_join(labels):
     try:
         for material in materials:
             obj.data.materials.append(material)
-        for face, label in zip(obj.data.polygons, labels):
+        # Each quad starts at its lower-left corner and has its own UV island,
+        # so even a shared vertex has a different UV on each side of the seam.
+        uv = obj.data.uv_layers.new(name="UVMap")
+        expected = Counter()
+        for x, label in enumerate(labels):
+            face = obj.data.polygons[x]
             face.material_index = label
-        expected = Counter((materials[label].name, frozenset(points[i] for i in face)) for label, face in zip(labels, faces))
+            island = tuple(((2 * x + u) / 8, v / 2) for u, v in ((0, 0), (1, 0), (1, 1), (0, 1)))
+            for i, coord in zip(face.loop_indices, island, strict=True):
+                uv.data[i].uv = coord
+            corners = tuple((points[index], coord) for index, coord in zip(faces[x], island, strict=True))
+            expected[materials[label].name, corners] += 1
         select(obj)
         settings = bpy.context.scene.efit_props
         settings.mesh_split_mode = "BY_MATERIAL"
@@ -61,12 +77,12 @@ def check_split_join(labels):
             signature = face_signature(output)
             assert len({name for name, _ in signature}) == 1, f"Material split mixed faces {labels}"
             split_faces.update(signature)
-        assert split_faces == expected, f"Material split changed faces {labels}"
+        assert split_faces == expected, f"Material split changed face geometry, winding, UVs or materials {labels}"
         if len(outputs) > 1:
             select(*sorted(outputs, key=lambda part: part.name))
             assert bpy.ops.efit.mesh_join() == {"FINISHED"}, f"Mesh join {labels} did not finish"
             (joined,) = set(bpy.context.scene.objects) - old_objects
-            assert face_signature(joined) == expected, f"Mesh join changed faces {labels}"
+            assert face_signature(joined) == expected, f"Mesh join changed face geometry, winding, UVs or materials {labels}"
         else:
             select(obj)
             assert not bpy.ops.efit.mesh_join.poll(), "Join must require two meshes"

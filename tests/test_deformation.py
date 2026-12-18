@@ -38,17 +38,22 @@ def settings(**changes):
 
 
 def test_prepared_fit_reuses_follow_queries_until_count_or_backend_changes(numeric):
-    calls = []
-
     class BatchTree:
-        def __init__(self, _points):
-            calls.append("build")
+        builds = queries = 0
 
-        def query(self, _points, k):
-            calls.append(k)
-            if k == 1:
-                return np.array([1], dtype=np.float32), np.array([0])
-            return np.array([[1, 3]], dtype=np.float32), np.array([[0, 1]])
+        def __init__(self, points):
+            type(self).builds += 1
+            self.points = points
+
+        def query(self, points, k):
+            type(self).queries += 1
+            distances = np.linalg.norm(points[:, None] - self.points, axis=2)
+            rows = distances.argsort(axis=1)[:, :k]
+            return np.take_along_axis(distances, rows, axis=1), rows
+
+        @classmethod
+        def work(cls):
+            return cls.builds, cls.queries
 
     class OtherBatchTree(BatchTree):
         pass
@@ -61,21 +66,32 @@ def test_prepared_fit_reuses_follow_queries_until_count_or_backend_changes(numer
     full = settings(fit_amount=1.0, follow_strength=1.0, follow_neighbors=8)
     half = settings(fit_amount=0.5, follow_strength=0.5, follow_neighbors=2)
     one = settings(fit_amount=1.0, follow_strength=1.0, follow_neighbors=1)
+    # At distances 1 and 3 the inverse-distance mean is (3*4 + 8)/4.
     assert prepared.evaluate(full)[2, 2] == pytest.approx(5.0)
+    warm = backend.work()
+    assert min(warm) > 0
     assert prepared.evaluate(half)[2, 2] == pytest.approx(1.25)
-    assert calls == ["build", 2]
+    assert backend.work() == warm, "Slider edits and equivalent neighbor limits must reuse the search"
 
     assert prepared.evaluate(one)[2, 2] == 4.0
+    assert backend.builds == warm[0], "Changing the neighbor count need not rebuild the tree"
     backend = OtherBatchTree
+    previous_queries = backend.queries
     assert prepared.evaluate(one)[2, 2] == 4.0
-    other = numeric.PreparedFit(*args, preserved_indices=[2], follow_backend=lambda: backend)
-    assert other.evaluate(one)[2, 2] == 4.0
-    assert calls == ["build", 2, 1, "build", 1, "build", 1]
+    assert backend.queries > previous_queries, "The replacement backend must supply its own neighbors"
 
-    calls.clear()
+    # The same fitted rows with a different preserved point have the opposite nearest neighbor.
+    shifted = original.copy()
+    shifted[2, 0] = 3.0
+    other = numeric.PreparedFit(shifted, *args[1:], preserved_indices=[2], follow_backend=lambda: backend)
+    np.testing.assert_array_equal(other.evaluate(one)[2], [3, 0, 8])
+    warm = backend.work()
+    np.testing.assert_array_equal(prepared.evaluate(one)[2], [1, 0, 4])
+    assert backend.work() == warm, "A second Prepared fit must not evict the first fit's search"
+
     prepared.clear_follow_cache()
     assert prepared.evaluate(one)[2, 2] == 4.0
-    assert calls == ["build", 1]
+    assert backend.builds > warm[0] and backend.queries > warm[1], "A cold evaluation must rebuild the search"
 
 
 def test_sparse_fitted_rows_scatter_to_their_vertices_without_mutating_inputs(numeric):
@@ -102,6 +118,26 @@ def test_smoothing_keeps_isolated_vertices_and_does_not_borrow_another_session_t
     np.testing.assert_array_equal(result[[7, 2, 5]], [[1.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 8.0, 0.0]])
     np.testing.assert_array_equal(isolated.evaluate(p)[[7, 2, 5]], displacement)
     np.testing.assert_array_equal(connected.evaluate(p), result)
+
+
+@pytest.mark.parametrize(
+    "passes, remaining",
+    [
+        (1, [0.75, 1.5, 1.5, 1.5, 1.5]),
+        (2, [0.5625, 1.125, 1.125, 1.125, 1.125]),
+    ],
+)
+def test_adaptive_smoothing_reclassifies_flat_ramp_and_sharp_edges_each_pass(numeric, passes, remaining):
+    # Five independent pairs have median gap 2. Gaps 1 and 2 use 1/8,
+    # 3 is halfway up the ramp (1/4), and 6 saturates (3/8). Each endpoint
+    # closes its share of the gap. After one pass all pairs are flat.
+    motion = np.zeros((10, 3))
+    motion[1::2, 0] = [1, 2, 2, 3, 6]
+    fit = numeric.PreparedFit(np.zeros_like(motion), motion, range(10), np.arange(10).reshape(-1, 2), np.zeros_like(motion))
+    p = settings(fit_amount=1.0, disp_smooth_passes=passes, disp_smooth_min=0.125, disp_smooth_max=0.375)
+    result = fit.evaluate(p)
+    np.testing.assert_array_equal(result[1::2, 0] - result[::2, 0], remaining)
+    np.testing.assert_array_equal(result[1::2] + result[::2], motion[1::2])
 
 
 def test_smoothing_counts_repeated_edges_but_ignores_self_edges_and_nonfitted_endpoints(numeric):

@@ -233,7 +233,6 @@ _assert_true(
 with bpy.context.temp_override(window=_win, area=_area):
     bpy.ops.efit.preview_cancel()
 _assert_true(not bpy.ops.efit.preview_cancel.poll(), "preview closed after cancel")
-print("\n=== ALL PROXIMITY TESTS COMPLETE ===")
 
 print("\n=== STEP 7: Per-group tuning enabled, 0 groups -> global path ===")
 p.use_proximity_falloff = True
@@ -701,7 +700,6 @@ p.use_proximity_falloff = False
 p.use_proximity_group_tuning = False
 p.proximity_groups.clear()
 
-print("\n=== ALL PROXIMITY TESTS COMPLETE ===")
-
 print(f"\n=== PROXIMITY SUITE {'PASSED' if _failed == 0 else 'FAILED'} ({_failed} failure(s)) ===")
+print("@@ECF_COMPLETE@@ suite_proximity.py")
 sys.exit(0 if _failed == 0 else 1)

@@ -80,4 +80,4 @@ _assert_equal(result, {"FINISHED"}, "addon_disable returned FINISHED")
 removed = _uninstall_addon("elastic_fit")
 _assert_true(removed, "addon directory removed after phase2")
 
-print("\n=== PHASE 2 COMPLETE ===")
+print("@@ECF_COMPLETE@@ test_deployment_phase2.py")

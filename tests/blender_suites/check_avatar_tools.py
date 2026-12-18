@@ -17,7 +17,7 @@ import avatar_pose_cases
 import avatar_repair_cases
 from check_clearance import fixture, coordinates
 from check_decimation import patch
-from check_geometry_tools import select
+from check_geometry_tools import mesh_object, select
 from elastic_fit import avatar_tools, fit_session, saved_fit
 
 
@@ -241,43 +241,111 @@ def reduction_collections():
         scene.view_layers.remove(excluded)
 
 
+def _mesh_state(obj):
+    # RNA handles do not survive Undo. Keep only the user data, by value.
+    mesh = obj.data
+    return (
+        tuple(v.co[:] for v in mesh.vertices),
+        tuple(face.vertices[:] for face in mesh.polygons),
+        tuple(tuple(sorted((obj.vertex_groups[g.group].name, g.weight) for g in v.groups)) for v in mesh.vertices),
+        obj.active_shape_key_index,
+        tuple((key.name, key.value, tuple(point.co[:] for point in key.data)) for key in mesh.shape_keys.key_blocks),
+    )
+
+
+def reduction_history():
+    source = keyed('History panel', 2)
+    source.active_shape_key_index = 1
+    source.active_shape_key.value = 0.5
+    source.vertex_groups.new(name='Shoulder').add(list(range(65)), 0.75, 'REPLACE')
+    source.vertex_groups.new(name='Elbow').add(list(range(52, 169)), 0.25, 'REPLACE')
+    trim = patch('History trim', 2)  # Two triangles, too small to reduce.
+    select(source, trim)
+    source_name, trim_name = source.name, trim.name
+    original = _mesh_state(source)
+
+    # Background operators need explicit history checkpoints.
+    assert bpy.ops.ed.undo_push(message='Before reducing triangles') == {'FINISHED'}
+    assert bpy.ops.efit.reduce_avatar(mode='SMART', triangles=182) == {'FINISHED'}
+    result = bpy.context.object
+    assert result not in (source, trim) and 0 < triangle_count(result) <= 180
+    result_name = result.name
+
+    def check_scene(has_copy):
+        objects = bpy.context.scene.objects
+        panel = objects[source_name]
+        assert _mesh_state(panel) == original, 'Reduction changed the original mesh, weights or expressions'
+        assert panel.hide_get() == panel.hide_render == has_copy and panel.visible_get() != has_copy
+        assert (result_name in objects) == has_copy
+        active = objects[result_name] if has_copy else panel
+        assert bpy.context.active_object == active
+        assert set(bpy.context.selected_objects) == {active, objects[trim_name]}
+        assert active.visible_get() and not active.hide_render
+
+    check_scene(True)
+    reduced = _mesh_state(result)
+    assert bpy.ops.ed.undo_push(message='After reducing triangles') == {'FINISHED'}
+    assert bpy.ops.ed.undo() == {'FINISHED'}
+    check_scene(False)
+    assert bpy.ops.ed.redo() == {'FINISHED'}
+    check_scene(True)
+    assert _mesh_state(bpy.context.object) == reduced, 'Redo did not restore the reduced mesh, weights and expressions'
+    return 2
+
+
 def seam_and_custom_selection():
-    # The two strips meet at x=0. Equal offsets allow welding. A split
-    # expression on the other side of the seam must keep distinct samples.
-    from check_geometry_tools import mesh_object
-    for split in (False, True):
-        points = [(x + dx, y, 0) for dx in (-3, 0) for y in range(5) for x in range(4)]
-        faces = [(i, i+1, i+5, i+4) for base in (0, 20) for y in range(4) for x in range(3) for i in [base + y*4 + x]]
+    # The strips meet at x=0. Keep group membership the same on both sides
+    # so a comparison of group names alone cannot protect the weight seam.
+    points = [(x + dx, y, 0) for dx in (-3, 0) for y in range(5) for x in range(4)]
+    faces = [(i, i+1, i+5, i+4) for base in (0, 20) for y in range(4) for x in range(3) for i in [base + y*4 + x]]
+    completed = 0
+    for difference in ('none', 'expression', 'weights'):
         seam = mesh_object('Seam', points, faces)
+        for name, weight in (('Shoulder', 0.75), ('Elbow', 0.25)):
+            group = seam.vertex_groups.new(name=name)
+            group.add(list(range(20)), weight, 'REPLACE')
+            group.add(list(range(20, 40)), 1 - weight if difference == 'weights' else weight, 'REPLACE')
         seam.shape_key_add(name='Basis')
         key = seam.shape_key_add(name='Slide', from_mix=False)
         for i, point in enumerate(key.data):
-            point.co.z = 1 if split and i >= 20 else 0
+            point.co.z = 1 if difference == 'expression' and i >= 20 else 0
         seam.active_shape_key_index = 1
         select(seam)
         assert bpy.ops.efit.reduce_avatar(triangles=44, animation_weight=0, weld=True) == {'FINISHED'}
         result = bpy.context.object
         assert result.active_shape_key.name == 'Slide'
         assert len(seam.data.vertices) == 40
-        # Count connected components via a flood, independent of the choice
-        # of edges Blender collapses.
-        reached = {0}
+        # Flood from the left strip, independent of vertex order or the
+        # choice of edges Blender collapses.
+        vertices = result.data.vertices
+        reached = {min(vertices, key=lambda v: v.co.x).index}
         while True:
             expanded = reached | {i for edge in result.data.edges if reached.intersection(edge.vertices) for i in edge.vertices}
             if expanded == reached:
                 break
             reached = expanded
-        assert (len(reached) != len(result.data.vertices)) == split
+        if difference == 'none':
+            assert len(reached) == len(vertices), 'Matching skin weights and expressions should weld'
+        else:
+            right = max(vertices, key=lambda v: v.co.x)
+            assert right.co.x > 0 and min(v.co.x for v in vertices) < 0
+            assert right.index not in reached, f'Weld crossed a seam in {difference}'
+            if difference == 'weights':
+                shoulder = result.vertex_groups['Shoulder']
+                np.testing.assert_allclose([shoulder.weight(v.index) for v in vertices],
+                                           [0.75 if v.index in reached else 0.25 for v in vertices], atol=1e-6)
+        completed += 1
     skip, reduce = patch('Trim', 13), patch('Body panel', 13)
     select(skip, reduce)
     assert bpy.ops.efit.reduce_avatar(mode='CUSTOM', protect_meshes=skip.name, triangles=384) == {'FINISHED'}
     assert skip in bpy.context.selected_objects and len(skip.data.polygons) == 288
     assert reduce.hide_get()
+    return completed + 1
 
 
 def main():
     completed = {}
-    for case in (fit_slider, seam_and_custom_selection, reduction_modes, protected_vertices, shared_budget, reduction_collections):
+    for case in (fit_slider, seam_and_custom_selection, reduction_modes, protected_vertices, shared_budget, reduction_collections, reduction_history):
         count = case()
         completed[case.__name__] = 1 if count is None else count
     for suite in (avatar_pose_cases, avatar_materials_cases, avatar_atlas_cases, avatar_mesh_cases,

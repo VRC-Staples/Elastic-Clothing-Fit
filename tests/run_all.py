@@ -13,6 +13,7 @@ import argparse
 from hashlib import file_digest
 import json
 import pathlib
+import shutil
 import subprocess
 import sys
 import time
@@ -24,7 +25,7 @@ sys.path.insert(0, str(_ROOT))
 from tools import deploy
 from tools.blender_outcome import evaluate_blender_output
 from tools.blender_runtime import blender_version, offline_flags
-from tools.functional_regression import MINIMUM_TOTAL_CHECKS, REQUIRED_SUITES
+from tools.functional_regression import MINIMUM_TOTAL_CHECKS, REQUIRED_SUITES, suite_fingerprint
 
 
 def _run_suite(blender, script_path, env, extra_args=None):
@@ -135,13 +136,18 @@ def _run(args, blender, zip_path, blend_root, env, t_start):
     print("=" * 60)
     setup = {"returncode": None, "timed_out": False, "error": None}
     digest = version = None
+    fingerprint = suite_fingerprint()
     try:
         if args.zip is not None and not zip_path.is_file():
             raise FileNotFoundError(f"Add-on archive not found: {zip_path}")
-        with zip_path.open("rb") as archive:
+        # The build path can be replaced while Blender starts. Hash and install
+        # the same private snapshot, not two successive opens of that path.
+        staged = pathlib.Path(env["TEMP"]) / "candidate.zip"
+        shutil.copyfile(zip_path, staged)
+        with staged.open("rb") as archive:
             digest = file_digest(archive, "sha256").hexdigest()
         version = blender_version(blender)
-        setup["returncode"] = deploy._run_install(blender, zip_path, env=env)
+        setup["returncode"] = deploy._run_install(blender, staged, env=env)
     except subprocess.TimeoutExpired as exc:
         setup["timed_out"] = True
         setup["error"] = str(exc)
@@ -166,7 +172,8 @@ def _run(args, blender, zip_path, blend_root, env, t_start):
                     "failures": [],
                     "returncode": None,
                     "timed_out": False,
-                    "skip_reason": "Addon installation failed",
+                    "completed": False,
+                    "skip_reasons": ["Addon installation failed"],
                 }
             )
     else:
@@ -197,22 +204,23 @@ def _run(args, blender, zip_path, blend_root, env, t_start):
             rc, output, timed_out = _run_suite(blender, script_path, env, extra_args=extra)
             print(output, end="")
 
-            outcome = evaluate_blender_output(output, rc, timed_out=timed_out)
-            suite_ok = outcome.ok and (not outcome.skipped or bool(outcome.skip_reason))
+            outcome = evaluate_blender_output(output, rc, script=script_file, timed_out=timed_out)
+            suite_ok = outcome.ok
             run_ok = run_ok and suite_ok
             if not suite_ok:
-                print(f"[ERROR] {name} did not pass: returncode={rc}, timed_out={timed_out}, checks={outcome.passed + outcome.failed}")
+                print(f"[ERROR] {name} did not pass: returncode={rc}, timed_out={timed_out}, completed={outcome.completed}, checks={outcome.passed + outcome.failed}")
 
             suite_results.append(
                 {
                     "name": name,
                     "passed": outcome.passed,
                     "failed": outcome.failed,
-                    "skipped": outcome.skipped,
+                    "skipped": bool(outcome.skip_reasons),
+                    "completed": outcome.completed,
                     "failures": outcome.failures,
                     "returncode": rc,
                     "timed_out": timed_out,
-                    "skip_reason": outcome.skip_reason,
+                    "skip_reasons": outcome.skip_reasons,
                 }
             )
 
@@ -238,6 +246,9 @@ def _run(args, blender, zip_path, blend_root, env, t_start):
 
     output_data = {
         "archive_sha256": digest,
+        "suite_sha256": fingerprint,
+        "platform": sys.platform,
+        "programmatic": args.programmatic,
         "blender_version": version,
         "setup": setup,
         "suites": suite_results,

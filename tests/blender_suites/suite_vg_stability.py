@@ -205,11 +205,6 @@ if _programmatic:
     _assert_true(abs((cloth_obj.data.vertices[1].co - original[1]).length - p.offset) < 1e-6, "Offset moves the exact group chosen")
     bpy.ops.efit.preview_cancel()
 
-print(f"\n{'=' * 50}")
-if _failed == 0:
-    print(f"[PASS] VG Stability suite: all checks passed")
-else:
-    print(f"[FAIL] VG Stability suite: {_failed} check(s) failed")
-print(f"{'=' * 50}\n")
+print("@@ECF_COMPLETE@@ suite_vg_stability.py")
 
 sys.exit(0 if _failed == 0 else 1)

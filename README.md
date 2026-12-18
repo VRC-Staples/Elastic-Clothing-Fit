@@ -44,7 +44,7 @@ See the [AI tooling policy](AIPOLICY.MD) for this project's use of AI tools.
 
 ## Installation
 
-Use Windows x64 or Linux x64. The add-on declares Blender 3.2 as its minimum. The release checks target Blender 3.6.23, 4.2.19, 5.1.0 and 5.2.5. The package no longer supports macOS.
+Use Windows x64 or Linux x64. The full release checks target Blender 3.6.23, 4.2.19, 5.1.0 and 5.2.5 on both platforms. Blender 3.2.0 is the minimum. Its checks cover deployment, controls and the fit lifecycle. Type vertex group names in 3.2. Search suggestions require Blender 3.3 or later. The package no longer supports macOS.
 
 1. Download the `ElasticClothingFit-v…zip` asset from [Nightly](https://github.com/VRC-Staples/Elastic-Clothing-Fit/releases/tag/nightly) or [Stable](https://github.com/VRC-Staples/Elastic-Clothing-Fit/releases/latest). Do not use GitHub’s source ZIP.
 2. In Blender, open **Edit > Preferences > Add-ons**.
@@ -110,7 +110,7 @@ If you renamed a Preview smoothing modifier, restore its original name before ap
 
 Use local, single-user clothing. If you create a linked duplicate during Preview, cancel before you make the clothing mesh single-user. Fit, live changes, Apply and Clear Blockers refuse shared clothing. Cancel restores the original coordinates on the shared mesh.
 
-Fit uses the current pose of the clothing and body. Use fixed bone weights and single-segment deform bones. Disable bone envelopes and envelope multiplication. Exclusive smoothing keeps unselected vertices in place.
+Fit uses the current pose of the clothing and body. It uses existing bone weights on rigged clothing. It does not create weights or copy them from the body. Use fixed bone weights and single-segment deform bones. Disable bone envelopes and envelope multiplication. Exclusive smoothing keeps unselected vertices in place.
 
 ### Fit Mode
 
@@ -371,7 +371,9 @@ For the full run, [prepare the verification tools](.agents/skills/elastic-clothi
 python -B tools/check_project_contracts.py --blender "path/to/blender"
 ```
 
-Omit `--blender` to use `BLENDER_PATH` or automatic discovery. An explicit path takes priority. Open the printed `index.html` to inspect measurements, results and skips. Tests use generated meshes and disposable Blender profiles. When reusing an installed test report, supply `--functional-report` and `--archive` together. The ZIP digest and Blender version must match.
+Omit `--blender` to use `BLENDER_PATH` or automatic discovery. An explicit path takes priority. A full local run checks both the source and a temporary ZIP in disposable Blender profiles. To reuse installed results instead of rerunning the suites, supply `--functional-report` and `--archive` together. The platform, ZIP digest, Blender version and programmatic suite fingerprint must match.
+
+Open the printed `index.html` to see measurements, failures and skip reasons. The coverage map connects operators, scene settings and model properties to their check groups. A passing group does not mean that every option combination ran. The geometry tests use generated garments with thin straps, layers and folds. Model checks explore bounded states. Selected traces also check what the application actually did.
 
 For the garment measurements alone, use `--check quality --log-dir artifacts/garment` with a new output folder. This needs only Python and Blender. To run all 12 bounded TLA+ models, use `--models`. Use `--check lean` for the mathematical proofs. Neither replaces testing a garment in Blender. See the [command guide](https://github.com/VRC-Staples/Elastic-Clothing-Fit/wiki/Dev-CLI) and the [feature map](.agents/skills/elastic-clothing-fit/COVERAGE.md).
 

@@ -115,16 +115,28 @@ def test_blender_matrix_runs_the_functional_gate_on_the_packaged_archive(workflo
     build = _read_workflow(f".github/workflows/{workflow}.yml")["jobs"][job]
     blender = _read_workflow(build["uses"])["jobs"]["blender"]
     matrix = blender["strategy"]["matrix"]["include"]
-    assert {entry["blender_version"] for entry in matrix} == {"3.6.23", "4.2.19", "5.1.0", "5.2.5"}
+    for platform in ("windows", "linux"):
+        rows = [entry for entry in matrix if entry["platform"] == platform]
+        assert {entry["blender_version"] for entry in rows if entry.get("minimum")} == {"3.2.0"}
+        full = [entry for entry in rows if not entry.get("minimum")]
+        assert {entry["blender_version"] for entry in full} == {"3.6.23", "4.2.19", "5.1.0", "5.2.5"}
+        assert {entry["python"] for entry in full} == {"3.11", "3.12", "3.13", "3.14"}
     gate_path = "./.github/actions/functional-regression"
     (gate,) = [step for step in blender["steps"] if step.get("uses") == gate_path]
+    condition = gate.get("if", "true").strip().removeprefix("${{").removesuffix("}}")
+    expression = ast.parse(condition.replace("!", "not ").strip(), mode="eval").body
     for entry in matrix:
+        enabled = _evaluate(expression, {"matrix": {"minimum": False, **entry}})
+        assert enabled == (entry["blender_version"] != "3.2.0")
         context = {
             "matrix": entry,
             "github": {"workspace": "/build workspace"},
             "needs": {"package": {"outputs": {"archive": "chosen nightly.zip"}}},
         }
         inputs = _expand(gate["with"], env=_expand(blender["env"], **context), **context)
+        runner = _expand({"os": blender["runs-on"]}, **context)["os"]
+        assert runner.startswith("windows" if entry["platform"] == "windows" else "ubuntu")
+        assert inputs["blender-dir"] == f"blender-{entry['blender_version']}-{entry['platform']}-x64"
         assert inputs["blender-version"] == entry["blender_version"]
         assert inputs["archive"] == "/build workspace/dist/chosen nightly.zip"
 
@@ -210,7 +222,7 @@ def run_functional_step(tmp_path, bash):
         executable.write_bytes(script.encode())
         executable.chmod(0o755)
 
-    def run(step, inputs):
+    def run(step, inputs, platform):
         assert step["shell"] == "bash"
         env = os.environ.copy()
         for key in ("BLENDER_DIR", "RUN_ALL_JSON", "ADDON_ARCHIVE"):
@@ -218,6 +230,7 @@ def run_functional_step(tmp_path, bash):
         env.update(_expand(step["env"], inputs=inputs, runner={"temp": "audit workspace"}))
         env["PATH"] = str(tmp_path) + os.pathsep + os.environ["PATH"]
         env["ECF_TEST_XVFB"] = "no"
+        env["RUNNER_OS"] = platform
         return subprocess.run(
             [bash, "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", step["run"]],
             cwd=tmp_path,
@@ -231,7 +244,10 @@ def run_functional_step(tmp_path, bash):
 
 
 @pytest.mark.parametrize("archive", ["", "release artifacts/chosen nightly.zip"], ids=["build-from-checkout", "test-supplied-archive"])
-def test_functional_gate_checks_the_same_report_even_when_blender_fails(run_functional_step, archive):
+@pytest.mark.parametrize("platform", ["Windows", "Linux"])
+def test_functional_gate_checks_the_same_report_even_when_blender_fails(run_functional_step, archive, platform):
+    from tools.verify_run_all_json import _build_parser
+
     action = _read_workflow(".github/actions/functional-regression/action.yml")
     steps = action["runs"]["steps"]
     runner = [i for i, step in enumerate(steps) if "tests/run_all.py" in step.get("run", "")]
@@ -244,10 +260,11 @@ def test_functional_gate_checks_the_same_report_even_when_blender_fails(run_func
     assert "".join(condition.split()) == "always()", "The report verifier must run even if the Blender step fails"
 
     inputs = {"blender-dir": "fixture-blender", "blender-version": "5.2.5", "archive": archive}
-    run = run_functional_step(run_step, inputs)
+    run = run_functional_step(run_step, inputs, platform)
     assert run.returncode == 17, run.stdout + run.stderr
     xvfb, script, *args = run.stdout.splitlines()
-    assert (xvfb, script) == ("yes", "tests/run_all.py")
+    assert (xvfb, script) == ("yes" if platform == "Linux" else "no", "tests/run_all.py")
+    assert args[args.index("--blender") + 1].endswith("/blender.exe" if platform == "Windows" else "/blender")
     assert "--programmatic" in args
     report = args[args.index("--json-out") + 1]
     assert report.startswith("audit workspace/") and inputs["blender-version"] in report
@@ -257,6 +274,11 @@ def test_functional_gate_checks_the_same_report_even_when_blender_fails(run_func
     else:
         assert "--zip" not in args
 
-    verify = run_functional_step(verify_step, inputs)
+    verify = run_functional_step(verify_step, inputs, platform)
     assert verify.returncode == 0, verify.stdout + verify.stderr
-    assert verify.stdout.splitlines()[1:] == ["tools/verify_run_all_json.py", "--json", report]
+    _, verifier_path, *argv = verify.stdout.splitlines()
+    assert verifier_path == "tools/verify_run_all_json.py"
+    parsed = _build_parser().parse_args(argv)
+    assert parsed.json == report
+    assert parsed.blender_version == inputs["blender-version"]
+    assert parsed.archive == (Path(archive) if archive else None)

@@ -5,8 +5,8 @@ from dataclasses import dataclass
 class BlenderOutcome:
     passed: int
     failures: tuple[str, ...]
-    skipped: bool
-    skip_reason: str | None
+    skip_reasons: tuple[str, ...]
+    completed: bool
     ok: bool
 
     @property
@@ -14,21 +14,27 @@ class BlenderOutcome:
         return len(self.failures)
 
 
-def evaluate_blender_output(output: str, returncode: int | None, *, timed_out: bool = False) -> BlenderOutcome:
+def evaluate_blender_output(output: str, returncode: int | None, *, script: str, timed_out: bool = False) -> BlenderOutcome:
+    """Only the script's final checkpoint can distinguish success from a clean early exit."""
     passed = 0
     failures = []
-    skipped = False
-    skip_reason = None
+    skips = []
+    checkpoint = None
+    final = False
     for line in output.splitlines():
         line = line.strip()
+        if checkpoint is not None and line.startswith(("[PASS]", "[FAIL]", "[SKIP]")):
+            final = False
         if line.startswith("[FAIL]"):
             failures.append(line)
         elif line.startswith("[PASS]"):
             passed += 1
         elif line.startswith("[SKIP]"):
-            skipped = True
-            if skip_reason is None:
-                skip_reason = line.removeprefix("[SKIP]").strip()
+            skips.append(line.removeprefix("[SKIP]").strip())
+        elif line.startswith("@@ECF_COMPLETE@@"):
+            final = checkpoint is None and line == f"@@ECF_COMPLETE@@ {script}"
+            checkpoint = line
 
-    ok = returncode == 0 and not timed_out and passed > 0 and not failures
-    return BlenderOutcome(passed, tuple(failures), skipped, skip_reason, ok)
+    completed = final
+    ok = returncode == 0 and not timed_out and completed and passed > 0 and not failures and all(skips)
+    return BlenderOutcome(passed, tuple(failures), tuple(skips), completed, ok)

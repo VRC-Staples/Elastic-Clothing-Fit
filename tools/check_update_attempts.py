@@ -3,6 +3,7 @@
 import argparse
 from collections.abc import Iterator
 import importlib.util
+import json
 from math import comb
 from pathlib import Path
 import sys
@@ -25,6 +26,24 @@ LANES = (
         "C completes verification if started",
         "C worker exits if started",
     ),
+)
+
+# A failing download still holds the slot until exit. A discovery can outlive
+# even the next registration's successful download.
+_RETIRED_FAILURES = (
+    "unregister",
+    "register again",
+    "start fresh discovery",
+    "fresh discovery reports C",
+    "fresh discovery worker exits",
+    "A reports progress",
+    "A reports failure",
+    "A worker exits",
+    "request download C",
+    "C completes verification if started",
+    "C worker exits if started",
+    "old discovery reports failure",
+    "old discovery worker exits",
 )
 
 
@@ -90,6 +109,8 @@ class Scenario:
         }
         self.retired = False
         self.old_worker_exited = False
+        self.offer = "A"
+        self.transfer = "A"
         self.expected = None
         self.fresh_check = None
         self.fresh_download = None
@@ -115,40 +136,62 @@ class Scenario:
         worker = self.owner.download_thread
         return worker, worker.enter()
 
+    def _old_callback(self, publish, *args):
+        # RetiredCallbacksIgnored in UpdateOwnership.tla covers the whole
+        # visible state, not just permission to install.
+        before = self.updater.get_state() if self.retired else None
+        accepted = publish(*args)
+        if self.retired:
+            after = self.updater.get_state()
+            assert after == before, f"Retired callback changed the update panel: {before!r} -> {after!r}"
+        assert accepted == (not self.retired), "Callback acceptance disagrees with the registration"
+
     def step(self, event: str) -> None:
         match event:
             case "A reports progress":
-                self.owner.publish_progress(self.old_attempt, 0.5)
+                self._old_callback(self.owner.publish_progress, self.old_attempt, 0.5)
             case "A completes verification":
-                self.owner.complete_download(self.old_attempt, "A.zip")
+                self._old_callback(self.owner.complete_download, self.old_attempt, "A.zip")
                 if not self.retired:
-                    self.expected = "A"
+                    self.offer = self.expected = "A"
+                    self.transfer = None
+            case "A reports failure":
+                self._old_callback(self.owner.download_failed, self.old_attempt, "retired download failed")
             case "A worker exits":
                 self.old_download.exit()
                 self.old_worker_exited = True
             case "old discovery reports B":
-                self.owner.publish_check(self.old_lifetime, self.releases["B"], "available")
+                self._old_callback(self.owner.publish_check, self.old_lifetime, self.releases["B"], "available")
+                if not self.retired:
+                    self.offer = "B"
+            case "old discovery reports failure":
+                self._old_callback(self.owner.check_failed, self.old_lifetime, "retired discovery failed")
             case "old discovery worker exits":
                 self.old_check.exit()
             case "unregister":
                 self.updater.shutdown()
                 self.retired = True
-                self.expected = None
+                self.offer = self.transfer = self.expected = None
             case "register again":
                 self.updater.activate()
             case "start fresh discovery":
                 self.fresh_check, self.fresh_lifetime = self._start_check()
             case "fresh discovery reports C":
                 assert self.owner.publish_check(self.fresh_lifetime, self.releases["C"], "available")
+                self.offer = "C"
             case "fresh discovery worker exits":
                 assert self.fresh_check is not None
                 self.fresh_check.exit()
             case "request download C":
+                assert self.updater.can_download() == self.old_worker_exited, "C is available only after A exits"
                 self.fresh_download, self.fresh_attempt = self._start_download()
                 assert (self.fresh_download is not None) == self.old_worker_exited, "Retired A owns its worker slot until exit"
+                if self.old_worker_exited:
+                    self.transfer = "C"
             case "C completes verification if started":
                 if self.fresh_download is not None:
-                    self.owner.complete_download(self.fresh_attempt, "C.zip")
+                    assert self.owner.complete_download(self.fresh_attempt, "C.zip")
+                    self.transfer = None
                     self.expected = "C"
             case "C worker exits if started":
                 if self.fresh_download is not None:
@@ -165,31 +208,65 @@ class Scenario:
         assert actual == expected, f"Expected Verified archive {expected!r}; got {actual!r}"
         assert self.updater.can_install() == (expected_release is not None), "Install readiness disagrees with the current attempt"
         assert snapshot["install_tag"] == (expected_release.tag if expected_release is not None else ""), "Install tag disagrees with the current attempt"
+        if self.expected is not None:
+            assert snapshot["zip_path"] == f"{self.expected}.zip", "Panel points to the wrong Verified archive"
+        if self.offer is not None:
+            offer = self.releases[self.offer]
+            assert (snapshot["tag"], snapshot["expected_sha256"]) == (offer.tag, offer.expected_sha256), f"Expected offer {self.offer}, got {snapshot!r}"
+        transfer_tag = self.releases[self.transfer].tag if self.transfer else ""
+        assert snapshot["transfer_tag"] == transfer_tag, f"Expected transfer {transfer_tag!r}, got {snapshot['transfer_tag']!r}"
+
+
+def _check_schedule(updater: ModuleType, schedule: tuple[str, ...]) -> bool:
+    prefix: list[str] = []
+    try:
+        scenario = Scenario(updater)
+        scenario.check_readiness()
+        for event in schedule:
+            prefix.append(event)
+            scenario.step(event)
+            scenario.check_readiness()
+    except AssertionError as exc:
+        print(f"FAIL: {exc}\nSetup: {SETUP}", file=sys.stderr)
+        for index, event in enumerate(prefix, 1):
+            print(f"{index}. {event}", file=sys.stderr)
+        return False
+    return True
+
+
+def _replay(updater):
+    scenario = Scenario(updater)
+    states = []
+
+    def observe():
+        archive = scenario.owner.ready_archive()
+        states.append([updater.get_status(), "none" if archive is None else Path(archive.path).stem])
+
+    observe()
+    # Old discovery finishes last, after the new download is installable.
+    for event in (*LANES[2][:5], *LANES[0], *LANES[2][5:7], LANES[1][0]):
+        scenario.step(event)
+        scenario.check_readiness()
+        if event != "fresh discovery worker exits":
+            observe()
+    return states
 
 
 def run(updater: ModuleType) -> bool:
     executed = 0
     lanes = LANES
     for schedule in interleavings(lanes):
-        prefix: list[str] = []
-        try:
-            scenario = Scenario(updater)
-            scenario.check_readiness()
-            for event in schedule:
-                prefix.append(event)
-                scenario.step(event)
-                scenario.check_readiness()
-        except AssertionError as exc:
-            print(f"FAIL: {exc}\nSetup: {SETUP}", file=sys.stderr)
-            for index, event in enumerate(prefix, 1):
-                print(f"{index}. {event}", file=sys.stderr)
+        if not _check_schedule(updater, schedule):
             return False
         executed += 1
 
     old, discovery, _ = map(len, lanes)
     size = sum(map(len, lanes))
     assert executed == comb(size, old) * comb(size - old, discovery), "Schedule count does not match the declared event lanes"
-    print(f"PASS: {executed:,} schedules of {size} events. Install readiness stayed with the current Verified archive.")
+    if not _check_schedule(updater, _RETIRED_FAILURES):
+        return False
+    print(f"PASS: {executed:,} schedules of {size} events. Install readiness stayed with the current Verified archive. Retired failure probe passed.")
+    print("@@ECF_TRACE@@ " + json.dumps({"states": _replay(updater)}))
     return True
 
 

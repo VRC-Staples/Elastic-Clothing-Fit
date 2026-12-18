@@ -690,42 +690,66 @@ def test_install_handoff_keeps_verified_digest_after_another_discovery(subject, 
     assert not list((scripts / "startup").iterdir())
 
 
-@pytest.mark.parametrize("changed", [None, "before-staging", "during-install"])
-def test_restart_installs_only_verified_bytes(subject, monkeypatch, changed):
+@pytest.mark.parametrize("scenario", ["success", "before-staging", "during-install", "install-refused"])
+def test_restart_installs_only_verified_bytes_and_reopens_working_file(subject, monkeypatch, scenario):
     updater, _, scripts = subject
     discover(updater)
     download(updater)
     archive = Path(updater.get_state()["zip_path"])
-    installed = []
+    startup = scripts / "startup" / "_efit_pending_update.py"
+    working_file = scripts.parent / "Avatar Project" / "Working copy.blend"
+    working_file.parent.mkdir()
+    working_file.touch()
+    effects = []
     callbacks = []
 
+    def launch(argv, **kwargs):
+        effects.append(("launch", argv))
+        assert startup.is_file() and startup.with_name("_efit_update_paths.json").is_file()
+
     def install(*, overwrite, filepath):
-        if changed == "during-install":
+        if scenario == "during-install":
             archive.write_bytes(ARCHIVE_B)
-        installed.append(Path(filepath).read_bytes())
+        effects.append(("install", Path(filepath).read_bytes()))
+        return {"CANCELLED"} if scenario == "install-refused" else {"FINISHED"}
+
+    def reopen(*, filepath):
+        effects.append(("reopen", filepath))
         return {"FINISHED"}
 
+    wm = updater.bpy.ops.wm
     preferences = SimpleNamespace(addon_install=install, addon_enable=lambda *, module: {"FINISHED"})
     monkeypatch.setattr(updater.bpy.ops, "preferences", preferences, raising=False)
-    monkeypatch.setattr(updater.bpy.ops.wm, "save_userpref", lambda: {"FINISHED"}, raising=False)
-    monkeypatch.setattr(updater.bpy.ops.wm, "quit_blender", lambda: None)
-    monkeypatch.setattr(updater.bpy.app, "timers", SimpleNamespace(register=lambda callback, **kwargs: callbacks.append(callback)), raising=False)
-    monkeypatch.setattr(updater.subprocess, "Popen", lambda *args, **kwargs: None)
+    monkeypatch.setattr(wm, "save_userpref", lambda: {"FINISHED"}, raising=False)
+    monkeypatch.setattr(wm, "open_mainfile", reopen, raising=False)
+    monkeypatch.setattr(wm, "quit_blender", lambda: effects.append(("quit",)))
+    monkeypatch.setattr(updater.bpy.app, "timers", SimpleNamespace(register=lambda callback, **kwargs: callbacks.append(callback)))
+    monkeypatch.setattr(updater.subprocess, "Popen", launch)
 
-    updater.install_and_restart()
-    if changed == "before-staging":
+    updater.install_and_restart(reopen_filepath=str(working_file))
+    expected = [("launch", [sys.executable]), ("quit",)]
+    assert effects == expected
+    if scenario == "before-staging":
         archive.write_bytes(ARCHIVE_B)
-    startup = scripts / "startup" / "_efit_pending_update.py"
     runpy.run_path(str(startup))["register"]()
     assert len(callbacks) == 1
-    callbacks[0]()
+    callbacks.pop()()
 
-    assert installed == ([] if changed == "before-staging" else [ARCHIVE_A])
-    if changed:
+    if scenario != "before-staging":
+        expected.append(("install", ARCHIVE_A))
+    assert effects == expected
+    if scenario in {"before-staging", "during-install"}:
         assert archive.read_bytes() == ARCHIVE_B
+    elif scenario == "install-refused":
+        assert archive.read_bytes() == ARCHIVE_A
     else:
         assert not archive.exists()
     assert not list(startup.parent.iterdir())
+
+    assert len(callbacks) == 1, "Restart should schedule reopening after the update attempt"
+    callbacks.pop()()
+    assert effects == [*expected, ("reopen", str(working_file))]
+    assert not callbacks
 
 
 def test_restart_loads_new_submodules_when_the_previous_version_was_enabled(subject, monkeypatch, tmp_path):
@@ -787,7 +811,8 @@ def test_launch_failure_reports_error_and_removes_pending_install_files(subject,
     assert not list((scripts / "startup").iterdir())
 
 
-def test_another_blenders_pending_restart_is_not_overwritten(subject, monkeypatch):
+@pytest.mark.parametrize("published", [False, True], ids=["sidecar-claimed", "script-published"])
+def test_another_blenders_pending_restart_is_not_overwritten(subject, monkeypatch, published):
     updater, _, scripts = subject
     discover(updater)
     download(updater)
@@ -795,12 +820,18 @@ def test_another_blenders_pending_restart_is_not_overwritten(subject, monkeypatc
     startup.mkdir()
     script = startup / "_efit_pending_update.py"
     sidecar = startup / "_efit_update_paths.json"
-    script.write_bytes(b"older script")
+    # The first Blender owns the request even before it publishes the startup script.
     sidecar.write_bytes(b"older handoff")
+    if published:
+        script.write_bytes(b"older script")
     monkeypatch.setattr(updater.subprocess, "Popen", lambda *args, **kwargs: pytest.fail("Unexpected restart"))
     updater.install_and_restart()
     assert updater.get_status() == "error"
-    assert script.read_bytes() == b"older script" and sidecar.read_bytes() == b"older handoff"
+    assert sidecar.read_bytes() == b"older handoff"
+    if published:
+        assert script.read_bytes() == b"older script"
+    else:
+        assert not script.exists()
 
 
 def test_missing_verified_archive_withdraws_install_action(subject):
@@ -874,7 +905,7 @@ def test_populated_snapshot_is_isolated_from_caller_changes(subject, ready):
 
 
 @pytest.mark.parametrize("digest", [None, "0" * 64])
-def test_failed_later_download_keeps_legacy_path_without_install_authority(subject, monkeypatch, digest):
+def test_failed_later_download_preserves_previous_bytes_without_install_authority(subject, monkeypatch, digest):
     updater, transport, scripts = subject
     discover(updater)
     download(updater)
@@ -885,7 +916,6 @@ def test_failed_later_download_keeps_legacy_path_without_install_authority(subje
     download(updater)
     state = updater.get_state()
     assert state["status"] == "error" and "SHA-256" in state["error"]
-    assert state["zip_path"] == verified_path
     assert state["tag"] == "v9.1.0" and state["expected_sha256"] == digest
     assert not updater.can_install() and not state["install_tag"]
     assert Path(verified_path).read_bytes() == ARCHIVE_A
@@ -893,11 +923,11 @@ def test_failed_later_download_keeps_legacy_path_without_install_authority(subje
     monkeypatch.setattr(updater.subprocess, "Popen", lambda *args, **kwargs: launches.append(args))
     updater.install_and_restart()
     assert not launches and not (scripts / "startup").exists()
-    assert updater.get_state()["zip_path"] == verified_path
+    assert Path(verified_path).read_bytes() == ARCHIVE_A
     assert updater.get_state()["error"] == "Downloaded zip not found"
 
 
-def test_success_after_discovery_error_preserves_legacy_error_text(subject):
+def test_active_download_can_still_be_installed_after_discovery_error(subject):
     updater, transport, _ = subject
     discover(updater)
     transport.resume.clear()
@@ -910,7 +940,8 @@ def test_success_after_discovery_error_preserves_legacy_error_text(subject):
     transport.resume.set()
     finished(updater._owner.download_thread)
     state = updater.get_state()
-    assert state["status"] == "ready" and state["error"] == "No zip asset in release"
+    assert state["status"] == "ready" and updater.can_install()
+    assert state["install_tag"] == "v9.0.0" and not state["transfer_tag"]
     assert {key: state[key] for key in RELEASE_A} == RELEASE_A
     assert Path(state["zip_path"]).read_bytes() == ARCHIVE_A
 

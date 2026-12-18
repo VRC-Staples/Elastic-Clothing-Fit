@@ -212,6 +212,8 @@ def test_rejects_missing_suites_key():
         "nonzero-exit",
         "timeout",
         "missing-exit",
+        "missing-checkpoint",
+        "false-checkpoint",
         "boolean-exit",
         "empty-required-suite",
         "failed-setup",
@@ -223,7 +225,7 @@ def test_execution_evidence_cannot_be_hidden_by_passing_totals(change):
     payload = _read_known_good_payload()
     payload["setup"] = {"returncode": 0, "timed_out": False, "error": None}
     for suite in payload["suites"]:
-        suite.update(returncode=0, timed_out=False, skip_reason=None)
+        suite.update(returncode=0, timed_out=False, skip_reasons=[])
     arguments = {"expected_suites": 7, "min_checks": 240, "required_suite_names": DEFAULT_REQUIRED_SUITES}
     assert verify_payload(payload, **arguments) == []
     suite = payload["suites"][0]
@@ -231,6 +233,10 @@ def test_execution_evidence_cannot_be_hidden_by_passing_totals(change):
         suite["returncode"] = 1
     elif change == "timeout":
         suite["timed_out"] = True
+    elif change == "missing-checkpoint":
+        suite.pop("completed")
+    elif change == "false-checkpoint":
+        suite["completed"] = False
     elif change == "missing-exit":
         suite.pop("returncode")
     elif change == "boolean-exit":

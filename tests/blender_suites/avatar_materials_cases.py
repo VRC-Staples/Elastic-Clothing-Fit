@@ -172,16 +172,18 @@ def _png(repaired, directory):
     albedo = repaired.copy()
     _image_node(albedo).image = color
     selected = _mesh("Textured", [repaired, albedo, repaired])
+    selected.active_material_index = 2
     outside = _mesh("Original", [repaired])
     _select(selected)
     original = _image_node(repaired).image
     occupied = directory / f"{original.name}.png"
     occupied.write_bytes(b"existing file")
     assert bpy.ops.efit.convert_textures_png(directory=str(directory)) == {"FINISHED"}
+    assert selected.active_material_index == 2
+    assert selected.data.materials[0] == selected.data.materials[2] != repaired
     image = _image_node(selected.active_material).image
     path = Path(image.filepath)
     assert image != original and outside.active_material == repaired
-    assert selected.active_material == selected.data.materials[2]
     converted = _image_node(selected.data.materials[1]).image
     assert converted != color and color.packed_file and converted.file_format == "PNG"
     assert all(abs(a - b) < 0.01 for a, b in zip(converted.pixels[:], color.pixels[:]))
