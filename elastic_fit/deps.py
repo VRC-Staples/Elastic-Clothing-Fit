@@ -140,7 +140,7 @@ def _install_bundled_wheel(modules_path: str) -> bool:
                 str(wheel),
             ],
             stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
         )
         return True
     except subprocess.CalledProcessError as exc:
@@ -164,6 +164,10 @@ def attempt_import() -> bool:
         return True
 
     modules_path = _modules_path()
+    if not modules_path:
+        # An empty search path points at the current working directory.
+        # Use an existing import or Blender's tree, without running pip.
+        return _try_import()
     _ensure_sys_path(modules_path)
 
     if _try_import():

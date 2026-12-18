@@ -271,7 +271,17 @@ def opposing_bones():
         assert bpy.ops.efit.preview_cancel() == {"FINISHED"}
         np.testing.assert_array_equal(_world(cloth), start)
     p.preserve_group = ""
-    return 2
+    # Smoothing a horizontal panel in the posed frame cannot change its
+    # height. Its rest shape, by contrast, now has two different heights.
+    p.exclusive_groups.add().group_name = "Trim"
+    p.use_exclusive_mode = True
+    p.smooth_iterations, p.smooth_factor = 1, 0.2
+    assert bpy.ops.efit.fit() == {"FINISHED"}
+    np.testing.assert_allclose(_world(cloth)[:, 2], ORIGIN[2] + HEIGHT, atol=1e-6, rtol=0)
+    assert bpy.ops.efit.preview_cancel() == {"FINISHED"}
+    np.testing.assert_array_equal(_world(cloth), start)
+    p.exclusive_groups.clear()
+    return 3
 
 
 def masked_pose():
@@ -303,14 +313,22 @@ def masked_pose():
 
 
 def correctives():
-    cases = list(product((False, True), repeat=2))
-    for rigged, keyed in cases:
-        p, source, _ = _fixture(rigged, keyed)
+    cases = list(product(("none", "rotated"), (False, True))) + [("masked", True)]
+    for rig, keyed in cases:
+        p, source, _ = _fixture(rig == "rotated", keyed)
+        if rig == "masked":
+            # Scale about the starting height. The half mask gives a gain
+            # of 1.5, so using the full bone inverse would leave a shortfall.
+            bone = _bind(source)
+            bone.scale.z, bone.location.z = 2, -1 / 16
+            source.modifiers[0].vertex_group = "Trim"
+            source.vertex_groups["Trim"].add([0, 1, 2], 0.5, "REPLACE")
+            bpy.context.view_layer.update()
         before, body = _contents(source), _contents(p.body_obj)
         start = _world(source)
         np.testing.assert_allclose(start[:, 2], ORIGIN[2] + 1 / 16, atol=1e-6, rtol=0)
         objects = set(bpy.data.objects)
-        assert bpy.ops.efit.corrective() == {"FINISHED"}, (rigged, keyed)
+        assert bpy.ops.efit.corrective() == {"FINISHED"}, (rig, keyed)
         (copy,) = set(bpy.data.objects) - objects
         assert copy.name in bpy.context.scene.objects and copy.data != source.data
         assert p.clothing_obj == source and _contents(source) == before and _contents(p.body_obj) == body

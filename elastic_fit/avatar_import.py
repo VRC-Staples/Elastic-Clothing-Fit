@@ -100,22 +100,37 @@ def _pack_images(images):
             raise ValueError(f'Blender could not pack {image.name}.')
 
 
+def _track_import_data(rollback):
+    # Run after object cleanup. Meshes release materials, which in turn
+    # release images and actions. Leave pre-existing or shared data alone.
+    stores = ('meshes', 'armatures', 'curves', 'lights', 'cameras',
+              'materials', 'node_groups', 'actions', 'textures', 'images')
+    before = {name: set(getattr(bpy.data, name)) for name in stores}
+
+    @rollback.callback
+    def remove_orphans():
+        for name, old in before.items():
+            store = getattr(bpy.data, name)
+            for item in set(store) - old:
+                if item.users <= int(item.use_fake_user):
+                    store.remove(item, do_unlink=True)
+
+    return before
+
+
 def _import(context, path, destination, pack):
     data = bpy.data
-    # Order matters: removing objects first releases their mesh, action and
-    # material users. Do not purge pre-existing orphans or shared resources.
-    stores = ('objects', 'collections', 'meshes', 'armatures', 'curves', 'lights', 'cameras',
-              'materials', 'node_groups', 'actions', 'textures', 'images')
-    before = {name: set(getattr(data, name)) for name in stores}
+    old_objects, old_collections = set(data.objects), set(data.collections)
     previous, selected = context.active_object, list(context.selected_objects)
     with ExitStack() as rollback:
+        before = _track_import_data(rollback)
+
         @rollback.callback
         def remove_partial():
-            for name, old in before.items():
-                store = getattr(data, name)
-                for item in set(store) - old:
-                    if isinstance(item, (bpy.types.Object, bpy.types.Collection)) or item.users <= int(item.use_fake_user):
-                        store.remove(item, do_unlink=True)
+            for obj in set(data.objects) - old_objects:
+                data.objects.remove(obj, do_unlink=True)
+            for collection in set(data.collections) - old_collections:
+                data.collections.remove(collection, do_unlink=True)
             for obj in selected:
                 obj.select_set(True)
             context.view_layer.objects.active = previous

@@ -5,7 +5,6 @@ from importlib.util import module_from_spec, spec_from_file_location
 import json
 from pathlib import Path
 import subprocess
-import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 CRATE = ROOT / "native" / "preserve_follow"
@@ -44,9 +43,22 @@ def build(output: Path, sources: Path | None = None) -> Path:
         folder = Path(package["manifest_path"]).parent
         if package["id"] != metadata["resolve"]["root"]:
             notices.append(f"{package['name']} {package['version']}\n" + (folder / "LICENSE-MIT").read_text(encoding="utf-8"))
-    subprocess.run([*command, "rustc", lock, "--release", "--lib", "--", "-Dwarnings"], cwd=CRATE, check=True, stdout=sys.stderr)
+    # A configured target triple changes Cargo's output path. Never package
+    # a stale file from a previous build in the default release directory.
+    output_lines = subprocess.check_output(
+        [*command, "rustc", lock, "--release", "--lib", "--message-format=json-render-diagnostics", "--", "-Dwarnings"], cwd=CRATE
+    )
     name = native.LIBRARIES[target]
-    binary = (Path(metadata["target_directory"]) / "release" / name).read_bytes()
+    artifacts = [
+        Path(filename)
+        for message in map(json.loads, output_lines.splitlines())
+        if message["reason"] == "compiler-artifact" and message["package_id"] == metadata["resolve"]["root"]
+        for filename in message["filenames"]
+        if Path(filename).name == name
+    ]
+    if len(artifacts) != 1:
+        raise ValueError(f"Expected Cargo to build one {name} for {target}")
+    binary = artifacts[0].read_bytes()
     directory = output / target
     directory.mkdir(parents=True, exist_ok=True)
     (directory / name).write_bytes(binary)

@@ -40,6 +40,7 @@ def _convert_saved_fit(cloth, name):
         rollback.callback(mesh.update)
         rollback.callback(mesh.vertices.foreach_set, 'co', applied)
         rollback.callback(setattr, cloth, 'active_shape_key_index', cloth.active_shape_key_index)
+        rollback.callback(setattr, cloth, 'show_only_shape_key', cloth.show_only_shape_key)
         # No keys existed on entry. Clear even a partially created Basis
         # before writing the fitted positions back to the same mesh.
         rollback.callback(cloth.shape_key_clear)
@@ -48,6 +49,7 @@ def _convert_saved_fit(cloth, name):
         basis.data.foreach_set('co', original)
         fit.value = 1.0
         cloth.active_shape_key_index = 1
+        cloth.show_only_shape_key = False
         check = np.empty_like(original)
         for key, expected in ((basis, original), (fit, applied)):
             key.data.foreach_get('co', check)
@@ -105,22 +107,3 @@ CLASSES = (
     EFIT_OT_fit_to_shape_key, avatar_reduce.EFIT_OT_reduce_avatar, *avatar_materials.CLASSES,
     *avatar_atlas.CLASSES, *avatar_repair.CLASSES, *avatar_bones.CLASSES, *avatar_face.CLASSES,
 )
-
-
-def draw(layout):
-    box = layout.box()
-    box.label(text='Clothing and detail', icon='MESH_DATA')
-    box.operator('efit.fit_to_shape_key', icon='SHAPEKEY_DATA')
-    box.operator('efit.reduce_avatar', icon='MOD_DECIM')
-    box = layout.box()
-    box.label(text='Avatar and Mesh')
-    avatar_fbx.draw(box)
-    avatar_import.draw(box)
-    box.operator('efit.import_avatar_zip', icon='IMPORT')
-    avatar_mesh.draw(box)
-    avatar_repair.draw(layout)
-    avatar_pose.draw(layout)
-    avatar_bones.draw(layout)
-    avatar_face.draw(layout)
-    avatar_materials.draw(layout)
-    avatar_atlas.draw(layout)

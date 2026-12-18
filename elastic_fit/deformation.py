@@ -117,8 +117,9 @@ class _PreserveFollow:
 
 def compute_proximity_weights(distances, start, end, curve_key):
     """Return aligned falloff rows, with full weight at start and zero at end."""
-    span = max(end - start, 0.0001)
-    t_arr = np.clip((distances - start) / span, 0.0, 1.0)
+    if end <= start:
+        return np.where(distances <= start, 1.0, 0.0)
+    t_arr = np.clip((distances - start) / (end - start), 0.0, 1.0)
     if curve_key == "LINEAR":
         w_arr = 1.0 - t_arr
     elif curve_key == "SHARP":
@@ -128,7 +129,7 @@ def compute_proximity_weights(distances, start, end, curve_key):
     else:
         s = 1.0 - t_arr
         w_arr = s * s * (3.0 - 2.0 * s)
-    return np.where(distances <= start, 1.0, np.where(distances >= end, 0.0, w_arr))
+    return w_arr
 
 
 class PreparedFit:
@@ -238,29 +239,26 @@ class PreparedFit:
     def _smooth(self, displacements, p):
         count = len(self.fitted_indices)
         source, destination = self.source_rows, self.destination_rows
-        has_edges = len(source) > 0
+        if not p.disp_smooth_passes or not len(source):
+            return displacements
         buf_a = displacements.copy()
         buf_b = np.empty_like(buf_a)
         for _pass in range(p.disp_smooth_passes):
             gradient = np.zeros(count, dtype=np.float64)
-            if has_edges:
-                diffs = buf_a[source] - buf_a[destination]
-                norms = np.sqrt((diffs**2).sum(axis=1))
-                np.maximum.at(gradient, source, norms)
-                np.maximum.at(gradient, destination, norms)
+            diffs = buf_a[source] - buf_a[destination]
+            norms = np.sqrt((diffs**2).sum(axis=1))
+            np.maximum.at(gradient, source, norms)
+            np.maximum.at(gradient, destination, norms)
             median_grad = float(np.median(gradient))
             threshold = max(median_grad * p.disp_smooth_threshold, 0.0001)
             t = np.clip((gradient - threshold) / max(threshold, 0.0001), 0.0, 1.0)
             blend = np.where(gradient <= threshold, p.disp_smooth_min, p.disp_smooth_min + (p.disp_smooth_max - p.disp_smooth_min) * t)
-            if has_edges:
-                neighbor_sum = np.zeros_like(buf_a)
-                np.add.at(neighbor_sum, source, buf_a[destination])
-                np.add.at(neighbor_sum, destination, buf_a[source])
-                avg = neighbor_sum / self.degree[:, None]
-                blended = buf_a * (1.0 - blend[:, None]) + avg * blend[:, None]
-                buf_b[:] = np.where(self.has_neighbors[:, None], blended, buf_a)
-            else:
-                buf_b[:] = buf_a
+            neighbor_sum = np.zeros_like(buf_a)
+            np.add.at(neighbor_sum, source, buf_a[destination])
+            np.add.at(neighbor_sum, destination, buf_a[source])
+            avg = neighbor_sum / self.degree[:, None]
+            blended = buf_a * (1.0 - blend[:, None]) + avg * blend[:, None]
+            buf_b[:] = np.where(self.has_neighbors[:, None], blended, buf_a)
             buf_a, buf_b = buf_b, buf_a
         return buf_a
 
@@ -308,7 +306,7 @@ class PreparedFit:
         if self._offset_arrays and offset != 0.0:
             groups = p.exclusive_groups if p.fit_mode == "EXCLUSIVE" else p.offset_groups
             for group in groups:
-                name = (group.group_name or "").strip()
+                name = group.group_name
                 if not name or name not in self._offset_arrays:
                     continue
                 multiplier = group.influence / 100.0 - 1.0

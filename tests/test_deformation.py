@@ -198,8 +198,10 @@ def test_replacing_offset_membership_discards_previous_scatter_targets(numeric):
         ("ROOT", [0.8660254037844386, 0.7071067811865476, 0.5]),
     ],
 )
-def test_proximity_endpoints_and_midpoint_have_independent_curve_expectations(numeric, curve, interior):
-    weights = numeric.compute_proximity_weights(np.array([0.0, 0.25, 0.5, 0.75, 1.0]), 0.0, 1.0, curve)
+@pytest.mark.parametrize("start, width", [(0.0, 1.0), (0.125, 2.0**-15)])
+def test_proximity_endpoints_and_midpoint_have_independent_curve_expectations(numeric, curve, interior, start, width):
+    distances = np.linspace(start, start + width, 5)
+    weights = numeric.compute_proximity_weights(distances, start, start + width, curve)
     np.testing.assert_allclose(weights, [1.0, *interior, 0.0], rtol=0.0, atol=1e-15)
 
 

@@ -164,11 +164,138 @@ def check_recovery(body):
         assert read_mesh(clothing) != last_good
 
 
+def check_preview_owner(body):
+    with garment(body) as (clothing, settings):
+        mesh = clothing.data
+        original = read_mesh(clothing)
+        assert bpy.ops.efit.fit() == {"FINISHED"}
+        other = bpy.data.scenes.new("Other settings")
+        try:
+            # A property in another scene must not even refresh this Preview.
+            mesh.vertices[0].co.x += 1
+            edited = read_mesh(clothing)
+            other.efit_props.fit_amount = 0.25
+            assert read_mesh(clothing) == edited
+        finally:
+            bpy.data.scenes.remove(other)
+
+        linked = clothing.copy()
+        bpy.context.collection.objects.link(linked)
+        replacement = mesh.copy()
+        try:
+            clothing.data = replacement
+            assert not bpy.ops.efit.fit.poll() and not bpy.ops.efit.clear_blockers.poll()
+            assert not bpy.ops.efit.preview_apply.poll() and not bpy.ops.efit.preview_cancel.poll()
+            assert not fit_session.remove(linked), "Remove Fit wrote to the detached Preview mesh"
+            settings.fit_amount = 0.75
+            assert read_mesh(clothing) == read_mesh(linked) == edited
+        finally:
+            clothing.data = mesh
+            bpy.data.meshes.remove(replacement)
+            bpy.data.objects.remove(linked, do_unlink=True)
+
+        assert bpy.ops.efit.preview_apply() == {"CANCELLED"}, "An edit made while detached was not evaluated"
+        settings.fit_amount = 0.25
+        mesh.name = "Renamed during Preview"
+        assert bpy.ops.efit.preview_apply() == {"FINISHED"}
+        assert bpy.ops.efit.remove() == {"FINISHED"}
+        assert read_mesh(clothing) == original
+
+
+def check_preview_blockers(body):
+    with garment(body) as (clothing, settings):
+        original = read_mesh(clothing)
+        assert bpy.ops.efit.fit() == {"FINISHED"}
+        linked = clothing.copy()
+        bpy.context.collection.objects.link(linked)
+        try:
+            settings.smooth_iterations = 3
+            assert not clothing.modifiers
+        finally:
+            bpy.data.objects.remove(linked, do_unlink=True)
+        settings.fit_amount = 0.75
+        assert any(m.type == "CORRECTIVE_SMOOTH" and m.iterations == 3 for m in clothing.modifiers)
+        clothing.shape_key_add(name="Basis")
+        before = read_mesh(clothing)
+        assert bpy.ops.efit.preview_cancel() == {"CANCELLED"}
+        assert read_mesh(clothing) == before and clothing.data.shape_keys and clothing.modifiers
+        clothing.shape_key_clear()
+        clothing.data.name = "Renamed before Cancel"
+        assert bpy.ops.efit.preview_cancel() == {"FINISHED"}
+        assert read_mesh(clothing) == original and not any(a.name.startswith(".efit_rows_") for a in clothing.data.attributes)
+
+
+def check_smoothing_order(body):
+    with garment(body) as (clothing, settings):
+        clothing.data.vertices[0].co *= 1.35
+        settings.post_laplacian = True
+        assert bpy.ops.efit.fit() == {"FINISHED"}
+        # Adding corrective smoothing second reverses the original setup order.
+        settings.smooth_iterations = 3
+        corrective = next(m for m in clothing.modifiers if m.type == "CORRECTIVE_SMOOTH")
+        corrective.use_only_smooth = True
+        evaluated = clothing.evaluated_get(bpy.context.evaluated_depsgraph_get())
+        expected = [v.co[:] for v in evaluated.data.vertices]
+        assert bpy.ops.efit.preview_apply() == {"FINISHED"}
+        assert [v.co[:] for v in clothing.data.vertices] == expected, "Apply baked a different smoothing order from Preview"
+
+
+def check_empty_group(body):
+    with garment(body) as (clothing, settings):
+        original = read_mesh(clothing)
+        assert bpy.ops.efit.fit() == {"FINISHED"}
+        assert bpy.ops.efit.preview_apply() == {"FINISHED"}
+        applied = read_mesh(clothing)
+        empty = clothing.vertex_groups.new(name="Empty")
+        settings.exclusive_groups.add().group_name = empty.name
+        settings.use_exclusive_mode = True
+        try:
+            try:
+                result = bpy.ops.efit.fit()
+            except RuntimeError as exc:
+                assert "Groups to Fit" in str(exc), exc
+            else:
+                assert result == {"CANCELLED"}
+            assert read_mesh(clothing) == applied
+            assert bpy.ops.efit.remove() == {"FINISHED"} and read_mesh(clothing) == original
+        finally:
+            settings.use_exclusive_mode = False
+            settings.exclusive_groups.clear()
+
+
+def check_invalid_saved_fit(body):
+    with garment(body) as (clothing, _):
+        original = read_mesh(clothing)
+        assert bpy.ops.efit.fit() == {"FINISHED"}
+        assert bpy.ops.efit.preview_apply() == {"FINISHED"}
+        applied = read_mesh(clothing)
+        clothing.shape_key_add(name="Basis")
+        for reason in ("shape keys", "valid coordinates"):
+            try:
+                fit_session.remove(clothing)
+            except ValueError as exc:
+                assert reason in str(exc), exc
+            else:
+                raise AssertionError(f"Remove Fit ignored a problem with {reason}")
+            assert read_mesh(clothing) == applied and bpy.ops.efit.remove.poll()
+            if reason == "shape keys":
+                clothing.shape_key_clear()
+                first = clothing["_efit_originals"][0]
+                clothing["_efit_originals"][0] = float("nan")
+        clothing["_efit_originals"][0] = first
+        assert bpy.ops.efit.remove() == {"FINISHED"} and read_mesh(clothing) == original
+
+
 def check_lifecycle() -> int:
     body = make_icosphere("ECF_ContractBody", subdivisions=1)
     try:
         cases = 0
         check_recovery(body)
+        check_preview_owner(body)
+        check_preview_blockers(body)
+        check_smoothing_order(body)
+        check_empty_group(body)
+        check_invalid_saved_fit(body)
         for trace in product(OPERATIONS, repeat=TRACE_LENGTH):
             check_trace(body, trace)
             cases += 1

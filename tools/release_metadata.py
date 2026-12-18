@@ -2,6 +2,7 @@ import argparse
 import ast
 import hashlib
 from pathlib import Path
+import re
 import sys
 from typing import BinaryIO
 import zipfile
@@ -48,6 +49,19 @@ def archive_notes(zip_path: Path) -> str:
             if len(files) != 1:
                 raise ValueError(f"Expected exactly one {member} in {zip_path}")
             source = archive.read(files[0]).decode("utf-8")
+            # Release names drive discovery. A renamed ZIP must not advertise
+            # a different version or turn a nightly into a stable update.
+            package = re.fullmatch(r"ElasticClothingFit-v([0-9]+\.[0-9]+\.[0-9]+)(?:-nightly-([0-9]{8,12}))?\.zip", zip_path.name)
+            if package:
+                version = parse_bl_info_tuple("version", source, f"{zip_path}:{member}")
+                if package[1] != ".".join(map(str, version)):
+                    raise ValueError("Archive filename does not match the packaged add-on version")
+                markers = [entry for entry in archive.infolist() if entry.filename == "elastic_fit/_nightly.txt"]
+                if package[2] is None:
+                    if markers:
+                        raise ValueError("Stable archive contains a nightly marker")
+                elif len(markers) != 1 or archive.read(markers[0]).decode("utf-8").split()[:1] != [package[2]]:
+                    raise ValueError("Nightly archive does not match its build timestamp")
         major, minor, patch = parse_bl_info_tuple("blender", source, f"{zip_path}:{member}")
         stream.seek(0)
         digest = _sha256_stream(stream)

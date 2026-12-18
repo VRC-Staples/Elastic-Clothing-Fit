@@ -158,6 +158,11 @@ def _tracking(cleanup, obj):
     _same(world[4], (2.75, -1.5, 2.125))
     _same(world[[2, 5]] - before[[2, 5]], ((0, 0, -0.375), (0, 0, -0.375)))
     assert bpy.ops.efit.adjust_eyes(movement_speed=0.25) == {"CANCELLED"}
+    assert bpy.ops.efit.shape_key_to_basis(key_name="vrc.blink_left") == {"CANCELLED"}
+    assert bpy.ops.efit.start_pose(reset=True) == {"CANCELLED"}
+    assert bpy.ops.efit.pose_to_rest() == {"CANCELLED"}
+    assert bpy.context.mode == "OBJECT" and bpy.context.active_object == obj
+    _same(_evaluated(obj), world)
     assert bpy.ops.efit.test_eye_tracking(pitch=90) == {"FINISHED"}
     _same(_evaluated(obj)[3], (2, 0, 1.5))
     assert bpy.ops.efit.reset_eye_tracking() == {"FINISHED"}
@@ -184,6 +189,15 @@ def _independent(cleanup, obj):
     _same((_evaluated(lids) - before)[[2, 5]], ((0, 0, 0), (0, 0, 0.25)))
     assert bpy.ops.efit.reset_eye_tracking() == {"FINISHED"}
     assert keys["vrc.lowerlid_right"].value == 0
+    lid = keys["vrc.blink_left"]
+    lid.slider_max, lid.value = 2, 1.5
+    assert bpy.ops.efit.test_eye_tracking(blink=0.75) == {"FINISHED"}
+    lid.slider_max = 1
+    assert bpy.ops.efit.reset_eye_tracking() == {"CANCELLED"}
+    assert lid.value == 0.75
+    lid.slider_max = 2
+    assert bpy.ops.efit.reset_eye_tracking() == {"FINISHED"}
+    assert lid.value == 1.5
 
 
 def _guards(cleanup, obj):

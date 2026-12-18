@@ -75,6 +75,7 @@ def check_blockers(settings, body):
             clothing.shape_key_add(name="Sleeve shape")
         bpy.context.view_layer.objects.active = body
         assert bpy.ops.efit.clear_blockers() == {"FINISHED"}
+        assert bpy.context.active_object == body, "Clearing clothing blockers changed the active object"
         assert clothing.data.shape_keys is None and [m.as_pointer() for m in clothing.modifiers] == keep, (keys, extra, smooth)
         assert [k.name for k in body.data.shape_keys.key_blocks] == ["Basis", "Unrelated"]
         cases += 1

@@ -130,15 +130,77 @@ def test_blender_matrix_runs_the_functional_gate_on_the_packaged_archive(workflo
 
 
 @pytest.fixture
-def run_functional_step(tmp_path):
+def bash():
     bash = shutil.which("bash")
     if os.name == "nt":
         git = shutil.which("git")
         git_bash = Path(git).parent.parent / "bin" / "bash.exe" if git else None
         bash = str(git_bash) if git_bash and git_bash.is_file() else None
     if not bash:
-        return pytest.skip("Bash is required to exercise the functional action commands")
+        pytest.skip("Bash is required to exercise the workflow commands")
+    return bash
 
+
+@pytest.mark.parametrize("scenario", ["superseded", "upload-failure", "notes-failure", "refresh", "first"])
+def test_rolling_release_keeps_last_download_until_replacement_is_published(bash, tmp_path, scenario):
+    job = _read_workflow(".github/workflows/nightly.yml")["jobs"]["publish-nightly"]
+    publish = next(step["run"] for step in job["steps"] if "gh release create" in step.get("run", ""))
+    (tmp_path / "dist").mkdir()
+    (tmp_path / "dist/ElasticClothingFit-v1.1.0-nightly-202612010900.zip").touch()
+    # Local release state. No GitHub credentials, repository or network.
+    old = tmp_path / "old.zip"
+    if scenario != "first":
+        old.touch()
+    commands = r'''
+    export RUNNER_TEMP=. SOURCE_SHA=current GITHUB_REPOSITORY=local/test GITHUB_RUN_ID=1
+    python3() { echo "SHA256: checked"; }
+    git() { echo "one change"; }
+    gh() {
+      case "$1 $2" in
+        "api repos/local/test/commits/dev")
+          if [[ $SCENARIO == superseded ]]; then echo newer; else echo current; fi ;;
+        "api repos/local/test/releases/tags/nightly")
+          [[ -f old.zip ]] || return 1
+          echo 123 ;;
+        "release upload")
+          [[ $SCENARIO != upload-failure ]] || return 9
+          cp "$4" new.zip ;;
+        "api --method")
+          if [[ $3 == PATCH ]]; then echo "$*" > tag
+          elif [[ $3 == DELETE && $4 == repos/local/test/releases/assets/123 ]]; then
+            [[ -f new.zip && -f notes ]] || return 8
+            rm old.zip
+          else return 7; fi ;;
+        "release edit")
+          [[ $SCENARIO != notes-failure ]] || return 6
+          echo "$*" > notes ;;
+        "release create")
+          [[ ! -f old.zip ]] || return 5
+          cp "$4" new.zip
+          echo "$*" > notes
+          echo "$*" > tag ;;
+        *) return 4 ;;
+      esac
+    }
+    '''
+    result = subprocess.run(
+        [bash, "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", commands + publish],
+        cwd=tmp_path, env={key: os.environ[key] for key in ("PATH", "SYSTEMROOT", "TEMP", "TMP") if key in os.environ}
+        | {"SCENARIO": scenario}, capture_output=True, text=True, timeout=10,
+    )
+    assert result.returncode == {"upload-failure": 9, "notes-failure": 6}.get(scenario, 0), result.stderr
+    published = scenario in ("refresh", "first")
+    assert old.exists() == (not published)
+    assert (tmp_path / "new.zip").exists() == (published or scenario == "notes-failure")
+    if published:
+        assert "current" in (tmp_path / "tag").read_text()
+        assert "SHA256: checked" in (tmp_path / "notes").read_text()
+    else:
+        assert not (tmp_path / "notes").exists()
+
+
+@pytest.fixture
+def run_functional_step(tmp_path, bash):
     shims = {
         "xvfb-run": '#!/bin/bash\nif [[ "$1" == -a ]]; then shift; fi\nexport ECF_TEST_XVFB=yes\nexec "$@"\n',
         "python": '#!/bin/bash\nprintf "%s\\n" "${ECF_TEST_XVFB:-no}" "$@"\nif [[ "$1" == tests/run_all.py ]]; then exit 17; fi\n',

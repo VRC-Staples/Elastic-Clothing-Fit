@@ -9,6 +9,10 @@ from mathutils import Matrix
 import numpy as np
 
 from . import fit_session, geometry
+from .state import EFIT_PREFIX
+
+
+_EYE_TEST = EFIT_PREFIX + "eye_test"
 
 
 def _rig(obj):
@@ -81,6 +85,29 @@ def _update(obj):
     obj.data.update()
 
 
+def _require_no_eye_test(rig):
+    if any(_EYE_TEST in bone for bone in rig.pose.bones):
+        raise ValueError("Use Reset Eye Test before resetting or applying the pose.")
+
+
+def _require_fixed_mix(obj, rig):
+    # Resetting a bone also moves bone-parented meshes and can drive
+    # expression sliders. A mesh-local key cannot reproduce those changes.
+    child = obj
+    while child.parent:
+        if child.parent == rig and child.parent_type == "BONE":
+            raise ValueError(f"Use object parenting on '{child.name}' before saving the pose.")
+        child = child.parent
+    for owner in (obj, obj.data.shape_keys):
+        if not owner or not owner.animation_data:
+            continue
+        for curve in owner.animation_data.drivers:
+            for var in curve.driver.variables:
+                for target in var.targets:
+                    if target.id == rig and (target.bone_target or "pose.bones[" in target.data_path):
+                        raise ValueError(f"Bake the pose driver on '{obj.name}' before saving the pose.")
+
+
 def _bindings(context, rig, *, rest):
     if rig.data.pose_position != "POSE":
         raise ValueError("Switch the armature to Pose Position first.")
@@ -96,6 +123,7 @@ def _bindings(context, rig, *, rest):
         if rest and animation and (animation.action or animation.nla_tracks):
             raise ValueError("Remove armature animation before changing the rest pose.")
     if rest:
+        _require_no_eye_test(rig)
         for bone in rig.pose.bones:
             if not bone.matrix.to_3x3().determinant():
                 raise ValueError("Set nonzero scale on all pose bones first.")
@@ -113,6 +141,7 @@ def _bindings(context, rig, *, rest):
         if obj.type != "MESH" or obj.name not in context.scene.objects:
             raise ValueError(f"'{obj.name}' uses this armature. Use only meshes in the current scene.")
         _require_mesh(obj)
+        _require_fixed_mix(obj, rig)
         skin = skins[0]
         if len(skins) != 1 or obj.modifiers[0] != skin:
             raise ValueError(f"Put one Armature modifier for this rig first on '{obj.name}'.")
@@ -171,6 +200,8 @@ def _bake(context, obj, skin_name, *, rest):
             stage.modifiers.remove(stage.modifiers[skin_name])
             posed -= evaluated()
             posed += geometry.coordinate_buffer(keys.reference_key.data)
+            if not np.isfinite(posed).all():
+                raise ValueError(f"The pose on '{obj.name}' is too large to store as a shape key.")
             return posed, ()
 
         # Read raw blocks, not a slider mix: this also handles muted, masked,
@@ -213,6 +244,8 @@ _BEND = ("bbone_curveinx", "bbone_curveinz", "bbone_curveoutx", "bbone_curveoutz
 
 
 def _reset(rig, rollback):
+    # An eye test keeps its own reset point.
+    _require_no_eye_test(rig)
     identity = Matrix.Identity(4)
     for bone in rig.pose.bones:
         # Store the actual channels: decomposing matrix_basis can change Euler
@@ -407,6 +440,8 @@ class EFIT_OT_shape_key_to_basis(_AvatarOperation, Operator):
         keys = obj.data.shape_keys
         if not keys.use_relative:
             raise ValueError("Use relative shape keys to change Basis.")
+        if _EYE_TEST in keys:
+            raise ValueError("Use Reset Eye Test before changing Basis.")
         if keys.animation_data and (keys.animation_data.action or keys.animation_data.drivers or keys.animation_data.nla_tracks):
             raise ValueError("Remove shape key animation and drivers before changing Basis.")
         active = keys.key_blocks.get(self.key_name) if self.key_name else obj.active_shape_key
@@ -448,6 +483,8 @@ class EFIT_OT_shape_key_to_basis(_AvatarOperation, Operator):
             for key, reverse in order:
                 original = _snapshot(rollback, key.data)
                 np.add(original, reverse_shift if reverse else shift, out=co)
+                if not np.isfinite(co).all():
+                    raise ValueError(f"Check the coordinates and value of '{key.name}' before changing Basis.")
                 key.data.foreach_set("co", co)
                 if key == keys.reference_key:
                     _snapshot(rollback, obj.data.vertices)
@@ -468,9 +505,8 @@ class EFIT_OT_shape_key_to_basis(_AvatarOperation, Operator):
 CLASSES = (EFIT_OT_start_pose, EFIT_OT_stop_pose, EFIT_OT_pose_to_shape_key, EFIT_OT_pose_to_rest, EFIT_OT_shape_key_to_basis)
 
 
-def draw(layout):
-    box = layout.box()
-    box.label(text="Pose and Shape Keys", icon="POSE_HLT")
+def draw(box):
+    box.label(text="Select a rig or bound mesh.", icon="POSE_HLT")
     row = box.row(align=True)
     row.operator("efit.start_pose")
     row.operator("efit.stop_pose")

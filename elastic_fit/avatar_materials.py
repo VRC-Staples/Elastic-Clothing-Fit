@@ -46,6 +46,8 @@ def _require_editable(meshes):
     for obj in meshes:
         if any(owner.library or owner.override_library for owner in (obj, obj.data)):
             raise ValueError(f"Make {obj.name} and its mesh local before editing materials.")
+        if len(bpy.data.scenes) > 1 and len(obj.users_scene) > 1:
+            raise ValueError(f"Make a separate copy of {obj.name} in this scene before editing materials.")
         if obj.data.users - obj.data.use_fake_user > 1:
             raise ValueError(f"Make the mesh on {obj.name} single-user first.")
 
@@ -477,8 +479,7 @@ class EFIT_OT_convert_textures_png(_SelectedMeshes, Operator):
 CLASSES = (EFIT_OT_repair_materials, EFIT_OT_combine_materials, EFIT_OT_convert_textures_png)
 
 
-def draw(layout):
-    box = layout.box()
-    box.label(text="Materials and Textures", icon="MATERIAL")
+def draw(box):
+    box.label(text="Select the meshes to edit.", icon="MATERIAL")
     for cls in CLASSES:
         box.operator(cls.bl_idname)

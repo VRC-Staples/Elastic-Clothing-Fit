@@ -10,15 +10,17 @@ class Classic:
         self.smoothing = None if exclusive else PreviewSmoothing(preserve_name)
 
     def evaluate(self, context, cloth, prepared, settings, **options):
-        coordinates = prepared.evaluate(settings, **options)
-        if self.smoothing is None:
-            # A live modifier acts on the whole garment. Copy back only the
-            # selected rows, even for Laplacian's volume-preserving rescale.
-            candidate = smooth_candidate(context, cloth, coordinates, "", settings)
-            if candidate is not coordinates:
-                rows = prepared.fitted_array
-                coordinates[rows] = candidate[rows]
-        return coordinates
+        if self.smoothing is not None:
+            return prepared.evaluate(settings, **options)
+        # Smooth in the same pose as the wrap. Neighboring bones can move
+        # opposite ways in rest space even when the posed panel is flat.
+        coordinates = prepared.evaluate(settings, posed=True, **options)
+        candidate = smooth_candidate(context, cloth, coordinates, "", settings)
+        if candidate is not coordinates:
+            # Even Laplacian's volume-preserving rescale must leave frozen rows alone.
+            rows = prepared.fitted_array
+            coordinates[rows] = candidate[rows]
+        return coordinates if prepared.pose is None else prepared.pose.unpose(coordinates)
 
 
 class PosedFit(ABC):

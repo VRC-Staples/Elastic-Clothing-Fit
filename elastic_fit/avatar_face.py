@@ -1,6 +1,6 @@
 """Build and test eye tracking and bake relative expressions for lip sync."""
 
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack
 from math import isfinite, radians
 
 import bpy
@@ -9,8 +9,9 @@ from bpy.types import Operator
 from mathutils import Euler, Vector
 import numpy as np
 
-from .avatar_mesh import _AvatarOperation
-from .avatar_pose import _check_name, _remember, _require_local, _require_mesh, _restore_selection, _update
+from .avatar_bones import _edit
+from .avatar_mesh import _AvatarOperation, _posed
+from .avatar_pose import _EYE_TEST, _check_name, _remember, _require_local, _require_mesh, _update
 from .geometry import coordinate_buffer
 from .state import EFIT_PREFIX
 
@@ -39,7 +40,6 @@ _LIDS = ("blink_left", "blink_right", "lowerlid_left", "lowerlid_right")
 _SOURCE = EFIT_PREFIX + "eye_source"
 _MOVEMENT = EFIT_PREFIX + "eye_movement"
 _BLINK = EFIT_PREFIX + "eye_lids"
-_TEST = EFIT_PREFIX + "eye_test"
 
 
 def _members(obj, name):
@@ -204,30 +204,10 @@ def _eye_rig(context, obj, *, editing):
     return rig
 
 
-@contextmanager
-def _edit_bones(context, rig):
-    selected = context.selected_objects
-    active = context.active_object
-    try:
-        for obj in selected:
-            if obj != rig:
-                obj.select_set(False)
-        rig.select_set(True)
-        context.view_layer.objects.active = rig
-        if bpy.ops.object.mode_set(mode="EDIT") != {"FINISHED"}:
-            raise ValueError(f"Cannot edit '{rig.name}'. Make the armature selectable first.")
-        try:
-            yield rig.data.edit_bones
-        finally:
-            bpy.ops.object.mode_set(mode="OBJECT")
-    finally:
-        _restore_selection(context, active, selected)
-
-
 def _restore_bones(context, rig, original):
     if not original:
         return
-    with _edit_bones(context, rig) as bones:
+    with _edit(context, rig) as bones:
         for name, state in original.items():
             if state is not None:
                 bone = bones[name]
@@ -265,7 +245,7 @@ def _place_eyes(context, obj, rig, sources, speed, rollback, *, parent=None):
 
     original = {}
     rollback.callback(_restore_bones, context, rig, original)
-    with _edit_bones(context, rig) as bones:
+    with _edit(context, rig) as bones:
         for name, pivot in pivots.items():
             reference = bones[parent] if creating else bones[name]
             direction = reference.tail - reference.head
@@ -300,7 +280,7 @@ def _create_eyes(context, obj, op, rollback):
         raise ValueError("This mesh already has eye movement. Use Adjust Eye Movement to move the pivots.")
     if any(name in rig.data.bones or name in obj.vertex_groups for name in _EYES):
         raise ValueError("The rig or mesh already uses LeftEye or RightEye. Rename the existing bones and groups first.")
-    if any(bone.constraints or not bone.matrix_basis.is_identity for bone in rig.pose.bones):
+    if any(bone.constraints or _posed(bone) for bone in rig.pose.bones):
         raise ValueError("Reset the pose and remove bone constraints before creating eye movement.")
     # Keep the original groups for masks, but transfer deformation to the new
     # bones only once. Turning off a source bone must not affect another skin.
@@ -396,7 +376,7 @@ def _tracking_rig(context, obj, *, editing):
         pose = rig.pose.bones[name]
         if pose.constraints or pose.rotation_mode != "QUATERNION" or not bone.use_deform:
             raise ValueError(f"Use quaternion rotation and deformation without constraints on '{name}'.")
-        if editing and (bone.children or bone.use_connect or _TEST in pose or not pose.matrix_basis.is_identity):
+        if editing and (bone.children or bone.use_connect or _EYE_TEST in pose or not pose.matrix_basis.is_identity):
             raise ValueError("Reset the eye test and use unconnected eye bones without children before adjusting pivots.")
     return rig
 
@@ -419,18 +399,18 @@ def _test_values(owner, current, target, rollback):
     # Keep the starting pose in the file, not in process-global RNA pointers.
     # This also allows a test to be reset after Undo, a save or a CLI restart.
     if target is not None:
-        if _TEST not in owner:
-            owner[_TEST] = current
-            rollback.callback(owner.__delitem__, _TEST)
+        if _EYE_TEST not in owner:
+            owner[_EYE_TEST] = current
+            rollback.callback(owner.__delitem__, _EYE_TEST)
         return target
-    if _TEST not in owner:
+    if _EYE_TEST not in owner:
         return None
-    saved = owner[_TEST]
+    saved = owner[_EYE_TEST]
     if not hasattr(saved, "to_list") or len(saved) != len(current) or not all(map(isfinite, saved)):
         raise ValueError("The stored eye test values are invalid. Undo the changes to the eye test.")
     original = saved.to_list()
-    rollback.callback(owner.__setitem__, _TEST, original)
-    del owner[_TEST]
+    rollback.callback(owner.__setitem__, _EYE_TEST, original)
+    del owner[_EYE_TEST]
     return original
 
 
@@ -454,6 +434,8 @@ def _test_eyes(context, obj, op, rollback):
         values = _test_values(keys, [key.value for key in lids], target, rollback)
         if values is not None:
             for key, value in zip(lids, values):
+                if not key.slider_min <= value <= key.slider_max:
+                    raise ValueError(f"Expand the slider range for '{key.name}' to restore its starting value.")
                 _remember(rollback, key, "value")
                 key.value = value
             tested = True
@@ -515,9 +497,8 @@ class EFIT_OT_reset_eye_tracking(_FaceOperation, Operator):
 CLASSES = (EFIT_OT_create_visemes, EFIT_OT_create_eye_tracking, EFIT_OT_adjust_eyes, EFIT_OT_test_eye_tracking, EFIT_OT_reset_eye_tracking)
 
 
-def draw(layout):
-    box = layout.box()
-    box.label(text="Eye tracking and lip sync")
+def draw(box):
+    box.label(text="Select the rigged face mesh.", icon="MESH_DATA")
     box.operator("efit.create_eye_tracking")
     box.operator("efit.adjust_eyes")
     row = box.row(align=True)

@@ -94,7 +94,7 @@ def _roles():
 
 
 _roles()
-_JAPANESE = re.compile(r'[ぁ-ヿ一-鿿]+')
+_JAPANESE = re.compile(r'[ぁ-ヿ一-鿿ｦ-ﾟ]+[0-9０-９]*')
 
 
 def read_mapping(text):
@@ -119,13 +119,17 @@ def read_mapping(text):
 
 def _word(match):
     # Keep an unknown word intact instead of translating an unrelated syllable.
-    word = match.group()
-    if word in _WORDS:
-        return _WORDS[word]
+    token = unicodedata.normalize('NFKC', match.group())
+    if token in _WORDS:
+        return _WORDS[token]
+    word = token.rstrip('0123456789')
+    suffix = token[len(word):]
+    if suffix and word in _WORDS:
+        return _WORDS[word] + suffix
     for i in range(len(word) - 1, 0, -1):
         if word[:i] in _WORDS and word[i:] in _WORDS:
-            return _WORDS[word[:i]] + ' ' + _WORDS[word[i:]]
-    return word
+            return _WORDS[word[:i]] + ' ' + _WORDS[word[i:]] + suffix
+    return match.group()
 
 
 def translate(name, overrides, *, humanoid=False):
@@ -140,6 +144,9 @@ def translate(name, overrides, *, humanoid=False):
             return role
         if stem in _WORDS:
             return _WORDS[stem]
-    if not _JAPANESE.search(normalized):
-        return name
-    return _WORDS.get(normalized) or _JAPANESE.sub(_word, normalized)
+    # Match numbered expressions as a whole before translating their parts.
+    # Blender's duplicate suffix is not part of the expression name.
+    stem, dot, suffix = normalized.rpartition('.')
+    if dot and suffix.isdecimal() and stem in _WORDS:
+        return _WORDS[stem] + dot + suffix
+    return _WORDS.get(normalized) or _JAPANESE.sub(_word, name)

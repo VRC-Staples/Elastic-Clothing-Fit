@@ -6,7 +6,6 @@ Python to compare the actual installed Fit and Preview meshes with pykdtree.
 
 import argparse
 from pathlib import Path
-import subprocess
 import sys
 
 
@@ -25,9 +24,7 @@ def main():
 
     blender = args.blender.resolve(strict=True)
     archive = args.zip.resolve(strict=True)
-    version = subprocess.check_output([str(blender), "--version"], text=True, errors="replace", timeout=30)
-    # Blender 3.x predates the offline switch. The worker also blocks Python sockets.
-    inputs: dict = {"legacy": version.startswith("Blender 3."), "verify": True}
+    inputs: dict = {"verify": True}
     if args.body:
         inputs.update(
             body=str(args.body.resolve(strict=True)),
@@ -44,7 +41,7 @@ def main():
         if args.body:
             print(f"PASS: exact Fit and cold/cached Preview meshes for {len(args.garment)} garment(s) and {len(inputs['counts'])} neighbor counts")
     for fault in ("corrupt", "incompatible", "missing"):
-        run_backend(blender, "mathutils", archive, dict(legacy=inputs["legacy"], fault=fault))
+        run_backend(blender, "mathutils", archive, dict(fault=fault))
         print(f"PASS: {fault} library without a wheel selects Blender KDTree", flush=True)
 
 

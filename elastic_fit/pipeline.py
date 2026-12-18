@@ -78,17 +78,13 @@ def _prepare_clothing_proxy(context, proxy, cloth_name, p):
 
         _apply_proxy_modifier(context, proxy, mod_sub.name)
 
-    _lt2 = np.empty(len(proxy.data.polygons), dtype=np.int32)
-    proxy.data.polygons.foreach_get("loop_total", _lt2)
-    actual_tris = int(np.sum(np.maximum(0, _lt2 - 2)))
-
     # Validate the proxy before building the surface map. Validation can remove
     # duplicate faces, but it does not merge coincident vertices.
     if proxy.data.validate(verbose=False):
         proxy.data.update()
         print(f"[ECF] proxy geometry corrected by validate() on {cloth_name!r} -- source mesh may have invalid geometry")
 
-    return actual_tris, subdiv_levels
+    return len(proxy.data.loops) - 2 * len(proxy.data.polygons), subdiv_levels
 
 
 def _build_hull(hull):
@@ -219,9 +215,11 @@ def _build_body_bvh(cloth: bpy.types.Object, body: bpy.types.Object) -> tuple[BV
     linear = body_to_clothing[:3, :3]
     body_verts = geometry.read_coordinates(body.data) @ linear.T
     body_verts += body_to_clothing[:3, 3]
-    body_faces = [tuple(poly.vertices) for poly in body.data.polygons]
+    # A nonplanar polygon has more than one surface normal. Use Blender's
+    # evaluated triangles, not a second tessellation and one polygon normal.
+    body_faces = geometry.triangles(body.data)
     try:
-        bvh = BVHTree.FromPolygons(body_verts, body_faces)
+        bvh = BVHTree.FromPolygons(body_verts, body_faces.tolist(), all_triangles=True)
     except Exception as exc:
         raise RuntimeError("Could not build the surface map for the body mesh. The body mesh may have invalid geometry.") from exc
     # A reflection reverses polygon normals but does not change which side is outside.
@@ -262,10 +260,15 @@ def _proxy_displacements(proxy, pre, post, originals, fitted_indices, preserved_
         on_surface = np.zeros(len(pre), dtype=bool)
         on_surface[corners] = True
         rows = np.asarray(fitted_indices, dtype=np.intp)
-        if on_surface[rows].all():
-            movement = post[rows]
-            movement -= originals[rows]
+        movement = post[rows]
+        movement -= originals[rows]
+        missing = np.flatnonzero(~on_surface[rows])
+        if not len(missing):
             return movement
+        movement[missing] = 0.0
+    else:
+        movement = np.zeros((len(fitted_indices), 3), dtype=np.float64)
+        missing = range(len(fitted_indices))
 
     proxy_pre = [mathutils.Vector(row) for row in pre]
     if preserved_indices:
@@ -281,9 +284,8 @@ def _proxy_displacements(proxy, pre, post, originals, fitted_indices, preserved_
             "or update to a newer Blender version."
         ) from exc
 
-    movement = np.zeros((len(fitted_indices), 3), dtype=np.float64)
-    for row, vi in enumerate(fitted_indices):
-        position = mathutils.Vector(originals[vi])
+    for row in missing:
+        position = mathutils.Vector(originals[fitted_indices[row]])
         _, _, face_idx, _ = bvh.find_nearest(position)
         if face_idx is None:
             continue

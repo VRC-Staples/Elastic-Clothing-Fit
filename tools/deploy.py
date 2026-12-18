@@ -10,6 +10,7 @@ Usage:
 """
 
 import argparse
+from contextlib import contextmanager
 import datetime
 import glob
 import os
@@ -18,14 +19,17 @@ import re
 import shutil
 import subprocess
 import sys
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 import zipfile
 
 if __package__:
     from .blender_outcome import evaluate_blender_output
+    from .blender_runtime import offline_flags
     from .release_metadata import archive_notes as _archive_release_metadata
     from .release_metadata import parse_bl_info_tuple, sha256_file as _sha256_file
 else:
     from blender_outcome import evaluate_blender_output
+    from blender_runtime import offline_flags
     from release_metadata import archive_notes as _archive_release_metadata
     from release_metadata import parse_bl_info_tuple, sha256_file as _sha256_file
 
@@ -86,6 +90,11 @@ def _version_from_path(path):
 
 
 def _find_blender(cli_override=None):
+    selected = cli_override if cli_override is not None else os.environ.get("BLENDER_PATH")
+    if selected is not None:
+        path = pathlib.Path(selected)
+        return str(path.resolve()) if path.is_file() else None
+
     candidates = []
 
     for p in glob.glob(r"C:\Program Files\Blender Foundation\Blender*\blender.exe"):
@@ -108,14 +117,19 @@ def _find_blender(cli_override=None):
         candidates.sort(key=_version_from_path, reverse=True)
         return candidates[0]
 
-    env = os.environ.get("BLENDER_PATH", "")
-    if env and pathlib.Path(env).is_file():
-        return env
-
-    if cli_override and pathlib.Path(str(cli_override)).is_file():
-        return str(cli_override)
-
     return None
+
+
+@contextmanager
+def _archive_writer(path):
+    # Do not truncate the previous package if a source read or ZIP write fails.
+    temporary = NamedTemporaryFile(dir=path.parent, delete=False)
+    try:
+        with temporary, zipfile.ZipFile(temporary, "w", zipfile.ZIP_DEFLATED) as archive:
+            yield archive
+        os.replace(temporary.name, path)
+    finally:
+        pathlib.Path(temporary.name).unlink(missing_ok=True)
 
 
 def _build_zip(version, nightly=False, *, native_members=None, output_dir=None):
@@ -131,7 +145,7 @@ def _build_zip(version, nightly=False, *, native_members=None, output_dir=None):
     else:
         zip_name = f"ElasticClothingFit-v{version}.zip"
     zip_path = (output_dir or _ROOT) / zip_name
-    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
+    with _archive_writer(zip_path) as zf:
         for f in _ADDON_DIR.rglob("*"):
             if f.suffix == ".pyc" or "__pycache__" in f.parts or f.relative_to(_ADDON_DIR).parts[0] == "native":
                 continue
@@ -157,17 +171,30 @@ def _build_zip(version, nightly=False, *, native_members=None, output_dir=None):
     return zip_path
 
 
-def _run_phase(blender, script, zip_path):
-    """
-    Run one Blender background test phase.
-    --factory-startup prevents user addons (including MCP servers) from loading,
-    which avoids port conflicts with a running interactive Blender session.
-    """
+@contextmanager
+def isolated_profile():
+    """Share one disposable Blender profile across related test processes."""
+    with TemporaryDirectory(prefix="ecf-deploy-") as folder:
+        env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("BLENDER_", "PYTHON", "PIP_"))}
+        env.update(TEMP=folder, TMP=folder, TMPDIR=folder, PYTHONDONTWRITEBYTECODE="1", PYTHONNOUSERSITE="1")
+        env.update(PIP_CONFIG_FILE=os.devnull, PIP_NO_INDEX="1", PIP_DISABLE_PIP_VERSION_CHECK="1", PIP_NO_CACHE_DIR="1")
+        for key in ("CONFIG", "SCRIPTS", "DATAFILES", "EXTENSIONS"):
+            directory = pathlib.Path(folder) / key.lower()
+            directory.mkdir()
+            env[f"BLENDER_USER_{key}"] = str(directory)
+        yield env
+
+
+def _run_phase(blender, script, zip_path, env):
+    """Run one Blender background test phase with no saved preferences."""
     try:
         result = subprocess.run(
-            [blender, "--background", "--factory-startup", "--python-exit-code", "1", "--python", str(script), "--", "--zip", str(zip_path)],
+            [blender, "--background", "--factory-startup", "--disable-autoexec", *offline_flags(blender),
+             "--python-exit-code", "1", "--python", str(script), "--", "--zip", str(zip_path)],
+            env=env,
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=180,
         )
         return result.returncode, result.stdout + result.stderr
@@ -199,15 +226,16 @@ def _run_tests(blender, zip_path):
     print(f"\nBlender : {blender}")
     print(f"Zip     : {zip_path}")
 
-    print("\n--- PHASE 1 ---")
-    rc1, out1 = _run_phase(blender, _PHASE1_SCRIPT, zip_path)
-    print(out1)
-    r1 = evaluate_blender_output(out1, rc1)
+    with isolated_profile() as env:
+        print("\n--- PHASE 1 ---")
+        rc1, out1 = _run_phase(blender, _PHASE1_SCRIPT, zip_path, env)
+        print(out1)
+        r1 = evaluate_blender_output(out1, rc1)
 
-    print("\n--- PHASE 2 ---")
-    rc2, out2 = _run_phase(blender, _PHASE2_SCRIPT, zip_path)
-    print(out2)
-    r2 = evaluate_blender_output(out2, rc2)
+        print("\n--- PHASE 2 ---")
+        rc2, out2 = _run_phase(blender, _PHASE2_SCRIPT, zip_path, env)
+        print(out2)
+        r2 = evaluate_blender_output(out2, rc2)
 
     phases = (("PHASE_1", r1), ("PHASE_2", r2))
     _print_summary(*phases)
@@ -220,16 +248,19 @@ def _run_tests(blender, zip_path):
     return 0 if ok else 1
 
 
-def _run_install(blender, zip_path):
+def _run_install(blender, zip_path, *, env=None):
     print(f"\nBlender : {blender}")
     print(f"Zip     : {zip_path}")
+    isolated_flags = ("--disable-autoexec", *offline_flags(blender)) if env is not None else ()
 
     # Load saved preferences so uninstall can disable the add-on before deleting its files.
     print("\n--- UNINSTALL ---")
     result_u = subprocess.run(
-        [blender, "--background", "--python-exit-code", "1", "--python", str(_UNINSTALL_SCRIPT)],
+        [blender, "--background", *isolated_flags, "--python-exit-code", "1", "--python", str(_UNINSTALL_SCRIPT)],
+        env=env,
         capture_output=True,
-        text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=180,
     )
     out_u = result_u.stdout + result_u.stderr
@@ -242,9 +273,11 @@ def _run_install(blender, zip_path):
     # The install step runs even if the uninstall step reported failure.
     print("\n--- INSTALL ---")
     result_i = subprocess.run(
-        [blender, "--background", "--python-exit-code", "1", "--python", str(_INSTALL_SCRIPT), "--", "--zip", str(zip_path)],
+        [blender, "--background", *isolated_flags, "--python-exit-code", "1", "--python", str(_INSTALL_SCRIPT), "--", "--zip", str(zip_path)],
+        env=env,
         capture_output=True,
-        text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=180,
     )
     out_i = result_i.stdout + result_i.stderr
@@ -255,12 +288,11 @@ def _run_install(blender, zip_path):
 
     # Try to remove stale bytecode. Timestamp-based caches can appear valid
     # when replacement source files have the same timestamp and size.
-    import shutil as _shutil
-
-    addons_dir = pathlib.Path.home() / "AppData" / "Roaming" / "Blender Foundation" / "Blender"
-    for pyc_dir in addons_dir.glob("*/scripts/addons/elastic_fit/__pycache__"):
-        _shutil.rmtree(pyc_dir, ignore_errors=True)
-        print(f"  Cleared __pycache__: {pyc_dir}")
+    if env is None:
+        addons_dir = pathlib.Path.home() / "AppData" / "Roaming" / "Blender Foundation" / "Blender"
+        for pyc_dir in addons_dir.glob("*/scripts/addons/elastic_fit/__pycache__"):
+            shutil.rmtree(pyc_dir, ignore_errors=True)
+            print(f"  Cleared __pycache__: {pyc_dir}")
 
     _print_summary(("UNINSTALL", r_u), ("INSTALL", r_i))
     return 0 if r_u.ok and r_i.ok else 1
@@ -334,7 +366,10 @@ def cmd_select(args):
 
         choice = input("\nSelect zip number: ").strip()
         try:
-            zip_path = zips[int(choice) - 1]
+            index = int(choice)
+            if not 1 <= index <= len(zips):
+                raise ValueError
+            zip_path = zips[index - 1]
         except (ValueError, IndexError):
             print(f"Invalid selection: {choice!r}")
             return 1
@@ -393,7 +428,7 @@ def main():
     parser.add_argument(
         "--blender",
         metavar="EXE",
-        help="Path to blender.exe (last-resort fallback after auto-detect and BLENDER_PATH)",
+        help="Path to the Blender executable. Overrides BLENDER_PATH and auto-detection.",
     )
 
     sub = parser.add_subparsers(dest="command", required=True)
@@ -413,6 +448,9 @@ def main():
     select_p = sub.add_parser("select", help="Select an existing zip and run deployment test")
     select_p.add_argument("--zip", metavar="PATH", help="Use this zip directly (skips interactive prompt)")
     select_p.add_argument("--skip-test", action="store_true", dest="skip_test", help="Select zip only, skip deployment test")
+
+    for command in (build_p, select_p):
+        command.add_argument("--blender", metavar="EXE", default=argparse.SUPPRESS, help="Path to the Blender executable")
 
     sub.add_parser("install", help="Build zip and install addon into Blender (leaves it enabled)")
 

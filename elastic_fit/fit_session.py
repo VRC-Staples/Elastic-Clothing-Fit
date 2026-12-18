@@ -17,6 +17,7 @@ from .state import _restore_uvs, _save_uvs
 if TYPE_CHECKING:
     from .pipeline import FitPreparation
 
+_SHAPE_KEY_CONFLICT = "The clothing now has shape keys. Undo back to before you added them."
 _BINDINGS = (
     ("efit_preview_scene", bpy.types.Scene),
     ("efit_preview_clothing", bpy.types.Object),
@@ -74,6 +75,8 @@ class FitSession:
             modifiers = self.modifiers(cloth)
         except SmoothingOwnershipError as exc:
             return PreviewStatus(str(exc), smoothing_conflict=True)
+        if cloth.data.shape_keys:
+            return PreviewStatus(_SHAPE_KEY_CONFLICT)
         if self._rejected:
             names = ", ".join(sorted({key for _, key in self._rejected}))
             return PreviewStatus(f"Correct the rejected Preview settings ({names}) or cancel before Apply.")
@@ -85,9 +88,9 @@ class FitSession:
         self._updating = True
         try:
             smoothing = self.strategy.smoothing
-            require_private_clothing(cloth)
             if smoothing_only and smoothing:
                 self._pending_smoothing = True
+            require_private_clothing(cloth)
             if cloth.data.is_editmode:
                 raise PreviewBakeError("In Object Mode, adjust a slider to refresh Preview.")
             settings = context.scene.efit_props
@@ -116,6 +119,8 @@ class FitSession:
             self._updating = False
 
     def require_layout(self, mesh, *, restore_uvs=False, live=False):
+        if mesh.shape_keys:
+            raise PreviewBakeError(_SHAPE_KEY_CONFLICT)
         try:
             self.layout.require(mesh, restore_uvs=restore_uvs, live=live)
         except ValueError as exc:
@@ -125,10 +130,14 @@ class FitSession:
 _active: FitSession | None = None
 
 
+def private_clothing(cloth):
+    mesh = cloth.data
+    return mesh.users - mesh.use_fake_user <= 1 and not (mesh.library or mesh.override_library or cloth.library or cloth.override_library)
+
+
 def require_private_clothing(cloth):
     # A linked copy can appear after Fit starts. Cancel must remain available.
-    mesh = cloth.data
-    if mesh.users - mesh.use_fake_user > 1 or mesh.library or mesh.override_library or cloth.library or cloth.override_library:
+    if not private_clothing(cloth):
         raise PreviewBakeError(f"Make '{cloth.name}' and its mesh local and single-user before editing the clothing.")
 
 
@@ -154,6 +163,8 @@ def start(context, cloth, body, settings) -> "FitPreparation":
     """Fit the current coordinates and publish only after preview setup succeeds."""
     from .pipeline import prepare_fit
 
+    if has_live_preview():
+        raise PreviewBakeError("Finish the current Preview before starting another fit.")
     previous_modifiers = startup_cleanup(cloth, cleanup=settings.cleanup)
     other = saved_fit.shared_saved_fit_clothing(cloth)
     if other is not None:
@@ -167,12 +178,16 @@ def start(context, cloth, body, settings) -> "FitPreparation":
     selected = tuple(context.selected_objects)
     mesh = cloth.data
     with ExitStack() as rollback:
+        if mode != "OBJECT" and bpy.ops.object.mode_set(mode="OBJECT") != {"FINISHED"}:
+            raise PreviewBakeError("Switch to Object Mode before starting Fit.")
         rollback.callback(_restore_selection, context, selected, active, mode)
-        if mode != "OBJECT":
-            bpy.ops.object.mode_set(mode="OBJECT")
+        if mesh.is_editmode or body.data.is_editmode:
+            raise PreviewBakeError("Switch the clothing and body to Object Mode before starting Fit.")
         saved_uvs = _save_uvs(mesh) if settings.preserve_uvs else None
         preparation = prepare_fit(context, cloth, body, settings)
         prepared = preparation.prepared
+        if settings.fit_mode == "EXCLUSIVE" and not prepared.fitted_indices:
+            raise ValueError("Assign vertices with positive weights to at least one group in Groups to Fit.")
         strategy = strategy_for(context, cloth, body, preparation, settings)
         coordinates = _evaluate(context, cloth, prepared, strategy, settings, initial_fit=True)
 
@@ -190,7 +205,7 @@ def start(context, cloth, body, settings) -> "FitPreparation":
             else:
                 for modifier in previous_modifiers:
                     cloth.modifiers.remove(modifier)
-            rollback.pop_all()
+        rollback.pop_all()
     return preparation
 
 
@@ -244,9 +259,9 @@ def _bound_clothing(manager, preview: FitSession):
 
 
 def has_live_preview():
-    preview = _active
-    return preview is not None and any(
-        manager.efit_preview_scene is not None and _bound_clothing(manager, preview) is not None for manager in bpy.data.window_managers
+    # Replacing the mesh or changing its vertex count suspends edits, not ownership.
+    return _active is not None and any(
+        manager.efit_preview_scene is not None and manager.efit_preview_clothing is not None for manager in bpy.data.window_managers
     )
 
 
@@ -260,16 +275,29 @@ def current(context):
     return (cloth, preview) if cloth is not None else None
 
 
+def for_update(context, scene, *, smoothing_only):
+    """An RNA edit belongs to its data owner, not necessarily the active scene."""
+    preview = _active
+    manager = context.window_manager
+    if preview is None or manager is None or manager.efit_preview_scene != scene:
+        return None
+    live = current(context)
+    if live is None:
+        # The setting changed, but the original mesh or scene was not available.
+        preview.error = "Adjust a slider in the original scene to refresh Preview before Apply."
+        if smoothing_only:
+            preview._pending_smoothing = True
+    return live
+
+
 def _uses_preview_mesh(cloth) -> bool:
     preview = _active
     if cloth is None or preview is None:
         return False
     for manager in bpy.data.window_managers:
-        if manager.efit_preview_clothing == cloth:
-            return True
-        if manager.efit_preview_scene is not None:
-            bound = _bound_clothing(manager, preview)
-            if bound is not None and bound.data == cloth.data:
+        owner = manager.efit_preview_clothing
+        if owner is not None and manager.efit_preview_scene is not None:
+            if owner == cloth or (cloth.type == "MESH" and _mesh_identity(cloth.data) == preview.mesh_identity):
                 return True
     return False
 
@@ -355,7 +383,8 @@ def apply(context):
     status = preview.status(cloth)
     if status.error:
         raise PreviewBakeError(status.error)
-    modifiers = status.modifiers
+    # Re-enabling an effect appends it after any other active smoothing.
+    modifiers = sorted(status.modifiers, key=lambda modifier: cloth.modifiers.find(modifier.name))
     require_private_clothing(cloth)
     if cloth.name not in context.view_layer.objects:
         raise PreviewBakeError("The clothing is not in the active View Layer. Switch to its View Layer, then try again.")
@@ -363,7 +392,7 @@ def apply(context):
     _validate_saved_uvs(mesh, preview.saved_uvs)
     preview.require_layout(mesh, restore_uvs=True)
     with ExitStack() as rollback:
-        if _enter_object_mode(context, rollback):
+        if _enter_object_mode(context, mesh, rollback):
             preview.require_layout(mesh, restore_uvs=True)
         try:
             if isinstance(preview.strategy, PosedFit):
@@ -375,7 +404,7 @@ def apply(context):
         for modifier in modifiers:
             cloth.modifiers.remove(modifier)
         rollback.pop_all()
-    preview.layout.finish_apply(mesh)
+    preview.layout.finish_apply(cloth)
     _finish(context)
     bpy.ops.object.select_all(action="DESELECT")
     cloth.select_set(True)
@@ -383,16 +412,19 @@ def apply(context):
     return True
 
 
-def _enter_object_mode(context, rollback):
+def _enter_object_mode(context, mesh, rollback):
     active = context.active_object
-    if active is None or active.mode == "OBJECT":
-        return False
-    mode = active.mode
-    result = bpy.ops.object.mode_set(mode="OBJECT")
-    if result != {"FINISHED"} or active.mode != "OBJECT":
-        raise PreviewBakeError("Switch the active object to Object Mode before finishing the Preview.")
-    rollback.callback(bpy.ops.object.mode_set, mode=mode)
-    return True
+    changed = active is not None and active.mode != "OBJECT"
+    if changed:
+        mode = active.mode
+        result = bpy.ops.object.mode_set(mode="OBJECT")
+        if result != {"FINISHED"} or active.mode != "OBJECT":
+            raise PreviewBakeError("Switch the active object to Object Mode before finishing the Preview.")
+        rollback.callback(bpy.ops.object.mode_set, mode=mode)
+    # The clothing can still be in Edit Mode in another window or scene.
+    if mesh.is_editmode:
+        raise PreviewBakeError("Switch the clothing to Object Mode before finishing the Preview.")
+    return changed
 
 
 def cancel(context):
@@ -403,7 +435,7 @@ def cancel(context):
     preview.require_layout(cloth.data)
     modifiers = preview.modifiers(cloth)
     with ExitStack() as rollback:
-        if _enter_object_mode(context, rollback):
+        if _enter_object_mode(context, cloth.data, rollback):
             preview.require_layout(cloth.data)
         for modifier in modifiers:
             cloth.modifiers.remove(modifier)

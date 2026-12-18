@@ -70,7 +70,6 @@ _assert_true(
 )
 
 print("\n=== STEP 5: Save preferences ===")
-bpy.ops.wm.save_userpref()
-print("  [PASS] preferences saved")
+_assert_equal(bpy.ops.wm.save_userpref(), {"FINISHED"}, "preferences saved")
 
 print("\n=== INSTALL COMPLETE ===")

@@ -117,7 +117,19 @@ def _motion(obj, options, target, fingers):
         for key in mesh.shape_keys.key_blocks:
             if key == reference:
                 continue
-            delta = _coords(key.data) - base
+            delta = _coords(key.data)
+            if mesh.shape_keys.use_relative:
+                delta -= base if key.relative_key == reference else _coords(key.relative_key.data)
+                group = obj.vertex_groups.get(key.vertex_group)
+                if group:
+                    # A uniform raw offset can still hide a very local
+                    # expression. Protect the motion after its paint mask.
+                    index = group.index
+                    mask = np.fromiter((next((g.weight for g in v.groups if g.group == index), 0.0)
+                                        for v in mesh.vertices), dtype=np.float32, count=count)
+                    delta *= mask[:, None]
+            else:
+                delta -= base
             diff = delta[left] - delta[right]
             laplace = np.zeros_like(delta)
             np.add.at(laplace, left, diff)
@@ -306,6 +318,13 @@ def _reduce(context, options):
         # unhiding every original if publishing a later copy fails.
         rollback.callback(setattr, context.view_layer.objects, 'active', active)
         for source, copy in outputs.items():
+            if source.parent in outputs:
+                if source.parent_type != 'OBJECT':
+                    raise ValueError(f'Use object parenting on {source.name} before reducing its parent mesh.')
+                # A reduced child must follow the reduced parent, not the
+                # hidden original. Both parents still have the same frame.
+                copy.parent = outputs[source.parent]
+                copy.matrix_parent_inverse = source.matrix_parent_inverse
             for layer in context.scene.view_layers:
                 if layer != context.view_layer and copy.name in layer.objects:
                     copy.hide_set(True, view_layer=layer)

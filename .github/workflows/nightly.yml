@@ -37,6 +37,9 @@ jobs:
 
   publish-nightly:
     runs-on: ubuntu-latest
+    concurrency:
+      group: publish-nightly
+      cancel-in-progress: false
     needs: [source, nightly]
     permissions:
       contents: write
@@ -70,10 +73,10 @@ jobs:
           archive_notes=$(python3 tools/release_metadata.py \
             "$ZIP" dist/archive-metadata.txt)
 
-          gh release delete nightly --yes 2>/dev/null || true
-          gh api --method DELETE \
-            "repos/${GITHUB_REPOSITORY}/git/refs/tags/nightly" \
-            2>/dev/null || true
+          if [[ "$(gh api "repos/$GITHUB_REPOSITORY/commits/dev" --jq .sha)" != "$SOURCE_SHA" ]]; then
+            echo "::notice::dev advanced during verification. Skipping the older build."
+            exit 0
+          fi
 
           RECENT_COMMITS=$(git log -5 --pretty=format:"- %s" HEAD)
           run_url="https://github.com/$GITHUB_REPOSITORY/actions/runs"
@@ -96,8 +99,19 @@ jobs:
           EOF
           )
 
-          gh release create nightly "$ZIP" \
-            --title "Nightly Dev Build $(date -u '+%Y-%m-%d')" \
-            --notes "$NOTES" \
-            --prerelease \
-            --target "$SOURCE_SHA"
+          title="Nightly Dev Build $(date -u '+%Y-%m-%d')"
+          previous="$RUNNER_TEMP/nightly-assets"
+          if gh api "repos/$GITHUB_REPOSITORY/releases/tags/nightly" \
+              --jq '.assets[] | select(.name | test("^ElasticClothingFit-v[0-9.]+-nightly-[0-9]+[.]zip$")) | .id' > "$previous"; then
+            # Upload first. A failed upload must not remove yesterday's build.
+            gh release upload nightly "$ZIP"
+            gh api --method PATCH "repos/$GITHUB_REPOSITORY/git/refs/tags/nightly" \
+              -f sha="$SOURCE_SHA" -F force=true
+            gh release edit nightly --title "$title" --notes "$NOTES" --prerelease
+            while read -r id; do
+              gh api --method DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$id"
+            done < "$previous"
+          else
+            gh release create nightly "$ZIP" --title "$title" --notes "$NOTES" \
+              --prerelease --target "$SOURCE_SHA"
+          fi

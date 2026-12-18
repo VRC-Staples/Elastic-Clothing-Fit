@@ -1,4 +1,6 @@
+import gzip
 import hashlib
+import importlib
 import importlib.util
 import io
 import json
@@ -105,13 +107,18 @@ def subject(monkeypatch, tmp_path):
                 worker_bpy_accesses.append(name)
             return super().__getattribute__(name)
 
+    callbacks = []
+    timers = SimpleNamespace(register=lambda callback, **kwargs: callbacks.append(callback), is_registered=callbacks.__contains__)
     bpy = MainThreadBlender(
-        app=SimpleNamespace(background=False, version=(5, 1, 0), binary_path=sys.executable),
+        app=SimpleNamespace(background=False, version=(5, 1, 0), binary_path=sys.executable, timers=timers),
         utils=SimpleNamespace(user_resource=lambda kind: str(scripts)),
         context=SimpleNamespace(scene=SimpleNamespace(efit_props=SimpleNamespace(use_nightly_channel=False, dev_update_url=""))),
         ops=SimpleNamespace(wm=SimpleNamespace(quit_blender=lambda: pytest.fail("Unexpected quit"))),
     )
     monkeypatch.setitem(sys.modules, "bpy", bpy)
+    for name in tuple(sys.modules):
+        if name == "elastic_fit" or name.startswith("elastic_fit."):
+            monkeypatch.delitem(sys.modules, name)
     addon_dir = Path(__file__).resolve().parents[1] / "elastic_fit"
     package = ModuleType("ecf_updater_subject")
     package.__path__ = [str(addon_dir)]
@@ -124,7 +131,6 @@ def subject(monkeypatch, tmp_path):
     spec.loader.exec_module(updater)
     transport = Transport(updater._urlopen_with_retry)
     monkeypatch.setattr(updater, "_urlopen_with_retry", transport.open)
-    monkeypatch.setattr(updater, "_schedule_redraw", lambda: None)
     try:
         yield updater, transport, scripts
     finally:
@@ -222,14 +228,17 @@ def test_update_attempt_uses_generated_archive_metadata(subject, monkeypatch, tm
         assert updater.can_install()
 
 
-def test_unrecognized_nightly_tag_is_refused_before_archive_transfer(subject):
+@pytest.mark.parametrize("tag", ["not-nightly", "nightly-other", "nightly/../../unrelated", "v9.0.0-other", "v9.0.0"])
+def test_unrecognized_nightly_tag_is_refused_before_archive_transfer(subject, tag):
     updater, transport, scripts = subject
     updater.bpy.context.scene.efit_props.use_nightly_channel = True
-    transport.release = release("not-nightly", ARCHIVE_A)
+    transport.release = release(tag, ARCHIVE_A)
     transport.release["assets"] = [{"name": "ElasticClothingFit-v9.0.0-nightly-202611011200.zip", "browser_download_url": URL_A}]
 
-    discover(updater)
-    download(updater)
+    updater.check_for_update()
+    finished(updater._owner.check_thread)
+    assert not updater.can_download()
+    updater.download_and_prepare()
 
     state = updater.get_state()
     assert state["status"] == "error" and state["error"] == "Invalid tag format"
@@ -250,6 +259,8 @@ def test_missing_or_wrong_digest_never_publishes_readiness(subject, digest, monk
     assert state["zip_path"] == ""
     expected_error = "Release has no SHA-256 hash" if digest is None else "SHA-256 mismatch"
     assert expected_error in state["error"]
+    assert transport.download_requests == int(digest is not None)
+    assert not list(subject[2].rglob("*.zip"))
     launches = []
 
     monkeypatch.setattr(updater.subprocess, "Popen", lambda *args, **kwargs: launches.append(args))
@@ -328,6 +339,82 @@ def test_discovery_rejects_disallowed_dev_urls_before_transport(subject, monkeyp
     assert state["status"] == "error"
     assert reason in state["error"]
     assert not requests
+
+
+def test_discovery_caps_inflated_metadata(subject, monkeypatch):
+    updater, transport, _ = subject
+    payload = json.dumps(transport.release).encode() + b" " * 2048
+    response = Response(gzip.compress(payload))
+    response.headers["Content-Encoding"] = "gzip"
+    monkeypatch.setattr(updater, "MAX_JSON_BYTES", len(payload) - 1)
+    monkeypatch.setattr(updater, "_urlopen_with_retry", lambda *_args, **_kwargs: response)
+    updater.check_for_update()
+    finished(updater._owner.check_thread)
+    assert updater.get_state()["error"] == "Response too large" and not updater.can_download()
+    assert response.closed
+
+
+@pytest.mark.parametrize("limit", [len(ARCHIVE_A), len(ARCHIVE_A) - 1])
+def test_gzip_download_verifies_and_limits_decoded_archive(subject, monkeypatch, limit):
+    updater, transport, scripts = subject
+    transport.release = release("V9.0.0", ARCHIVE_A)
+    discover(updater)
+    response = Response(gzip.compress(ARCHIVE_A))
+    response.headers["Content-Encoding"] = "gzip"
+    monkeypatch.setattr(updater, "MAX_DOWNLOAD_BYTES", limit)
+    monkeypatch.setattr(updater, "_urlopen_with_retry", lambda *_args, **_kwargs: response)
+    download(updater)
+    assert response.closed
+    if limit == len(ARCHIVE_A):
+        assert updater.can_install() and Path(updater.get_state()["zip_path"]).read_bytes() == ARCHIVE_A
+    else:
+        assert updater.get_state()["error"] == "Download too large"
+        assert not updater.can_install() and not list(scripts.rglob("*.zip"))
+
+
+def test_offline_blender_does_not_contact_release_or_download_servers(subject):
+    updater, transport, _ = subject
+    discover(updater)
+    updater.bpy.app.online_access = False
+    assert not updater.get_state()["can_download"] and not updater.can_download()
+    updater.download_and_prepare()
+    updater.check_for_update()
+    assert transport.download_requests == 0 and len(transport.check_urls) == 1
+    assert updater.get_status() == "error"
+
+
+def test_github_release_asset_redirect_is_allowed_but_not_a_lookalike(subject):
+    updater, _, _ = subject
+    handler = updater._AllowlistRedirectHandler()
+    req = updater.urllib.request.Request(URL_A)
+    url = "https://release-assets.githubusercontent.com/github-production-release-asset/download"
+    assert handler.redirect_request(req, None, 302, "", {}, url).full_url == url
+    with pytest.raises(updater.urllib.error.URLError):
+        handler.redirect_request(req, None, 302, "", {}, url.replace(".com/", ".com.invalid/"))
+
+
+def test_development_download_requires_an_exact_localhost_name(subject, monkeypatch):
+    updater, transport, _ = subject
+    updater.bpy.context.scene.efit_props.dev_update_url = "http://localhost:8888"
+    monkeypatch.setattr(updater, "_is_dev_mode", lambda: True)
+    transport.release["assets"][0]["browser_download_url"] = "http://localhost.example.invalid/release.zip"
+    monkeypatch.setattr(updater, "_urlopen_with_retry", lambda *_args, **_kwargs: Response(json.dumps(transport.release).encode()))
+    updater.check_for_update()
+    finished(updater._owner.check_thread)
+    assert updater.get_state()["error"] == "Unexpected download URL domain" and not updater.can_download()
+
+
+def test_failed_same_tag_download_never_overwrites_the_previous_archive(subject):
+    updater, transport, _ = subject
+    discover(updater)
+    download(updater)
+    previous = Path(updater.get_state()["zip_path"])
+    transport.archives[URL_A] = ARCHIVE_B
+    discover(updater)
+    download(updater)
+    assert not updater.can_install() and updater.get_status() == "error"
+    assert previous.read_bytes() == ARCHIVE_A
+    assert list(previous.parent.glob("*.zip")) == [previous]
 
 
 def test_repeated_request_during_download_does_not_start_another_transfer(subject):
@@ -603,7 +690,7 @@ def test_install_handoff_keeps_verified_digest_after_another_discovery(subject, 
     assert not list((scripts / "startup").iterdir())
 
 
-@pytest.mark.parametrize("changed", [False, True], ids=["verified", "changed-after-handoff"])
+@pytest.mark.parametrize("changed", [None, "before-staging", "during-install"])
 def test_restart_installs_only_verified_bytes(subject, monkeypatch, changed):
     updater, _, scripts = subject
     discover(updater)
@@ -611,9 +698,14 @@ def test_restart_installs_only_verified_bytes(subject, monkeypatch, changed):
     archive = Path(updater.get_state()["zip_path"])
     installed = []
     callbacks = []
-    preferences = SimpleNamespace(
-        addon_install=lambda *, overwrite, filepath: installed.append(Path(filepath).read_bytes()) or {"FINISHED"}, addon_enable=lambda *, module: {"FINISHED"}
-    )
+
+    def install(*, overwrite, filepath):
+        if changed == "during-install":
+            archive.write_bytes(ARCHIVE_B)
+        installed.append(Path(filepath).read_bytes())
+        return {"FINISHED"}
+
+    preferences = SimpleNamespace(addon_install=install, addon_enable=lambda *, module: {"FINISHED"})
     monkeypatch.setattr(updater.bpy.ops, "preferences", preferences, raising=False)
     monkeypatch.setattr(updater.bpy.ops.wm, "save_userpref", lambda: {"FINISHED"}, raising=False)
     monkeypatch.setattr(updater.bpy.ops.wm, "quit_blender", lambda: None)
@@ -621,15 +713,60 @@ def test_restart_installs_only_verified_bytes(subject, monkeypatch, changed):
     monkeypatch.setattr(updater.subprocess, "Popen", lambda *args, **kwargs: None)
 
     updater.install_and_restart()
-    if changed:
+    if changed == "before-staging":
         archive.write_bytes(ARCHIVE_B)
     startup = scripts / "startup" / "_efit_pending_update.py"
     runpy.run_path(str(startup))["register"]()
     assert len(callbacks) == 1
     callbacks[0]()
 
-    assert installed == ([] if changed else [ARCHIVE_A])
+    assert installed == ([] if changed == "before-staging" else [ARCHIVE_A])
+    if changed:
+        assert archive.read_bytes() == ARCHIVE_B
+    else:
+        assert not archive.exists()
     assert not list(startup.parent.iterdir())
+
+
+def test_restart_loads_new_submodules_when_the_previous_version_was_enabled(subject, monkeypatch, tmp_path):
+    updater, _, scripts = subject
+    discover(updater)
+    download(updater)
+    callbacks = []
+    installed = tmp_path / "addons" / "elastic_fit"
+    installed.mkdir(parents=True)
+    monkeypatch.syspath_prepend(str(installed.parent))
+    old_package = ModuleType("elastic_fit")
+    old_package.__path__ = [str(installed)]
+    old_logic = ModuleType("elastic_fit.logic")
+    old_logic.version = "previous"
+    monkeypatch.setitem(sys.modules, "elastic_fit", old_package)
+    monkeypatch.setitem(sys.modules, "elastic_fit.logic", old_logic)
+    enabled = ["previous"]
+
+    def disable(module, *, default_set, handle_error):
+        assert module == "elastic_fit" and not default_set
+        enabled.clear()
+
+    def install(**kwargs):
+        (installed / "__init__.py").write_text('version = "current"', encoding="utf-8")
+        (installed / "logic.py").write_text('version = "current"', encoding="utf-8")
+        return {"FINISHED"}
+
+    def enable(*, module):
+        enabled.extend([importlib.import_module(module).version, importlib.import_module(module + ".logic").version])
+        return {"FINISHED"}
+
+    monkeypatch.setitem(sys.modules, "addon_utils", SimpleNamespace(check=lambda module: (True, True), disable=disable))
+    monkeypatch.setattr(updater.bpy.ops, "preferences", SimpleNamespace(addon_install=install, addon_enable=enable), raising=False)
+    monkeypatch.setattr(updater.bpy.ops.wm, "save_userpref", lambda: {"FINISHED"}, raising=False)
+    monkeypatch.setattr(updater.bpy.ops.wm, "quit_blender", lambda: None)
+    monkeypatch.setattr(updater.bpy.app, "timers", SimpleNamespace(register=lambda callback, **kwargs: callbacks.append(callback)))
+    monkeypatch.setattr(updater.subprocess, "Popen", lambda *args, **kwargs: None)
+    updater.install_and_restart()
+    runpy.run_path(str(scripts / "startup" / "_efit_pending_update.py"))["register"]()
+    callbacks[0]()
+    assert enabled == ["current", "current"]
 
 
 def test_launch_failure_reports_error_and_removes_pending_install_files(subject, monkeypatch):
@@ -648,6 +785,22 @@ def test_launch_failure_reports_error_and_removes_pending_install_files(subject,
     assert Path(state["zip_path"]).read_bytes() == ARCHIVE_A
     assert {key: state[key] for key in RELEASE_A} == RELEASE_A
     assert not list((scripts / "startup").iterdir())
+
+
+def test_another_blenders_pending_restart_is_not_overwritten(subject, monkeypatch):
+    updater, _, scripts = subject
+    discover(updater)
+    download(updater)
+    startup = scripts / "startup"
+    startup.mkdir()
+    script = startup / "_efit_pending_update.py"
+    sidecar = startup / "_efit_update_paths.json"
+    script.write_bytes(b"older script")
+    sidecar.write_bytes(b"older handoff")
+    monkeypatch.setattr(updater.subprocess, "Popen", lambda *args, **kwargs: pytest.fail("Unexpected restart"))
+    updater.install_and_restart()
+    assert updater.get_status() == "error"
+    assert script.read_bytes() == b"older script" and sidecar.read_bytes() == b"older handoff"
 
 
 def test_missing_verified_archive_withdraws_install_action(subject):

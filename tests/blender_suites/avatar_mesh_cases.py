@@ -151,6 +151,16 @@ def _check_transforms():
     assert tuple(rig.location) == (1, -2, 3)
     bpy.data.objects.remove(shared, do_unlink=True)
 
+    rig.scale.z = 1e-7
+    assert bpy.ops.efit.apply_transforms(scope="RIG") == {"CANCELLED"}
+    assert tuple(rig.data.bones["Root"].tail_local) == (0, 0, 1)
+    rig.scale.z = 4
+    if hasattr(key, "lock_shape"):
+        key.lock_shape = True
+        assert bpy.ops.efit.apply_transforms(scope="RIG") == {"CANCELLED"}
+        assert tuple(key.data[1].co) == (1, 0.25, 0)
+        key.lock_shape = False
+
     # The driver lives on Key, not the mesh object. Resetting the rig would
     # turn off the expression despite baking the correct key coordinates.
     driver = key.driver_add("value").driver
@@ -363,7 +373,9 @@ def _check_fbx(folder):
         assert not missing.exists()
 
     old = set(bpy.context.scene.objects)
+    objects = set(bpy.data.objects)
     meshes = set(bpy.data.meshes)
+    materials = set(bpy.data.materials)
     active, selected = bpy.context.active_object, set(bpy.context.selected_objects)
 
     render = bpy.context.scene.render
@@ -373,7 +385,11 @@ def _check_fbx(folder):
     def legacy_import(*, use_anim):
         render.fps, render.fps_base = 30, 1.0
         if outcome != "FINISHED":
-            _select(_mesh("Interrupted import"))
+            partial = _mesh("Interrupted import")
+            partial.data.materials.append(bpy.data.materials.new("Interrupted material"))
+            bpy.data.objects.new("Not linked yet", bpy.data.meshes.new("Not linked yet"))
+            bpy.data.meshes.new("Incomplete geometry")
+            _select(partial)
             if outcome == "ERROR":
                 raise RuntimeError("Interrupted import")
         return {outcome}
@@ -390,6 +406,7 @@ def _check_fbx(folder):
         expected_rate = (30, 1) if outcome == "FINISHED" and animated else rate
         assert (render.fps, render.fps_base) == expected_rate
         assert set(bpy.context.scene.objects) == old and set(bpy.data.meshes) == meshes
+        assert set(bpy.data.objects) == objects and set(bpy.data.materials) == materials
         assert bpy.context.active_object == active and set(bpy.context.selected_objects) == selected
     render.fps, render.fps_base = rate
     assert bpy.ops.efit.import_avatar_fbx(filepath=str(folder / "embedded.fbx")) == {"FINISHED"}

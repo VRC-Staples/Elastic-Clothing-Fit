@@ -43,6 +43,23 @@ def test_interpret_stable_release_uses_first_zip_and_accepts_blender_at_minimum(
     assert not release.blender_blocked
 
 
+@pytest.mark.parametrize("tag", ["v1.0.5.1", "vv1.0.5", "v1.0.+5", "1.0.5 ", "1.0.5_0"])
+def test_malformed_version_is_not_offered_as_a_stable_update(interpret_release, tag):
+    with pytest.raises(ValueError, match="Could not parse version"):
+        interpret_release({"tag_name": tag, "assets": [{"name": "first.zip", "browser_download_url": FIRST_URL}]})
+
+
+def test_rolling_nightly_tracks_published_digest_while_both_builds_are_present(interpret_release):
+    old, new = "a" * 64, "b" * 64
+    assets = [
+        {"name": "Addon-v1.1.0-nightly-20261101.zip", "browser_download_url": FIRST_URL, "digest": "sha256:" + old},
+        {"name": "Addon-v1.1.0-nightly-20261102.zip", "browser_download_url": SECOND_URL, "digest": "sha256:" + new},
+    ]
+    for digest, expected in ((old, FIRST_URL), (new, SECOND_URL)):
+        decision = interpret_release({"body": "SHA256: " + digest, "assets": assets}, use_nightly=True)
+        assert decision.release.url == expected
+
+
 def test_interpret_nightly_release_uses_first_matching_zip_and_reports_blocked_blender(interpret_release):
     payload = {
         "assets": [

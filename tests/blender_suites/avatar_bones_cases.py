@@ -119,8 +119,15 @@ def _merge(cleanup, rig):
     initial = rig.data.bones["Hair3.L"].matrix_local.copy()
     op = bpy.ops.efit.merge_weights_to_parents
     assert op(bone_names="Head") == {"CANCELLED"}
+    rig.pose.bones["Hair1.L"].bbone_curveinx = 0.25
+    assert op(bone_names="Hair1.L,Hair2.L") == {"CANCELLED"}
+    rig.pose.bones["Hair1.L"].bbone_curveinx = 0
+    assert first.vertex_groups["Hair1.L"].weight(0) == 0.25
+    rig.data.use_mirror_x = True
+    opposite = rig.data.bones["Hair3.R"].matrix_local.copy()
     assert op(bone_names="Hair1.L,Hair2.L") == {"FINISHED"}
     assert "Hair1.L" not in rig.data.bones and "Hair2.L" not in rig.data.bones
+    assert rig.data.use_mirror_x and rig.data.bones["Hair3.R"].matrix_local == opposite
     assert rig.data.bones["Hair3.L"].parent.name == "Hair0.L"
     np.testing.assert_allclose(rig.data.bones["Hair3.L"].matrix_local, initial, atol=1e-6)
     for obj in first, second:
@@ -204,6 +211,17 @@ def _guards(cleanup, rig):
     key.vertex_group = "Hair1.L"
     assert merge(bone_names="Hair1.L") == {"CANCELLED"}
     key.vertex_group = ""
+    driver = key.driver_add("value").driver
+    driver.type = "AVERAGE"
+    variable = driver.variables.new()
+    variable.type = "SINGLE_PROP"
+    target_id = variable.targets[0]
+    target_id.id_type = "ARMATURE"
+    target_id.id = rig.data
+    target_id.data_path = 'bones["Hair1.L"].length'
+    assert merge(bone_names="Hair1.L") == {"CANCELLED"}
+    assert key.value == 1 and "Hair1.L" in rig.data.bones
+    key.driver_remove("value")
     other.modifiers[0].use_bone_envelopes = True
     assert merge(bone_names="Hair1.L") == {"CANCELLED"}
     other.modifiers[0].use_bone_envelopes = False

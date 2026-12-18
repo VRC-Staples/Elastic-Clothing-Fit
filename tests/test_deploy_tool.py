@@ -9,6 +9,53 @@ import pytest
 
 sys.path.insert(0, str(pathlib.Path(__file__).parent.parent / "tools"))
 import deploy
+from tools import build_native
+
+
+def test_blender_selection_never_substitutes_a_different_install(monkeypatch, tmp_path):
+    requested = tmp_path / "requested.exe"
+    configured = tmp_path / "configured.exe"
+    requested.touch()
+    configured.touch()
+    monkeypatch.setattr(deploy.shutil, "which", lambda _: "other-blender")
+    monkeypatch.setenv("BLENDER_PATH", str(configured))
+    assert deploy._find_blender(requested) == str(requested.resolve())
+    assert deploy._find_blender() == str(configured.resolve())
+    requested.unlink()
+    assert deploy._find_blender(requested) is None
+    configured.unlink()
+    assert deploy._find_blender() is None
+
+
+@pytest.mark.parametrize("choice", ["0", "-1"])
+def test_out_of_range_choice_does_not_select_an_archive(monkeypatch, tmp_path, choice):
+    for name in ("1.0.0", "1.0.1"):
+        (tmp_path / f"ElasticClothingFit-v{name}.zip").touch()
+    monkeypatch.setattr(deploy, "_ROOT", tmp_path)
+    monkeypatch.setattr("builtins.input", lambda _: choice)
+    monkeypatch.setattr(sys, "argv", ["deploy.py", "select", "--skip-test"])
+    with pytest.raises(SystemExit) as result:
+        deploy.main()
+    assert result.value.code == 1
+
+
+def test_failed_packaging_keeps_last_complete_archive(monkeypatch, tmp_path):
+    previous = tmp_path / "ElasticClothingFit-v9.0.0.zip"
+    previous.write_bytes(b"complete release")
+    addon = tmp_path / "elastic_fit"
+    addon.mkdir()
+    (addon / "__init__.py").touch()
+
+    def full_disk(*args, **kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(zipfile.ZipFile, "write", full_disk)
+    monkeypatch.setattr(deploy, "_ROOT", tmp_path)
+    monkeypatch.setattr(deploy, "_ADDON_DIR", addon)
+    with pytest.raises(OSError, match="disk full"):
+        deploy._build_zip("9.0.0")
+    assert previous.read_bytes() == b"complete release"
+    assert set(tmp_path.iterdir()) == {addon, previous}
 
 
 class TestParseZipVersion:
@@ -141,6 +188,30 @@ def test_nightly_filename_and_marker_share_one_clock_read(monkeypatch, tmp_path)
         assert marker not in archive.namelist()
 
 
+def test_native_build_uses_cargos_current_artifact_not_a_stale_release_directory(monkeypatch, tmp_path):
+    target = "windows-x64"
+    name = "ecf_tree.dll"
+    stale = tmp_path / "release" / name
+    fresh = tmp_path / "x86_64-pc-windows-msvc" / "release" / name
+    for library in (stale, fresh):
+        library.parent.mkdir(parents=True)
+        library.write_bytes(b"old binary" if library == stale else b"current binary")
+
+    def cargo(command, **kwargs):
+        if "metadata" in command:
+            result = {"target_directory": str(tmp_path), "resolve": {"root": "tree"}, "packages": []}
+        else:
+            result = {"reason": "compiler-artifact", "package_id": "tree", "filenames": [str(fresh)]}
+        return json.dumps(result).encode()
+
+    monkeypatch.setattr(build_native.native, "host_target", lambda: target)
+    monkeypatch.setattr(build_native.subprocess, "check_output", cargo)
+    output = build_native.build(tmp_path / "distribution")
+    assert output.read_bytes() == b"current binary"
+    binary, _ = build_native.native.verified_binary(output.parent, target)
+    assert binary == b"current binary"
+
+
 @pytest.mark.parametrize("damage", ["missing", "changed", "wrong-platform", "no-license"])
 def test_incomplete_release_cannot_replace_archive(monkeypatch, tmp_path, native_artifacts, damage):
     monkeypatch.setattr(deploy, "_ROOT", tmp_path)
@@ -235,6 +306,41 @@ def test_deployment_reports_failed_checks_even_with_successful_exit(monkeypatch,
     assert "[ERROR] PHASE_1 did not pass: returncode=0, passed=2, failed=1\n" in output
 
 
+@pytest.mark.parametrize("functional", [False, True])
+def test_test_installations_share_a_disposable_profile_and_never_clean_the_live_profile(monkeypatch, tmp_path, functional):
+    cache = tmp_path / "AppData" / "Roaming" / "Blender Foundation" / "Blender" / "5.2" / "scripts" / "addons" / "elastic_fit" / "__pycache__"
+    cache.mkdir(parents=True)
+    monkeypatch.setattr(pathlib.Path, "home", lambda: tmp_path)
+    monkeypatch.setenv("BLENDER_USER_SCRIPTS", str(tmp_path))
+    monkeypatch.setenv("BLENDER_SYSTEM_SCRIPTS", str(tmp_path))
+    monkeypatch.setattr(deploy, "offline_flags", lambda _: ("--offline-mode",))
+    profiles = []
+
+    def execute(command, *, env, **kwargs):
+        assert "--offline-mode" in command and "--disable-autoexec" in command
+        assert "BLENDER_SYSTEM_SCRIPTS" not in env
+        config = pathlib.Path(env["BLENDER_USER_CONFIG"])
+        scripts = pathlib.Path(env["BLENDER_USER_SCRIPTS"])
+        assert scripts != tmp_path and config != scripts and config.is_dir() and scripts.is_dir()
+        marker = scripts / "first-phase"
+        if profiles:
+            assert marker.read_bytes() == b"first phase"
+        else:
+            marker.write_bytes(b"first phase")
+        profiles.append((config, scripts))
+        return subprocess.CompletedProcess(command, 0, "[PASS] tested", "")
+
+    monkeypatch.setattr(deploy.subprocess, "run", execute)
+    if functional:
+        with deploy.isolated_profile() as env:
+            assert deploy._run_install("test-blender", pathlib.Path("test.zip"), env=env) == 0
+    else:
+        assert deploy._run_tests("test-blender", pathlib.Path("test.zip")) == 0
+    assert len(profiles) == 2 and profiles[0] == profiles[1]
+    assert all(not path.exists() for path in profiles[0])
+    assert cache.is_dir()
+
+
 def test_install_reports_uninstall_check_failure_and_still_clears_cache(monkeypatch, capsys, tmp_path):
     cache = tmp_path / "AppData" / "Roaming" / "Blender Foundation" / "Blender" / "5.2" / "scripts" / "addons" / "elastic_fit" / "__pycache__"
     cache.mkdir(parents=True)
@@ -269,6 +375,7 @@ def test_deployment_transport_failure_returns_failure_without_losing_partial_out
         raise problem
 
     monkeypatch.setattr(deploy.subprocess, "run", execute)
+    monkeypatch.setattr(deploy, "offline_flags", lambda _: ())
     assert deploy._run_tests("test-blender", pathlib.Path("test.zip")) == 1
     output = capsys.readouterr().out
     assert "[ERROR]" in output

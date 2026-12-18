@@ -9,13 +9,13 @@ Use the [feature map](COVERAGE.md) to match the change to its checks. Run from a
 
 ## Run
 
-Use CPython 3.11. On Windows, use `.\.venv\Scripts\python.exe` for `python` below. For a full report, run:
+Use host CPython 3.11–3.14 with compatible test dependencies. The pinned Linux CI wheels and the legacy native parity job use 3.11. On Windows, use `.\.venv\Scripts\python.exe` for `python` below. For a full report, run:
 
 ```sh
 python -B tools/check_project_contracts.py --blender "PATH_TO_BLENDER"
 ```
 
-Use Blender 5.2.5 with background and offline mode. Omit `--blender` if `BLENDER_PATH` or `PATH` selects it. Full runs write `index.html`, `results.json` and logs under `artifacts/verification/`. For a narrow run, repeat `--check GROUP`. Pass a new `--log-dir PATH` to keep its evidence. The runner never overwrites an earlier report.
+Choose Blender independently of the host interpreter. CI targets 3.6.23, 4.2.19, 5.1.0 and 5.2.5. The runner uses background workers and adds `--offline-mode` on Blender 4.2 and later. Omit `--blender` if `BLENDER_PATH` or `PATH` selects it. Full runs write `index.html`, `results.json` and logs under `artifacts/verification/`. For a narrow run, repeat `--check GROUP`. Pass a new `--log-dir PATH` to keep its evidence. The runner never overwrites an earlier report.
 
 ## Prerequisites by group
 

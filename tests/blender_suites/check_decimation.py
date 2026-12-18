@@ -38,7 +38,31 @@ def measure(profile, strength):
     return float(np.sqrt(np.mean(errors ** 2))), len(mesh.loop_triangles)
 
 
+def masked_panel():
+    parent, child = patch('Base panel', 13), patch('Masked panel', 13)
+    child.parent = parent
+    parent.location.x = 2
+    child.shape_key_add(name='Basis')
+    shape = child.shape_key_add(name='Raise', from_mix=False)
+    for point in shape.data:
+        point.co.z = 0.004
+    shape.vertex_group = 'Spot'
+    child.vertex_groups.new(name='Spot').add([84], 1, 'REPLACE')
+    shape.value = 1
+    select(parent, child)
+    assert bpy.ops.efit.reduce_avatar(triangles=200, animation_weight=1) == {'FINISHED'}
+    reduced = bpy.context.object
+    other, = [o for o in bpy.context.selected_objects if o != reduced]
+    assert reduced != parent and other != child and other.parent == reduced
+    reduced.location.x += 1
+    evaluated = other.evaluated_get(bpy.context.evaluated_depsgraph_get())
+    peak = max(evaluated.data.vertices, key=lambda v: v.co.z)
+    np.testing.assert_allclose(evaluated.matrix_world @ peak.co, (3.012, 0.012, 0.004), atol=1e-6)
+    assert child.parent == parent and parent.location.x == 2
+
+
 def main():
+    masked_panel()
     profiles = {'fold': lambda x, y: max(0, 1 - abs(x) / 2) * max(0, 1 - abs(y) / 4),
                 'dimple': lambda x, y: np.exp(-(x*x + y*y) / 3),
                 'broad': lambda x, y: np.exp(-(x*x + y*y) / 40)}

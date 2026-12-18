@@ -3,12 +3,17 @@ from bpy.props import IntProperty
 from bpy.types import Operator
 
 from . import fit_session, updater
-from .properties import _resolve_vg_name
 from .preview import _efit_preview_update
 from .preview_smoothing import SmoothingOwnershipError
 
 
-_MISSING_GROUP = "Choose a clothing vertex group in 'Groups to Fit' below Exclusive Vertex Group Mode."
+_MISSING_GROUP = "Choose a clothing vertex group in Groups to Fit."
+
+
+def _missing_fit_group(p):
+    return p.fit_mode == "EXCLUSIVE" and not any(
+        entry.group_name and p.clothing_obj.vertex_groups.get(entry.group_name) is not None for entry in p.exclusive_groups
+    )
 
 
 class EFIT_OT_fit(Operator):
@@ -20,14 +25,13 @@ class EFIT_OT_fit(Operator):
     @classmethod
     def poll(cls, context):
         p = context.scene.efit_props
-        if p.clothing_obj is None or p.body_obj is None or p.clothing_obj == p.body_obj or fit_session.has_live_preview():
+        if not p.clothing_obj or p.clothing_obj.type != "MESH" or not p.body_obj or p.body_obj.type != "MESH":
             return False
-        if p.fit_mode == "EXCLUSIVE":
-            cloth = p.clothing_obj
-            has_valid = any(_resolve_vg_name(eg.group_name) and cloth.vertex_groups.get(_resolve_vg_name(eg.group_name)) for eg in p.exclusive_groups)
-            if not has_valid:
-                cls.poll_message_set(_MISSING_GROUP)
-                return False
+        if p.clothing_obj == p.body_obj or fit_session.has_live_preview():
+            return False
+        if _missing_fit_group(p):
+            cls.poll_message_set(_MISSING_GROUP)
+            return False
         return True
 
     def execute(self, context):
@@ -60,18 +64,15 @@ class EFIT_OT_fit(Operator):
             self.report({"ERROR"}, f"Clothing has unapplied modifiers: {names}. Save a copy and review them first.")
             return {"CANCELLED"}
 
-        if p.fit_mode == "EXCLUSIVE":
-            valid_groups = [eg for eg in p.exclusive_groups if _resolve_vg_name(eg.group_name) and cloth.vertex_groups.get(_resolve_vg_name(eg.group_name))]
-            if not valid_groups:
-                self.report({"ERROR"}, _MISSING_GROUP)
-                return {"CANCELLED"}
+        if _missing_fit_group(p):
+            self.report({"ERROR"}, _MISSING_GROUP)
+            return {"CANCELLED"}
 
         try:
             preparation = fit_session.start(context, cloth, body, p)
         except Exception as exc:
             self.report({"ERROR"}, f"Could not prepare fit: {exc}")
             return {"CANCELLED"}
-        p.show_advanced = True
         p.show_fit_settings = True
         for warning in preparation.warnings:
             self.report({"WARNING"}, warning)
@@ -192,25 +193,28 @@ class EFIT_OT_clear_blockers(Operator):
             return {"CANCELLED"}
         if not self.poll(context):
             return {"CANCELLED"}
+        if cloth == context.scene.efit_props.body_obj or cloth.name not in context.view_layer.objects:
+            self.report({"WARNING"}, "Choose clothing in this view layer that is different from the body.")
+            return {"CANCELLED"}
         try:
             fit_session.require_private_clothing(cloth)
         except fit_session.PreviewBakeError as exc:
             self.report({"WARNING"}, str(exc))
             return {"CANCELLED"}
 
-        if context.active_object and context.active_object.mode != "OBJECT":
-            bpy.ops.object.mode_set(mode="OBJECT")
+        if cloth.mode != "OBJECT":
+            if context.active_object == cloth:
+                bpy.ops.object.mode_set(mode="OBJECT")
+            if cloth.mode != "OBJECT":
+                self.report({"WARNING"}, "Switch the clothing to Object Mode before clearing blockers.")
+                return {"CANCELLED"}
 
         removed = []
         has_sk, blocker_mods = fit_session.fit_blockers(cloth)
 
-        # Remove all shape keys via the operator (handles Basis key correctly).
         if has_sk:
             count = len(cloth.data.shape_keys.key_blocks)
-            bpy.ops.object.select_all(action="DESELECT")
-            cloth.select_set(True)
-            context.view_layer.objects.active = cloth
-            bpy.ops.object.shape_key_remove(all=True)
+            cloth.shape_key_clear()
             removed.append(f"{count} shape keys")
 
         for modifier in blocker_mods:
@@ -473,12 +477,19 @@ class EFIT_OT_install_restart(Operator):
 
     @classmethod
     def poll(cls, context):
-        return updater.can_install()
+        return not fit_session.has_live_preview() and updater.can_install()
 
     def execute(self, context):
         p = context.scene.efit_props
         if p.update_save_file and bpy.data.filepath and bpy.data.is_dirty:
-            bpy.ops.wm.save_mainfile()
+            try:
+                saved = bpy.ops.wm.save_mainfile()
+            except RuntimeError as exc:
+                self.report({"WARNING"}, f"Blender did not save the file. Restart canceled. {exc}")
+                return {"CANCELLED"}
+            if saved != {"FINISHED"}:
+                self.report({"WARNING"}, "Blender did not save the file. Restart canceled.")
+                return {"CANCELLED"}
         reopen = bpy.data.filepath if (bpy.data.filepath and p.update_reopen_file) else ""
         updater.install_and_restart(reopen_filepath=reopen)
         return {"FINISHED"}

@@ -183,8 +183,7 @@ def main():
         run()
         print(f"{name}: {counts[name]} generated cases", flush=True)
 
-    # The smallest positive ramp here is wider than the 0.0001 safety floor.
-    check(falloff, st.integers(0, 64), st.integers(0, 64), st.lists(st.integers(0, 128), min_size=1, max_size=20), st.sampled_from([1 / 1024, 1, 1024]))
+    check(falloff, st.integers(0, 64), st.integers(0, 64), st.lists(st.integers(0, 128), min_size=1, max_size=20), st.sampled_from([2**-16, 1 / 1024, 1, 1024]))
     check(smoothing, st.permutations(range(6)), st.lists(POINT, min_size=5, max_size=5), st.integers(1, 8), st.integers(0, 16))
     check(neighbors, st.lists(POINT, min_size=1, max_size=80), POINT, st.integers(1, 64), SCALE, args=(backend.follow,))
     fallback = runpy.run_path(str(Path(__file__).resolve().parents[1] / "elastic_fit" / "clearance.py"))["_close_pairs"]

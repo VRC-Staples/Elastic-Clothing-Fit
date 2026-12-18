@@ -220,6 +220,14 @@ class EFitProperties(PropertyGroup):
         default=False,
     )
 
+    show_mesh_cleanup: BoolProperty(name="Normals and Transforms")
+    show_avatar_repair: BoolProperty(name="Fix or Translate Avatar")
+    show_pose_tools: BoolProperty(name="Pose and Shape Keys")
+    show_bone_tools: BoolProperty(name="Bones and Weights")
+    show_face_tools: BoolProperty(name="Eye Tracking and Lip Sync")
+    show_material_tools: BoolProperty(name="Materials and Textures")
+    show_constraint_groups: BoolProperty(name="Seams, Rigid Parts and Gaps")
+
     armature_display_type: EnumProperty(
         name="Display As",
         description="How the selected armature is drawn in the viewport",
@@ -258,7 +266,7 @@ class EFitProperties(PropertyGroup):
     )
     merge_align_first: BoolProperty(
         name="Align Before Merge",
-        description="Scale and reposition the source armature to match the target before merging",
+        description="Move To Merge to align a shared root bone with Base. This does not change the scale",
         default=False,
     )
 
@@ -360,7 +368,7 @@ class EFitProperties(PropertyGroup):
 
     fit_amount: FloatProperty(
         name="Fit Amount",
-        description="How tightly the clothing hugs the body. Lower values keep it loose, higher values pull it flush.",
+        description="Scale the movement toward the body. At zero, smoothing, group offsets and gap corrections can still move the fabric. Cancel restores the starting shape",
         default=0.67,
         min=0.0,
         max=1.0,
@@ -370,7 +378,7 @@ class EFitProperties(PropertyGroup):
 
     offset: FloatProperty(
         name="Offset",
-        description="Gap between the fitted clothing and the body surface",
+        description="Set the wrap distance before smoothing. For a minimum distance after smoothing, choose Constrained before Fit",
         default=0.005,
         min=0.0,
         max=0.5,

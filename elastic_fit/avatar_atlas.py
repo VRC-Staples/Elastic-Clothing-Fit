@@ -11,7 +11,7 @@ from bpy.props import BoolVectorProperty, IntProperty, StringProperty
 import numpy as np
 
 from . import fit_session
-from .avatar_materials import face_slots, remap_slots
+from .avatar_materials import _require_editable, face_slots, remap_slots
 
 
 _MIB = 1024 ** 2
@@ -100,10 +100,14 @@ def _shader(material, mesh):
 
     color, alpha = shader.inputs['Base Color'], shader.inputs['Alpha']
     texture = _source(color, 'Color') if color.is_linked else None
-    uv = next((layer for layer in mesh.uv_layers if layer.active_render), None)
     if alpha.is_linked and _source(alpha, 'Alpha') != texture:
         raise ValueError("Connect Alpha from the same image as Base Color.")
-    if texture:
+    if not texture:
+        # Solid colors have no source UVs. Keep the shape of UV0, even if
+        # another (possibly empty) map is active for rendering.
+        uv = mesh.uv_layers[0] if mesh.uv_layers else None
+    else:
+        uv = next((layer for layer in mesh.uv_layers if layer.active_render), None)
         if texture.type != 'TEX_IMAGE' or texture.projection != 'FLAT' or texture.interpolation not in {'Linear', 'Closest'}:
             raise ValueError("Use a flat Image Texture with Linear or Closest filtering, directly connected to Base Color.")
         if texture.outputs['Alpha'].is_linked != alpha.is_linked:
@@ -326,12 +330,12 @@ def _material(tile, image, explicit_uv, rollback):
 
 def _create(obj, names, checks, padding, limit):
     mesh = obj.data
-    if any(data.library or data.override_library for data in (obj, mesh)) or mesh.users > 1 or len(obj.users_scene) > 1:
-        raise ValueError("Make the object and mesh local and single-user before changing UVs.")
+    _require_editable((obj,))
     if any(slot.link != 'DATA' for slot in obj.material_slots):
         raise ValueError("Link material slots to the mesh data before creating an atlas.")
     for mod in obj.modifiers:
-        if mod.type in {'UV_WARP', 'UV_PROJECT', 'NODES', 'DATA_TRANSFER', 'SOLIDIFY', 'MIRROR', 'ARRAY', 'BEVEL', 'BOOLEAN'}:
+        if (mod.type in {'UV_WARP', 'UV_PROJECT', 'NODES', 'DATA_TRANSFER', 'SOLIDIFY', 'MIRROR', 'ARRAY', 'BEVEL', 'BOOLEAN'}
+                or getattr(mod, 'material_offset', 0)):
             raise ValueError(f"Apply or remove {mod.name!r} first. It can change UVs or material assignments.")
     faces = face_slots(mesh)
     chosen = _choose(_used(mesh, faces), names, checks)
@@ -448,6 +452,5 @@ CLASSES = (EFIT_OT_create_atlas,)
 
 
 def draw(layout):
-    box = layout.box()
-    box.label(text="Texture Atlas", icon='IMAGE_DATA')
-    box.operator(EFIT_OT_create_atlas.bl_idname)
+    layout.label(text="Atlas uses the active mesh.", icon="IMAGE_DATA")
+    layout.operator(EFIT_OT_create_atlas.bl_idname)

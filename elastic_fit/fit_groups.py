@@ -33,7 +33,7 @@ def group_indices(cloth, name):
 def selected_groups(cloth, entries):
     """Resolve optional offset and falloff rows in control order, skipping missing groups."""
     for entry in entries:
-        name = (entry.group_name or "").strip()
+        name = entry.group_name
         group = cloth.vertex_groups.get(name) if name else None
         if group is not None:
             yield (name, group.index), entry

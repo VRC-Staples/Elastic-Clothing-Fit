@@ -25,6 +25,7 @@ def _failed_conversion(cloth, applied):
     mesh = cloth.data
     keys = set(bpy.data.shape_keys)
     active = cloth.active_shape_key_index
+    pinned = cloth.show_only_shape_key
     add = avatar_tools._add_key
     discard = saved_fit.discard
 
@@ -49,6 +50,7 @@ def _failed_conversion(cloth, applied):
                 assert result == {'CANCELLED'}
         assert cloth.data == mesh and not mesh.shape_keys
         assert set(bpy.data.shape_keys) == keys and cloth.active_shape_key_index == active
+        assert cloth.show_only_shape_key == pinned
         np.testing.assert_array_equal(coordinates(cloth), applied)
         assert fit_session.can_remove(cloth) and bpy.ops.efit.remove.poll()
 
@@ -67,7 +69,15 @@ def fit_slider():
     assert bpy.ops.efit.fit() == {'FINISHED'}
     assert not bpy.ops.efit.fit_to_shape_key.poll()
     assert not bpy.ops.efit.reduce_avatar.poll()
+    select(cloth, body)
+    assert not bpy.ops.efit.mesh_split.poll() and not bpy.ops.efit.mesh_join.poll()
     assert bpy.ops.efit.preview_apply() == {'FINISHED'}
+    select(cloth, body)
+    assert bpy.ops.efit.mesh_split() == {'CANCELLED'}
+    select(body, cloth)
+    assert bpy.ops.efit.mesh_join() == {'CANCELLED'}
+    select(cloth)
+    cloth.show_only_shape_key = True
     applied = coordinates(cloth)
     assert np.min(applied[:, 2]) >= 0.00199
     _failed_conversion(cloth, applied)
@@ -76,7 +86,9 @@ def fit_slider():
     assert bpy.ops.efit.fit() == {'FINISHED'}
     assert bpy.ops.efit.preview_apply() == {'FINISHED'}
     applied = coordinates(cloth)
+    cloth.show_only_shape_key = True
     assert bpy.ops.efit.fit_to_shape_key(name='Tailored') == {'FINISHED'}
+    assert not cloth.show_only_shape_key
     assert not fit_session.can_remove(cloth)
     key = cloth.data.shape_keys.key_blocks['Tailored']
     assert key.value == 1.0

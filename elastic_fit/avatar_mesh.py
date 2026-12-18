@@ -10,7 +10,7 @@ from mathutils import Matrix
 import numpy as np
 
 from . import fit_session, geometry, saved_fit
-from .avatar_pose import _BEND
+from .avatar_pose import _BEND, _require_unlocked
 
 
 class _AvatarOperation:
@@ -233,9 +233,19 @@ def _require_static(obj):
     animation = obj.animation_data
     if obj.constraints or obj.rigid_body or (animation and (animation.action or animation.drivers or animation.nla_tracks)):
         raise ValueError(f"Remove animation, constraints and physics from '{obj.name}' before applying transforms.")
-    if obj.type == "ARMATURE" and any(bone.constraints or _posed(bone) for bone in obj.pose.bones):
-        raise ValueError(f"Reset the pose and remove bone constraints from '{obj.name}' first.")
+    if obj.type == "ARMATURE":
+        if any(bone.constraints or _posed(bone) for bone in obj.pose.bones):
+            raise ValueError(f"Reset the pose and remove bone constraints from '{obj.name}' first.")
+        if not obj.matrix_world.is_identity:
+            for bone in obj.data.bones:
+                head = obj.matrix_world @ bone.head_local
+                tail = obj.matrix_world @ bone.tail_local
+                if not (tail - head).length > 1e-6:
+                    raise ValueError(f"Applying transforms would shorten '{bone.name}' enough for Blender to discard it.")
     if obj.type == "MESH":
+        if obj.data.shape_keys and not obj.matrix_world.is_identity:
+            for key in obj.data.shape_keys.key_blocks:
+                _require_unlocked(key)
         # A modifier can depend on local distances, the origin or another
         # target's frame. Baking only the base mesh cannot preserve that stack.
         for modifier in obj.modifiers:
@@ -400,6 +410,7 @@ CLASSES = (
 
 
 def draw(layout):
+    layout.label(text="Use Object Mode.", icon="OBJECT_DATA")
     layout.operator("efit.recalculate_normals", text="Recalculate Normals Outward")
     layout.operator("efit.flip_normals")
     layout.operator("efit.apply_transforms")

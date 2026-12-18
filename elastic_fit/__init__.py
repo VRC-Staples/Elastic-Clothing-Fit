@@ -24,9 +24,9 @@
 bl_info = {
     "name": ".Staples. Elastic Clothing Fit",
     "author": ".Staples.",
-    "version": (1, 0, 6),
+    "version": (1, 1, 0),
     "blender": (3, 2, 0),
-    "location": "View3D > Sidebar > .Staples. Elastic Fit",
+    "location": "View3D > Sidebar > .Staples. ECF",
     "description": "Elastic, UV-safe clothing fitting with live preview and per-region offset control",
     "category": "3D View",
 }
@@ -84,6 +84,13 @@ _PANEL_TOGGLES = (
     "show_merge_armatures",
     "show_mesh_split",
     "show_mesh_join",
+    "show_mesh_cleanup",
+    "show_avatar_repair",
+    "show_pose_tools",
+    "show_bone_tools",
+    "show_face_tools",
+    "show_material_tools",
+    "show_constraint_groups",
     "show_advanced",
 )
 
@@ -207,12 +214,16 @@ def register():
     from . import panels as _panels
 
     _panels._refresh_nightly_content()
+    addon = bpy.context.preferences.addons.get(__package__)
+    _panels._cached_developer_mode = bool(addon and addon.preferences.developer_mode)
 
     bpy.app.timers.register(_efit_start_mcp_server, first_interval=0.5)
 
 
 def unregister():
     updater.shutdown()
+    if bpy.app.timers.is_registered(_efit_start_mcp_server):
+        bpy.app.timers.unregister(_efit_start_mcp_server)
     if _efit_session_cleanup_on_load in bpy.app.handlers.load_post:
         bpy.app.handlers.load_post.remove(_efit_session_cleanup_on_load)
     bpy.app.handlers.undo_post.remove(_efit_retire_preview_after_undo)

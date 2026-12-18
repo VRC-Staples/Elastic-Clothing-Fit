@@ -345,6 +345,14 @@ if _programmatic:
     moves = pipeline._proxy_displacements(cloth, pre, post, pre.copy(), [4], [])
     _assert_true(np.allclose(moves, [[0, 0, 3]]), "loose points still sample the nearest face")
 
+    # A loose sample in the same request must not make two coincident seam
+    # vertices borrow the first corner's motion. The loose point is at corner 3.
+    pre[4] = pre[3]
+    post = pre.copy()
+    post[:, 2] = [2, 7, 4, 8, 16]
+    moves = pipeline._proxy_displacements(cloth, pre, post, pre.copy(), [4, 1, 0], [])
+    _assert_true(np.array_equal(moves, [[0, 0, 8], [0, 0, 7], [0, 0, 2]]), "loose fallback preserves aligned seam movements")
+
     # Reordered corners: the center is equidistant from four corners. The right
     # corner coincides with a preserved point and contributes zero, not its height.
     pre = np.array([(-1, 0, 0), (0, -1, 0), (1, 0, 0), (0, 1, 0)], dtype=np.float64)

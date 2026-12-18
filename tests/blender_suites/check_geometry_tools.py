@@ -150,6 +150,79 @@ def check_merge(merge_bones, collision, translation, has_modifier, reflected):
             bpy.data.armatures.remove(data)
 
 
+def check_edit_isolation():
+    # Blender enters multi-object Edit Mode by default. A second selected
+    # mesh must neither be cut nor lose its selection during Split.
+    before = set(bpy.data.objects), set(bpy.data.meshes)
+    try:
+        points = [(x, y, z) for z in (0, 2) for x, y in ((0, 0), (1, 0), (0, 1))]
+        faces = [(0, 1, 2), (3, 4, 5)]
+        target, other = [mesh_object(name, points, faces) for name in ("Target", "Unrelated")]
+        select(target, other)
+        settings = bpy.context.scene.efit_props
+        settings.mesh_split_mode = "LOOSE_PARTS"
+        assert bpy.ops.efit.mesh_split() == {"FINISHED"}
+        assert len(target.data.polygons) == 1 and len(other.data.polygons) == 2
+        assert bpy.context.active_object == target and other.select_get() and bpy.context.mode == "OBJECT"
+
+        shared = other.copy()
+        bpy.context.scene.collection.objects.link(shared)
+        select(target, other)
+        assert bpy.ops.efit.mesh_join() == {"CANCELLED"}
+        assert shared.data == other.data and len(target.data.polygons) == 1 and len(other.data.polygons) == 2
+        select(other)
+        assert bpy.ops.efit.mesh_split() == {"CANCELLED"}
+        assert shared.data == other.data and len(shared.data.polygons) == 2
+    finally:
+        for obj in set(bpy.data.objects) - before[0]:
+            bpy.data.objects.remove(obj, do_unlink=True)
+        for mesh in set(bpy.data.meshes) - before[1]:
+            bpy.data.meshes.remove(mesh)
+
+
+def check_merge_bindings():
+    # Casing is ignored only for matching bones. Blender binds groups by
+    # exact name, and a modifier does not imply an object parent.
+    before = set(bpy.data.objects), set(bpy.data.meshes), set(bpy.data.armatures)
+    try:
+        base = rig("Base", "Root", "Spine", 4)
+        donor = rig("Donor", "root", "spine", 0)
+        outer = mesh_object("Container", [], [])
+        outer.scale = (2, 1, 1)
+        donor.parent = outer
+        child = mesh_object("Panel", [(0, 0, 0)], [])
+        child.parent = donor
+        child.rotation_euler.z = 0.5
+        loose = mesh_object("Loose", [(1, 0, 0)], [])
+        skin = loose.modifiers.new("Skin", "ARMATURE")
+        skin.object = donor
+        loose.vertex_groups.new(name="root").add([0], 1, "REPLACE")
+        conflict = loose.vertex_groups.new(name="Root")
+        settings = bpy.context.scene.efit_props
+        settings.merge_source_armature, settings.merge_target_armature = base, donor
+        settings.merge_bones = settings.merge_align_first = True
+        bpy.context.view_layer.update()
+        original = child.matrix_world.copy()
+        assert bpy.ops.efit.merge_armatures() == {"CANCELLED"}
+        bpy.context.view_layer.update()
+        assert child.parent == donor and child.matrix_world == original and skin.object == donor
+        assert donor.location.x == loose.location.x == 0 and loose.vertex_groups["root"].weight(0) == 1
+        loose.vertex_groups.remove(conflict)
+        assert bpy.ops.efit.merge_armatures() == {"FINISHED"}
+        bpy.context.view_layer.update()
+        original.translation.x += 4
+        np.testing.assert_allclose(child.matrix_world, original, atol=1e-6)
+        assert child.parent == base and loose.parent is None and skin.object == base
+        assert loose.location.x == 4 and loose.vertex_groups["Root"].weight(0) == 1
+        base.pose.bones["Root"].location.x = 0.5
+        posed = loose.evaluated_get(bpy.context.evaluated_depsgraph_get())
+        np.testing.assert_allclose(posed.matrix_world @ posed.data.vertices[0].co, (5.5, 0, 0), atol=1e-6)
+    finally:
+        for collection, old in zip((bpy.data.objects, bpy.data.meshes, bpy.data.armatures), before):
+            for item in set(collection) - old:
+                collection.remove(item, do_unlink=True)
+
+
 def check_surface(scale, reflection):
     # The same world plane, expressed in two frames. A world gap of 1 is
     # exactly 1/scale in clothing space, including reflected body transforms.
@@ -187,6 +260,8 @@ def check_collapsed_proxy(scale):
 
 
 def main():
+    check_edit_isolation()
+    check_merge_bindings()
     split_cases = list(product((0, 1), repeat=3))
     for labels in split_cases:
         check_split_join(labels)

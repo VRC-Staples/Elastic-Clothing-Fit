@@ -1,1 +1,1 @@
-ADDON_VERSION = (1, 0, 6)
+ADDON_VERSION = (1, 1, 0)

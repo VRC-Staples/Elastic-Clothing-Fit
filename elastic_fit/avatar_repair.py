@@ -380,9 +380,15 @@ def _join(context, meshes):
     for obj in meshes:
         skin = obj.modifiers[0]
         uv = next((layer.name for layer in obj.data.uv_layers if layer.active_render), None)
-        current = tuple(getattr(skin, prop) for prop in _SKIN), uv, obj.hide_render, obj.show_only_shape_key
+        pinned = obj.active_shape_key.name if obj.show_only_shape_key and obj.active_shape_key else None
+        current = tuple(getattr(skin, prop) for prop in _SKIN), uv, obj.hide_render, pinned
         if signature is not None and current != signature:
-            raise ValueError('Turn off Join Meshes for different skin settings, render UVs or visibility.')
+            raise ValueError('Turn off Join Meshes for different skin settings, render UVs, pinned expressions or visibility.')
+        # A missing mask is ignored on an individual mesh. If another
+        # part supplies the named group, Join would mask these vertices out.
+        for mask in _masks(obj):
+            if mask not in obj.vertex_groups and any(mask in other.vertex_groups for other in meshes):
+                raise ValueError(f'Fix the missing mask {mask} on {obj.name} or turn off Join Meshes.')
         signature = current
         if (target.matrix_world.inverted() @ obj.matrix_world).determinant() < 0:
             raise ValueError('Apply mirrored transforms or turn off Join Meshes.')
@@ -533,6 +539,6 @@ CLASSES = (EFIT_OT_fix_model, EFIT_OT_translate_avatar)
 
 
 def draw(layout):
-    box = layout.box()
+    layout.label(text="Opens a copy in a new scene.", icon="SCENE_DATA")
     for cls in CLASSES:
-        box.operator(cls.bl_idname)
+        layout.operator(cls.bl_idname)

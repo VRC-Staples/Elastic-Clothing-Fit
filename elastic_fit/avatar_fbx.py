@@ -11,6 +11,7 @@ from bpy.types import Operator
 from bpy_extras.io_utils import ExportHelper, ImportHelper
 import numpy as np
 
+from .avatar_import import _destination, _track_import_data
 from .avatar_mesh import _AvatarOperation
 
 
@@ -44,14 +45,12 @@ def _correct_legacy_timing(action, fps_base):
 
 def _import_fbx(context, importer, path, options, *, legacy=False):
     # Blender's importer links objects itself. A cancelled import can already
-    # have changed selection and linked part of the model. Limit cleanup to
-    # new objects in the destination and the new data those objects owned.
-    collection = context.collection
+    # have changed selection and linked only part of the model. Remove new
+    # objects in the destination and those still waiting to be linked.
+    collection = _destination(context)
     existing = set(bpy.data.objects)
-    stores = {"MESH": bpy.data.meshes, "ARMATURE": bpy.data.armatures, "LIGHT": bpy.data.lights,
-              "CAMERA": bpy.data.cameras, "CURVE": bpy.data.curves}
-    previous = {kind: set(store) for kind, store in stores.items()}
     with ExitStack() as rollback:
+        before = _track_import_data(rollback)
         rollback.callback(setattr, context.view_layer.objects, "active", context.active_object)
         for obj in context.selected_objects:
             rollback.callback(obj.select_set, True)
@@ -62,24 +61,22 @@ def _import_fbx(context, importer, path, options, *, legacy=False):
                 bpy.ops.object.mode_set(mode="OBJECT")
             for obj in context.selected_objects:
                 obj.select_set(False)
-            for obj in set(collection.all_objects) - existing:
-                kind, data = obj.type, obj.data
-                bpy.data.objects.remove(obj, do_unlink=True)
-                if kind in stores and data not in previous[kind] and not data.users:
-                    stores[kind].remove(data)
+            destination = set(collection.all_objects)
+            for obj in set(bpy.data.objects) - existing:
+                if obj in destination or not obj.users:
+                    bpy.data.objects.remove(obj, do_unlink=True)
 
         # The legacy importer sets the scene rate before validating the
         # file, even when the caller requested no animation.
         render = context.scene.render
         rate = render.fps, render.fps_base
-        prior_actions = set(bpy.data.actions) if legacy and options.get("use_anim") else None
         finished = False
         try:
             if "FINISHED" not in importer(**options):
                 raise ValueError(f"Blender could not import {path.name}. Choose a binary FBX file.")
-            if prior_actions is not None and render.fps_base != 1.0:
+            if legacy and options.get("use_anim") and render.fps_base != 1.0:
                 for action in bpy.data.actions:
-                    if action not in prior_actions:
+                    if action not in before["actions"]:
                         _correct_legacy_timing(action, render.fps_base)
             finished = True
         finally:
@@ -113,11 +110,6 @@ class EFIT_OT_import_avatar_fbx(_AvatarOperation, Operator, ImportHelper):
         path = _fbx_path(self.filepath)
         if not path.is_file():
             raise ValueError(f"Choose an existing FBX file: {path}")
-        collection = context.collection
-        if collection is None or collection.library or collection.override_library:
-            raise ValueError("Choose a local collection for the avatar.")
-        if any(collection in scene.collection.children_recursive for scene in bpy.data.scenes if scene != context.scene):
-            raise ValueError("Choose an import collection that belongs only to this scene.")
 
         options = dict(
             filepath=str(path), use_anim=self.preset == "ANIMATED", ignore_leaf_bones=self.ignore_leaf_bones,

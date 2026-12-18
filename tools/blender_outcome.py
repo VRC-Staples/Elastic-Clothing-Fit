@@ -20,15 +20,15 @@ def evaluate_blender_output(output: str, returncode: int | None, *, timed_out: b
     skipped = False
     skip_reason = None
     for line in output.splitlines():
-        has_skip = "[SKIP]" in line
-        if "[PASS]" in line:
+        line = line.strip()
+        if line.startswith("[FAIL]"):
+            failures.append(line)
+        elif line.startswith("[PASS]"):
             passed += 1
-        elif "[FAIL]" in line:
-            failures.append(line.strip())
-        elif has_skip:
+        elif line.startswith("[SKIP]"):
             skipped = True
-        if has_skip and skip_reason is None:
-            skip_reason = line.partition("[SKIP]")[2].strip()
+            if skip_reason is None:
+                skip_reason = line.removeprefix("[SKIP]").strip()
 
     ok = returncode == 0 and not timed_out and passed > 0 and not failures
     return BlenderOutcome(passed, tuple(failures), skipped, skip_reason, ok)

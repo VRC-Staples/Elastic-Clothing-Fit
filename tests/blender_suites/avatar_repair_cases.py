@@ -85,6 +85,8 @@ def _translation():
     source = bpy.context.scene
     rig, face, hair = _avatar()
     face.data.shape_keys.key_blocks[1].vertex_group = '頭'
+    face.shape_key_add(name='ウィンク２右.001', from_mix=False)
+    face.shape_key_add(name='未登録Ａ', from_mix=False)
     rig.pose.bones['頭'].rotation_quaternion = (0.9, 0.1, 0, 0)
     bpy.context.view_layer.update()
     assert bpy.ops.efit.translate_avatar(mapping='{"未登録":"Custom", "巻き":"Curl"}') == {'FINISHED'}
@@ -96,6 +98,8 @@ def _translation():
     np.testing.assert_allclose(copy.pose.bones['Head'].matrix, rig.pose.bones['頭'].matrix, atol=1e-6)
     assert head.vertex_groups['Custom'].weight(3) == 1 and head.vertex_groups['Left leg'].weight(0) == 0.125
     assert head.active_material.name.partition('.')[0] == 'Skin' and head.active_material != face.active_material
+    assert 'Wink Right 2.001' in head.data.shape_keys.key_blocks
+    assert '未登録Ａ' in head.data.shape_keys.key_blocks
     blink = head.data.shape_keys.key_blocks['Blink']
     assert blink.vertex_group == 'Head' and blink.data[3].co.x == 0.5
     other, = [o for o in bpy.context.scene.objects if o.name.partition('.')[0] == 'Hair']
@@ -110,6 +114,8 @@ def _translation():
     assert '頭' in bpy.context.object.data.bones and translated.data.shape_keys.key_blocks['Blink'].vertex_group == '頭'
     assert '巻き' in next(obj.data.shape_keys.key_blocks for obj in bpy.context.scene.objects if obj.type == 'MESH' and obj != translated)
     bpy.context.window.scene = source
+    face.shape_key_remove(face.data.shape_keys.key_blocks['未登録Ａ'])
+    face.shape_key_remove(face.data.shape_keys.key_blocks['ウィンク２右.001'])
     _select(rig)
     return rig, face, hair
 
@@ -131,6 +137,14 @@ def _failure(rig, face, hair, collections):
     assert bpy.ops.efit.fix_model() == {'CANCELLED'}
     assert all(set(collection) == before for collection, before in zip(collections, old))
     hair.data.shape_keys.reference_key.name = 'Basis'
+    for obj in (face, hair):
+        obj.active_shape_key_index = 1
+        obj.show_only_shape_key = True
+    assert bpy.ops.efit.fix_model() == {'CANCELLED'}
+    assert all(set(collection) == before for collection, before in zip(collections, old))
+    for obj in (face, hair):
+        obj.show_only_shape_key = False
+        obj.active_shape_key_index = 0
     hair.vertex_groups.new(name='Left wrist').add([0], 1, 'REPLACE')
     assert bpy.ops.efit.translate_avatar() == {'CANCELLED'}
     assert all(set(collection) == before for collection, before in zip(collections, old))

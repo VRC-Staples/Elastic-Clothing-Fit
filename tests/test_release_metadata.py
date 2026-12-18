@@ -6,8 +6,19 @@ import zipfile
 
 import pytest
 
+from tools.release_metadata import archive_notes
+
 
 VERIFY = Path(__file__).resolve().parents[1] / "tools" / "release_metadata.py"
+
+
+def test_renamed_nightly_cannot_publish_notes_for_another_build_time(tmp_path):
+    archive = tmp_path / "ElasticClothingFit-v9.0.0-nightly-202612071205.zip"
+    with zipfile.ZipFile(archive, "w") as output:
+        output.writestr("elastic_fit/__init__.py", 'bl_info = {"version": (9, 0, 0), "blender": (4, 2, 0)}\n')
+        output.writestr("elastic_fit/_nightly.txt", "202612071200 abc1234")
+    with pytest.raises(ValueError, match="build timestamp"):
+        archive_notes(archive)
 
 
 @pytest.mark.parametrize("damage", ["", "minimum", "digest", "extra-field"])

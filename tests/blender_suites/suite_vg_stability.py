@@ -187,6 +187,24 @@ _assert_equal(_resolve_vg_name(og_stale.group_name), deleted_name, "STEP 7: the 
 p.offset_groups.clear()
 cloth_obj.vertex_groups.remove(surviving_group)
 
+if _programmatic:
+    print("\n=== STEP 8: The selected name includes its leading space ===")
+    cloth_obj.vertex_groups.new(name="Cuff").add([0], 1.0, "REPLACE")
+    spaced = cloth_obj.vertex_groups.new(name=" Cuff")
+    spaced.add([1], 1.0, "REPLACE")
+    entry = p.offset_groups.add()
+    entry.group_name = spaced.name
+    entry.influence = 200
+    p.fit_amount = 0
+    p.offset = 0.02
+    p.smooth_iterations = 0
+    p.proxy_triangles = 10000
+    original = [v.co.copy() for v in cloth_obj.data.vertices]
+    _assert_equal(bpy.ops.efit.fit(), {"FINISHED"}, "Fit accepts a group with a leading space")
+    _assert_equal(cloth_obj.data.vertices[0].co, original[0], "Offset leaves the similarly named group alone")
+    _assert_true(abs((cloth_obj.data.vertices[1].co - original[1]).length - p.offset) < 1e-6, "Offset moves the exact group chosen")
+    bpy.ops.efit.preview_cancel()
+
 print(f"\n{'=' * 50}")
 if _failed == 0:
     print(f"[PASS] VG Stability suite: all checks passed")

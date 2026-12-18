@@ -606,6 +606,31 @@ def check_body_surface_transforms():
     _assert_true(np.array_equal(far_again, original), "same-topology body edits take effect on the next fit")
 
 
+def check_warped_quad():
+    from elastic_fit.pipeline import _build_body_bvh, _measure_body_surface
+
+    # Both triangles have a different normal from that of the polygon.
+    # A point above each centroid should move along that triangle's normal.
+    mesh = bpy.data.meshes.new("ECF_WarpedQuad")
+    mesh.from_pydata([(0, 0, 0), (2, 0, 0), (2, 2, 0.5), (0, 2, 0)], [], [(0, 1, 2, 3)])
+    body = bpy.data.objects.new("ECF_WarpedQuad", mesh)
+    try:
+        tree, sign = _build_body_bvh(body, body)
+        mesh.calc_loop_triangles()
+        for triangle in mesh.loop_triangles:
+            a, b, c = (mesh.vertices[i].co for i in triangle.vertices)
+            expected = (b - a).cross(c - a).normalized()
+            sample = (a + b + c) / 3 + expected * 0.125
+            distance, normal = _measure_body_surface(tree, sample, sign)
+            _assert_true(
+                abs(distance - 0.125) < 1e-6 and (normal - expected).length < 1e-6,
+                f"warped quad: triangle {triangle.index} keeps its own surface gap and offset direction",
+            )
+    finally:
+        bpy.data.objects.remove(body, do_unlink=True)
+        bpy.data.meshes.remove(mesh)
+
+
 def check_closed_body_distance():
     from elastic_fit.pipeline import _build_body_bvh, _measure_body_surface
 
@@ -667,6 +692,7 @@ def check_concave_body_gap():
 if _programmatic:
     with bpy.context.temp_override(window=_win, area=_area):
         check_closed_body_distance()
+        check_warped_quad()
         check_post_shrinkwrap_origin()
         check_body_surface_transforms()
         check_concave_body_gap()

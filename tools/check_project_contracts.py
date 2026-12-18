@@ -2,8 +2,7 @@
 
 import argparse
 from datetime import datetime, timezone
-from functools import cache
-from hashlib import sha256
+from hashlib import file_digest, sha256
 import json
 import math
 import os
@@ -16,6 +15,7 @@ from tempfile import TemporaryDirectory
 from xml.etree import ElementTree
 
 from blender_outcome import evaluate_blender_output
+from blender_runtime import blender_version, host_environment, offline_flags
 from functional_regression import MINIMUM_TOTAL_CHECKS, REQUIRED_SUITES
 from verification_report import Result, write_report
 from verify_run_all_json import DEFAULT_REQUIRED_SUITES, verify_payload
@@ -25,7 +25,7 @@ ROOT = Path(__file__).resolve().parents[1]
 BLENDER_ENTRY = ROOT / "tests" / "blender_suites" / "_offline_entry.py"
 NATIVE = {
     "regions": ("check_regions.py", {"regional_cases": 6, "surface_checks": 9}),
-    "pose": ("check_pose.py", {"pose_diagnostics": 7, "posed_fits": 9, "pose_correctives": 4, "pose_guards": 7}),
+    "pose": ("check_pose.py", {"pose_diagnostics": 7, "posed_fits": 10, "pose_correctives": 5, "pose_guards": 7}),
     "controls": ("check_application.py", {"group_edits": 20, "reset": 6, "blockers": 9, "history": 2}),
     "fit": ("check_fit_contracts.py", {"prepared_fit": 2304, "fit_lifecycle": 625, "saved_rows": 18}),
     "geometry": ("check_geometry_tools.py", {"split_join": 8, "armature_merge": 32, "surface": 6, "collapsed_proxy": 3}),
@@ -38,7 +38,7 @@ NATIVE = {
 }
 HOST = {
     "updater": ("check_update_attempts.py", "PASS: 12,870 schedules of 13 events."),
-    "release": ("_check_release_contracts.py", "PASS: 512 regression reports, 24 archive-note cases, 72 restart handoffs"),
+    "release": ("_check_release_contracts.py", "PASS: 512 regression reports, 24 archive-note cases, 144 restart handoffs"),
 }
 MODELS = {
     "preview-model": "FitLifecycle",
@@ -81,6 +81,8 @@ CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
 def run_process(command: list[str], scratch: Path, logs: Path, name: str, *, env: dict[str, str] | None = None) -> str:
+    if env is None and command[0] == sys.executable:
+        env = host_environment()
     try:
         process = subprocess.run(
             command, cwd=scratch, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300, creationflags=CREATE_NO_WINDOW
@@ -94,12 +96,6 @@ def run_process(command: list[str], scratch: Path, logs: Path, name: str, *, env
     if process.returncode:
         raise RuntimeError(f"{name} exited {process.returncode}:\n{output[-5000:]}")
     return output
-
-
-@cache
-def _legacy_blender(blender):
-    version = subprocess.check_output([str(blender), "--version"], text=True, errors="replace", timeout=30, creationflags=CREATE_NO_WINDOW)
-    return version.startswith("Blender 3.")
 
 
 def run_blender(blender: Path, script: str, scratch: Path, logs: Path, *, native_dir: Path | None = None) -> str:
@@ -116,7 +112,7 @@ def run_blender(blender: Path, script: str, scratch: Path, logs: Path, *, native
         "--background",
         "--factory-startup",
         "--disable-autoexec",
-        *([] if _legacy_blender(blender) else ["--offline-mode"]),
+        *offline_flags(blender),
         "--threads",
         "2",
         "--python-exit-code",
@@ -197,7 +193,7 @@ def run_native(name: str, blender: Path, scratch: Path, logs: Path, native_dir: 
     script, expected = NATIVE[name]
     output = run_blender(blender, script, scratch, logs, native_dir=native_dir if name == "regions" else None)
     counts = _receipt(output, "@@ECF_CONTRACTS@@ ")
-    if counts != expected:
+    if counts != expected or any(type(value) is not int for value in counts.values()):
         raise RuntimeError(f"Unexpected {name} contract counts: {counts!r}")
     return "BOUNDED · " + ", ".join(f"{n:,} {key.replace('_', ' ')}" for key, n in counts.items())
 
@@ -238,12 +234,16 @@ def _measure(name, blender, scratch, logs, row, native_dir):
     output = run_blender(blender, script, scratch, logs, native_dir=native_dir if name == "clearance" else None)
     payload = _receipt(output, marker)
     metrics = payload.get("metrics")
-    if not isinstance(metrics, list) or not payload.get("scope") or payload.get("cases") != cases:
+    if not isinstance(metrics, list) or not isinstance(payload.get("scope"), str) or not payload["scope"].strip():
+        raise ValueError("Missing measurement scope or metrics.")
+    if type(payload.get("cases")) is not int or payload["cases"] != cases:
         raise ValueError("Missing garment measurements.")
     expected = _metric_limits(name)
     for item in metrics:
         key, value, limit = item["name"], item["value"], item["limit"]
-        if key not in expected or not math.isfinite(value) or value < 0:
+        if not isinstance(item.get("unit"), str) or type(limit) is bool:
+            raise ValueError(f"Invalid unit or limit: {item!r}")
+        if key not in expected or type(value) not in (int, float) or not math.isfinite(value) or value < 0:
             raise ValueError(f"Invalid measurement: {item!r}")
         if expected.pop(key) != limit or (limit is not None and value > limit):
             raise ValueError(f"Outside fit limits: {item!r}")
@@ -274,7 +274,9 @@ def run_suites(blender: Path, scratch: Path, logs: Path, row: Result, native_dir
                 details = "\n".join(outcome.failures) or "No passing checks."
                 raise RuntimeError(details)
             passed += outcome.passed
-            skips = [line.strip() for line in output.splitlines() if "[SKIP]" in line]
+            skips = [line.strip() for line in output.splitlines() if line.lstrip().startswith("[SKIP]")]
+            if any(not skip.removeprefix("[SKIP]").strip() for skip in skips):
+                raise RuntimeError("A skipped check has no reason.")
             row.notes.append(f"{suite.name}: {outcome.passed} passed")
             row.skips.extend(f"{suite.name}: {skip}" for skip in skips)
         except (OSError, RuntimeError) as exc:
@@ -286,11 +288,19 @@ def run_suites(blender: Path, scratch: Path, logs: Path, row: Result, native_dir
     return f"FUNCTIONAL · {passed} checks in {len(REQUIRED_SUITES)} offline source suites"
 
 
-def _packaged_report(path, row):
+def _packaged_report(path, row, archive, blender):
     payload = json.loads(path.read_text(encoding="utf-8"))
     errors = verify_payload(payload, expected_suites=len(REQUIRED_SUITES), min_checks=MINIMUM_TOTAL_CHECKS, required_suite_names=DEFAULT_REQUIRED_SUITES)
     if errors:
         raise RuntimeError("\n".join(errors))
+    if archive is None:
+        raise ValueError("Use --archive with --functional-report.")
+    with archive.open("rb") as stream:
+        digest = file_digest(stream, "sha256").hexdigest()
+    if payload.get("archive_sha256") != digest:
+        raise ValueError("The functional report does not identify the selected archive. Rerun tests/run_all.py with --zip.")
+    if blender is None or payload.get("blender_version") != list(blender_version(blender)):
+        raise ValueError("The functional report is not from the selected Blender version.")
     for suite in payload["suites"]:
         row.notes.append(f"{suite['name']}: {suite['passed']} passed")
         if suite["skipped"]:
@@ -302,7 +312,8 @@ def _host_tests(logs, row):
     # Use the application test roster, not local-only agent tooling. The four
     # deployment scripts are Blender entry points excluded by tests/conftest.py.
     xml = logs / "host.xml"
-    run_process([sys.executable, "-B", "-m", "pytest", "-q", "tests", "--ignore-glob=tests/test_agent_cli*.py", f"--junitxml={xml}"], ROOT, logs, "host")
+    run_process([sys.executable, "-B", "-m", "pytest", "-q", "-p", "no:cacheprovider", "tests",
+                 "--ignore-glob=tests/test_agent_cli*.py", f"--junitxml={xml}"], ROOT, logs, "host")
     try:
         cases = ElementTree.parse(xml).findall(".//testcase")
     except ElementTree.ParseError as exc:
@@ -326,9 +337,10 @@ def _installation(args, scratch, logs, row):
         archive = deploy._build_zip(deploy._read_version() + "-local", native_members=members, output_dir=scratch)
     command = [sys.executable, "-B", str(ROOT / "tools/check_installed.py"), "--blender", str(args.blender), "--zip", str(archive.resolve())]
     output = run_process(command, scratch, logs, "installation")
-    row.notes.extend(line.removeprefix("PASS: ") for line in output.splitlines() if line.startswith("PASS: "))
-    if len(row.notes) != 4:
+    receipts = [line.removeprefix("PASS: ") for line in output.splitlines() if line.startswith("PASS: ")]
+    if len(receipts) != 4:
         raise RuntimeError("Missing installation or fallback results.")
+    row.notes.extend(receipts)
     return f"INSTALLED · {archive.name} in disposable Blender profiles"
 
 
@@ -348,7 +360,7 @@ def _check(name, args, scratch, logs, row):
             raise RuntimeError(f"Unexpected {name} result: {output.strip()!r}")
         return f"BOUNDED · {output.strip().removeprefix('PASS: ')}"
     if name == "blender-suites" and args.functional_report:
-        return _packaged_report(args.functional_report, row)
+        return _packaged_report(args.functional_report, row, args.archive, args.blender)
     if args.blender is None:
         raise RuntimeError("Blender not found. Pass --blender with the path to an existing executable.")
     if name in NATIVE:
@@ -368,9 +380,11 @@ def run_checks(args, scratch: Path, logs: Path) -> int:
             print(f"NOT RUN {name}", flush=True)
             continue
         try:
+            if args.blender and (name in NATIVE or name in MEASUREMENTS or name in {"installation", "blender-suites"}):
+                row.notes.append("Blender " + ".".join(map(str, blender_version(args.blender))))
             row.detail = _check(name, args, scratch, logs, row)
             row.status = "Passed"
-        except (OSError, RuntimeError, ValueError, TypeError, KeyError) as exc:
+        except (OSError, RuntimeError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as exc:
             row.status = "Failed"
             row.detail = str(exc)
         print(f"{row.status} {name}: {row.detail}", file=sys.stderr if row.status == "Failed" else sys.stdout, flush=True)

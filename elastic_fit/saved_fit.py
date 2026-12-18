@@ -102,8 +102,11 @@ class PreviewLayout:
         if changed:
             raise ValueError("Clothing topology changed during Preview. Undo back to before Fit.")
 
-    def finish_apply(self, mesh):
+    def finish_apply(self, cloth):
+        # The live Preview has verified the original mesh by identity, even after a rename.
+        mesh = cloth.data
         _remove_rows(mesh, self._key, "CORNER")
+        cloth[_MESH_NAME] = mesh.name
 
 
 def _set_property(owner, key, value):
@@ -118,7 +121,7 @@ def _set_property(owner, key, value):
 def stage_preview(cloth, coordinates, rollback, *, track_uvs=False):
     """Stage a Saved fit and its Preview layout; shed the old markers on success."""
     mesh = cloth.data
-    previous_key = cloth.get(_MESH_KEY) if _matches_mesh(cloth) else None
+    previous_key = cloth.get(_MESH_KEY) if _matches_mesh(cloth, check_name=False) else None
     previous = cloth.get(_ORIGINALS)
     if previous is not None:
         previous = list(previous)
@@ -145,14 +148,14 @@ def _discard_rows(mesh, key):
     _remove_rows(mesh, key, "POINT")
 
 
-def _matches_mesh(cloth):
+def _matches_mesh(cloth, *, check_name=True):
     if cloth is None or cloth.type != "MESH" or cloth.data is None:
         return False
     mesh = cloth.data
     key = cloth.get(_MESH_KEY)
     # Blender duplicates mesh custom properties. The datablock name distinguishes
     # ordinary copies without adding a mesh user that blocks modifier application.
-    return key is not None and mesh.name == cloth.get(_MESH_NAME) and mesh.get(_MESH_KEY) == key
+    return key is not None and mesh.get(_MESH_KEY) == key and (not check_name or mesh.name == cloth.get(_MESH_NAME))
 
 
 def can_restore(cloth):
@@ -161,7 +164,7 @@ def can_restore(cloth):
         return False
     mesh = cloth.data
     original = cloth.get(_ORIGINALS)
-    return original is not None and len(original) == 3 * len(mesh.vertices)
+    return hasattr(original, "__len__") and len(original) == 3 * len(mesh.vertices)
 
 
 def shared_saved_fit_clothing(cloth: bpy.types.Object) -> bpy.types.Object | None:
@@ -183,14 +186,24 @@ def restore_coordinates(cloth):
         raise ValueError("This older Saved fit has no vertex identities. Remove Fit cannot safely restore it.")
     if mesh.is_editmode:
         raise ValueError("Switch the clothing to Object Mode before using Remove Fit.")
+    if cloth.library or cloth.override_library or mesh.library or mesh.override_library:
+        raise ValueError("Make the clothing and its mesh local before using Remove Fit.")
+    if mesh.shape_keys:
+        raise ValueError("The clothing now has shape keys. Restore a copy without those keys before using Remove Fit.")
     if _topology(mesh) != cloth.get(_TOPOLOGY):
         raise ValueError("Clothing topology no longer matches the saved fit.")
     _require_order(mesh, key, "POINT", len(mesh.vertices))
-    return np.asarray(cloth[_ORIGINALS], dtype=np.float64)
+    try:
+        flat = np.asarray(cloth[_ORIGINALS], dtype=np.float64)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("The Saved fit does not contain valid coordinates.") from exc
+    if flat.shape != (3 * len(mesh.vertices),) or not np.isfinite(flat).all():
+        raise ValueError("The Saved fit does not contain valid coordinates.")
+    return flat
 
 
 def discard(cloth):
-    if _matches_mesh(cloth):
+    if _matches_mesh(cloth, check_name=False):
         _discard_rows(cloth.data, cloth.get(_MESH_KEY))
         del cloth.data[_MESH_KEY]
     for key in (_ORIGINALS, _MESH_KEY, _MESH_NAME, _TOPOLOGY):

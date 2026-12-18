@@ -85,9 +85,8 @@ def _corrective(context, cloth, body, margin):
     target = surface.repair(points, faces, margin)
     if np.array_equal(points, target):
         raise ValueError("The clothing already meets the minimum clearance in this pose.")
-    rigged = bool(geometry.active_armatures(cloth))
     # Linking the copy can invalidate the evaluated object's transform.
-    world_linear = cloth.matrix_world.to_3x3()
+    delta = geometry.local_correction(cloth.matrix_world.to_3x3(), points, target)
 
     with ExitStack() as rollback:
         duplicate = geometry.stage_mesh(context, source, rollback, name=f"{source.name} Corrective")
@@ -98,14 +97,7 @@ def _corrective(context, cloth, body, margin):
         key.relative_key = mesh.shape_keys.reference_key
         duplicate.active_shape_key_index = len(mesh.shape_keys.key_blocks) - 1
         key.value = 1.0
-        delta = geometry.local_correction(context, world_linear, points, target, skin=duplicate if rigged else None)
-
-        # A relative key stores Basis + delta, not the current mix + delta.
-        coords = geometry.coordinate_buffer(key.relative_key.data)
-        coords += delta.ravel()
-        key.data.foreach_set("co", coords)
-        mesh.shape_keys.update_tag()
-        mesh.update()
+        geometry.set_corrective(context, duplicate, key, delta)
 
         # Singular skinning and nonlinear deformation can invalidate the inverse.
         # Verify the actual float32 result, including Blender's final tessellation.

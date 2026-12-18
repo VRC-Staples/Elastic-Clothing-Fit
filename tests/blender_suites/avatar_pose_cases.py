@@ -264,6 +264,27 @@ def _unsupported_rigs(cleanup, rig, coat, trim):
     bone.driver_remove("location", 2)
     bone.location.z = 0
 
+    # A driver on the Key ID changes the expression mix when the bone
+    # resets. A key baked from the posed mix would no longer reconstruct it.
+    lift = coat.data.shape_keys.key_blocks["Lift"]
+    driver = lift.driver_add("value").driver
+    driver.type = "AVERAGE"
+    target = driver.variables.new().targets[0]
+    target.id = rig
+    target.data_path = 'pose.bones["Arm"].location[0]'
+    bone.location.x = 0.75
+    reject()
+    lift.driver_remove("value")
+    lift.value = 0.5
+    bone.location.x = 0
+
+    trim.parent = rig
+    trim.parent_type = "BONE"
+    trim.parent_bone = "Arm"
+    reject()
+    trim.parent = None
+    trim.parent_type = "OBJECT"
+
     mask = trim.vertex_groups.new(name="Blend")
     mask.add([0, 1], 0.5, "REPLACE")
     second = trim.modifiers.new("Other rig", "ARMATURE")

@@ -43,7 +43,7 @@ class GitHub:
         elif action == ("release", "view"):
             if self.notes is None:
                 raise failure
-            stdout = json.dumps({"tagName": TAG, "isDraft": False, "body": self.notes})
+            stdout = json.dumps({"tagName": TAG, "isDraft": False, "isPrerelease": self.fail_at == "prerelease", "body": self.notes})
         elif action == ("release", "download"):
             if self.asset is None:
                 raise failure
@@ -72,7 +72,7 @@ class GitHub:
 def archive_with_metadata(tmp_path):
     archive = tmp_path / f"ElasticClothingFit-{TAG}.zip"
     with zipfile.ZipFile(archive, "w") as output:
-        output.writestr("elastic_fit/__init__.py", 'bl_info = {"blender": (4, 2, 0)}\n')
+        output.writestr("elastic_fit/__init__.py", 'bl_info = {"version": (9, 0, 0), "blender": (4, 2, 0)}\n')
     digest = hashlib.sha256(archive.read_bytes()).hexdigest()
     metadata = tmp_path / "metadata.txt"
     metadata.write_text(f"SHA256: {digest}\nBLENDER_MIN=4.2.0\n", encoding="utf-8")
@@ -91,7 +91,38 @@ def test_create_publishes_at_the_new_tag(monkeypatch, archive_with_metadata):
     assert publish(monkeypatch, archive_with_metadata, github, "create") == 0
     archive, metadata = archive_with_metadata
     assert github.tag == HEAD and github.asset == archive.read_bytes()
+    assert f"https://github.com/example/project/blob/{TAG}/PATCH_NOTES.md" in github.notes
     assert metadata.read_text(encoding="utf-8").strip() in github.notes
+
+
+@pytest.mark.parametrize("mode", ["create", "hotfix"])
+def test_publication_uses_verified_bytes_even_if_source_is_rebuilt(monkeypatch, archive_with_metadata, mode):
+    archive, _ = archive_with_metadata
+    expected = archive.read_bytes()
+
+    class RebuildingGitHub(GitHub):
+        def run(self, command, **kwargs):
+            if command[1] == "api":
+                archive.write_bytes(b"new build")
+            return super().run(command, **kwargs)
+
+    github = RebuildingGitHub(tag_exists=mode == "hotfix", published=mode == "hotfix")
+    assert publish(monkeypatch, archive_with_metadata, github, mode) == 0
+    assert github.asset == expected and hashlib.sha256(expected).hexdigest() in github.notes
+
+
+@pytest.mark.parametrize("damage", ["nightly", "wrong-version"])
+def test_matching_digest_cannot_publish_a_mislabeled_stable_build(monkeypatch, archive_with_metadata, damage):
+    archive, notes = archive_with_metadata
+    version = (9, 0, 1) if damage == "wrong-version" else (9, 0, 0)
+    with zipfile.ZipFile(archive, "w") as output:
+        output.writestr("elastic_fit/__init__.py", f'bl_info = {{"version": {version}, "blender": (4, 2, 0)}}\n')
+        if damage == "nightly":
+            output.writestr("elastic_fit/_nightly.txt", "202601010101 abc1234")
+    notes.write_text(f"SHA256: {hashlib.sha256(archive.read_bytes()).hexdigest()}\nBLENDER_MIN=4.2.0\n", encoding="utf-8")
+    github = GitHub()
+    assert publish(monkeypatch, archive_with_metadata, github, "create") == 1
+    assert not github.attempts
 
 
 def test_create_does_not_overwrite_existing_tag(monkeypatch, archive_with_metadata):
@@ -107,7 +138,7 @@ def test_hotfix_requires_an_existing_tag(monkeypatch, archive_with_metadata):
     assert github.tag is None and github.asset == OLD_ASSET and github.notes == OLD_NOTES
 
 
-@pytest.mark.parametrize("error", ["", "upload", "edit", "edit_response", "no-release", "metadata"])
+@pytest.mark.parametrize("error", ["", "upload", "edit", "edit_response", "no-release", "metadata", "prerelease"])
 def test_hotfix_preserves_the_tag_and_only_advertises_uploaded_bytes(monkeypatch, archive_with_metadata, error):
     github = GitHub(tag_exists=True, published=error != "no-release", fail_at=error)
     archive, metadata = archive_with_metadata

@@ -1,65 +1,17 @@
-# Release Checklist
+# Release checklist
 
-Follow this checklist for every stable release before publishing to GitHub.
+## Before merging to main
 
----
+- [ ] Compare the candidate with the last stable tag. Check the version in `elastic_fit/_meta.py`, the Blender add-on listing, README and patch notes. Use a higher version for a new release.
+- [ ] Run the [offline checks](../README.md#run-offline-verification). Review failures, missing results and skips. Keep the report and the exact ZIP tested. Never use a host-only build for distribution.
+- [ ] Check the Windows x64 and Linux x64 libraries, license notices and fallback. Run the installed suites on every Blender version in the [build matrix](workflows/build.yml). Match each receipt to the archive SHA-256 and the Blender version.
+- [ ] In disposable profiles, try a clean install and an upgrade from the last stable release. Check a real garment, detail groups, Apply, Cancel, reopening, Remove Fit, a corrective copy and FBX round-trip. Check Undo and Redo. Inspect the result in motion.
+- [ ] Check offline behavior, cancelled saves, download verification and restart on a test machine. Do not test updates on a working project.
+- [ ] Review the tutorial and promo at normal speed, including the audio and credits. Confirm distribution rights before posting either file.
 
-## Pre-release
+## Publication
 
-- [ ] All tests pass on the current branch (`python tests/run_all.py`)
-- [ ] `elastic_fit/__init__.py` `bl_info["version"]` is updated
-- [ ] `elastic_fit/__init__.py` `bl_info["blender"]` reflects the true minimum Blender version
-  - Re-verify minimum whenever a new bpy API is introduced (see [KNOWLEDGE.md](../.gsd/KNOWLEDGE.md))
-  - Current minimum: **3.2.0** (required by `bpy.context.temp_override`)
-- [ ] `README.md` "Compatible with Blender X.Y+" badge and Requirements section match `bl_info["blender"]`
-- [ ] `PATCH_NOTES.md` has a section for this version
-
-## Build
-
-- [ ] Run `tools/deploy.py --blender <path> build` locally and confirm zip is produced
-- [ ] Note the SHA-256 printed by `deploy.py` — you will need it for the release notes
-
-## GitHub Release
-
-- [ ] Tag the commit on **`dev`** (not `main`): `git tag vX.Y.Z && git push origin vX.Y.Z`
-  - `tools/` and `tests/` must be present on the tagged commit for CI to run
-  - The workflow always fetches `tools/` and `tests/` from `dev` as a safety net,
-    but tagging `dev` directly is the authoritative approach
-- [ ] The `Stable Release` workflow triggers automatically on the tag push
-  - It runs the full test suite, computes SHA-256, and creates a draft release
-  - SHA-256 and `BLENDER_MIN=X.Y.Z` are embedded automatically
-- [ ] Review the draft release notes; add a human-written summary of changes above the auto-generated section
-- [ ] Publish the release
-
-## BLENDER_MIN enforcement (critical)
-
-The `BLENDER_MIN=X.Y.Z` token in the release notes body drives the updater's version-blocking
-logic. The stable release workflow writes it automatically from `bl_info["blender"]`. **Do not
-delete or alter this line in the release notes.**
-
-If publishing a release manually (bypassing the workflow), you must include the token yourself:
-
-```
-BLENDER_MIN=X.Y.Z
-```
-
-Replace `X.Y.Z` with the value from `bl_info["blender"]` in `elastic_fit/__init__.py`.
-Without this token, users on old Blender versions will be offered — and able to download —
-an incompatible update with no warning.
-
-## SHA-256 verification
-
-The updater verifies downloaded zips against `SHA256: <hex>` in the release notes when present.
-The stable release workflow embeds this automatically. For manual releases, include:
-
-```
-SHA256: <hex from deploy.py output>
-```
-
----
-
-## Post-release
-
-- [ ] Confirm the GitHub release is visible and the zip is downloadable
-- [ ] Install the zip in Blender and run a smoke test (fit one mesh to another)
-- [ ] Verify the Update tab in Blender shows the new version and the Download button is active
+- [ ] Obtain release approval **before merging**. A successful push CI run on `main` can trigger [stable publication](workflows/release.yml) automatically. Do not tag `dev` or create a competing release. A nightly is a prerelease from `dev`, not a stable candidate approval.
+- [ ] Match the published tag to the approved commit. Compare the downloaded archive against `SHA256:` and `BLENDER_MIN=` in the release notes. Check both installation menus and the patch notes link.
+- [ ] For a manual hotfix, use the stable workflow on `main` only with explicit approval. The existing tag stays put. Retain the previous asset and notes, check the replacement digest, and document the exact repair commit. Prefer a new patch version when source changes.
+- [ ] If a rolling nightly update stops partway, compare the tag, source commit, notes and asset digests before retrying. Keep the last verified download until a replacement is available.

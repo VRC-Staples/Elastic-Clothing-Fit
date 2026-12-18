@@ -1,6 +1,7 @@
 import contextlib
 import gzip
 import hashlib
+import io
 import json
 import os
 import re
@@ -11,6 +12,7 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import TypedDict
 
 import bpy
@@ -208,15 +210,19 @@ def shutdown():
 
 def get_state() -> _UpdateSnapshot:
     """Return discovery, active transfer, and install information together."""
-    return _owner.snapshot(download_supported=not bpy.app.background)
+    return _owner.snapshot(download_supported=_online())
 
 
 def get_status() -> str:
     return _owner.status()
 
 
+def _online():
+    return not bpy.app.background and getattr(bpy.app, "online_access", True)
+
+
 def can_download() -> bool:
-    return not bpy.app.background and _owner.can_download()
+    return _online() and _owner.can_download()
 
 
 def can_install() -> bool:
@@ -227,20 +233,23 @@ def _get_current_version():
     return _CURRENT_VERSION
 
 
+def _redraw_updates():
+    if _owner.lifetime.is_set():
+        return None
+    # Check for exit before drawing so even a worker that finishes during
+    # this callback gets a final redraw, with its slot available again.
+    running = any(worker and worker.is_alive() for worker in (_owner.check_thread, _owner.download_thread))
+    for window in bpy.context.window_manager.windows:
+        for area in window.screen.areas:
+            if area.type == "VIEW_3D":
+                area.tag_redraw()
+    return 0.2 if running else None
+
+
 def _schedule_redraw():
-    """Schedule 3D View redraws on Blender's main thread."""
-
-    def _do_redraw():
-        for window in bpy.context.window_manager.windows:
-            for area in window.screen.areas:
-                if area.type == "VIEW_3D":
-                    area.tag_redraw()
-        return None  # returning None unregisters the timer
-
-    try:
-        bpy.app.timers.register(_do_redraw, first_interval=0.0)
-    except Exception as exc:
-        print(f"[ECF] redraw schedule failed: {exc}")
+    """Only Blender's main thread may access bpy, including the timer API."""
+    if not bpy.app.timers.is_registered(_redraw_updates):
+        bpy.app.timers.register(_redraw_updates, first_interval=0.0, persistent=True)
 
 
 # Read the installed version once so discovery workers use a fixed baseline.
@@ -272,13 +281,8 @@ _VALID_DOWNLOAD_DOMAINS = (
     "https://github.com/",
     "https://objects.githubusercontent.com/",
     "https://github-releases.githubusercontent.com/",
+    "https://release-assets.githubusercontent.com/",
 )
-
-#   - Literal 'nightly': the static GitHub release tag used by the nightly
-#     channel.  The nightly release is always published under this fixed tag
-#     and fetched via NIGHTLY_URL (/releases/tags/nightly).  Without this
-#     alternative, the download thread rejects it with "Invalid tag format".
-_SAFE_TAG_RE = re.compile(r"^(?:nightly|v?\d+\.\d+\.\d+)")
 
 MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024
 
@@ -308,6 +312,8 @@ def _validate_dev_url(url):
     parsed = urlparse(url)
     if parsed.scheme not in ("http", "https"):
         raise ValueError(f"dev_update_url scheme must be http or https, got: {parsed.scheme!r}")
+    if parsed.username is not None or parsed.query or parsed.fragment:
+        raise ValueError("Use a development URL without credentials, a query, or a fragment.")
     host = parsed.hostname or ""
     if host not in ("localhost", "127.0.0.1") and not host.endswith(".local"):
         raise ValueError(f"dev_update_url host must be localhost/127.0.0.1/*.local, got: {host!r}")
@@ -348,6 +354,10 @@ def check_for_update():
         return
     if not _owner.can_check():
         return
+    if not _online():
+        _owner.fail("Blender is offline. Enable online access to check for updates.")
+        _schedule_redraw()
+        return
 
     try:
         p = bpy.context.scene.efit_props
@@ -386,12 +396,19 @@ def _check_thread(use_nightly=False, dev_url_base="", blender_version=(0, 0, 0),
                 },
             )
             opener = urllib.request.build_opener(_AllowlistRedirectHandler)
-            with contextlib.closing(_urlopen_with_retry(opener, req=req, timeout=10, cancellation=lifetime)) as resp:
+            response = _urlopen_with_retry(opener, req=req, timeout=10, cancellation=lifetime)
+            if response is None:
+                return None  # Retry cancelled by unregister.
+            with contextlib.closing(response) as resp:
                 raw = resp.read(MAX_JSON_BYTES + 1)
+                compressed = resp.headers.get("Content-Encoding", "").lower() == "gzip"
             if len(raw) > MAX_JSON_BYTES:
                 raise ValueError("Response too large")
-            if resp.headers.get("Content-Encoding") == "gzip":
-                raw = gzip.decompress(raw)
+            if compressed:
+                with gzip.GzipFile(fileobj=io.BytesIO(raw)) as payload:
+                    raw = payload.read(MAX_JSON_BYTES + 1)
+                if len(raw) > MAX_JSON_BYTES:
+                    raise ValueError("Response too large")
             return json.loads(raw.decode("utf-8"))
 
         if dev_url_base:
@@ -404,6 +421,8 @@ def _check_thread(use_nightly=False, dev_url_base="", blender_version=(0, 0, 0),
 
         installed_channel = _installed_channel()
         data = _fetch(nightly_url if use_nightly else releases_url)
+        if lifetime.is_set():
+            return
         decision = _interpret_release(
             data,
             use_nightly=use_nightly,
@@ -413,19 +432,15 @@ def _check_thread(use_nightly=False, dev_url_base="", blender_version=(0, 0, 0),
         )
 
         release = decision.release
-        valid_domains = _VALID_DOWNLOAD_DOMAINS + (("http://localhost",) if _is_dev_mode() else ())
-        if any(release.url.startswith(d) for d in valid_domains):
-            installed_ts = _installed_nightly_ts() if decision.nightly_timestamp_to_compare is not None else ""
-            published = _owner.publish_check(lifetime, release, decision.status(installed_ts))
-        else:
-            published = _owner.check_failed(lifetime, "Unexpected download URL domain")
+        local = dev_url_base and re.match(r"http://localhost(?::[0-9]+)?/", release.url)
+        if not release.url.startswith(_VALID_DOWNLOAD_DOMAINS) and not local:
+            raise _ReleaseError("Unexpected download URL domain")
+        installed_ts = _installed_nightly_ts() if decision.nightly_timestamp_to_compare is not None else ""
+        _owner.publish_check(lifetime, release, decision.status(installed_ts))
     except _ReleaseError as exc:
-        published = _owner.check_failed(lifetime, str(exc))
+        _owner.check_failed(lifetime, str(exc))
     except Exception as exc:
-        published = _owner.check_failed(lifetime, str(exc)[:120])
-
-    if published:
-        _schedule_redraw()
+        _owner.check_failed(lifetime, str(exc)[:120])
 
 
 def download_and_prepare():
@@ -437,118 +452,64 @@ def download_and_prepare():
     if not can_download():
         return
     scripts_dir = bpy.utils.user_resource("SCRIPTS")
+    if not scripts_dir:
+        _owner.fail("Blender could not find the user scripts folder.")
+        return
     if _owner.start_download(_download_thread, scripts_dir):
         _schedule_redraw()
 
 
 def _download_thread(scripts_dir, attempt):
-    zip_path = ""
     if attempt.lifetime.is_set():
         return
+    zip_path = None
     try:
         tag = attempt.release.tag
-        url = attempt.release.url
+        expected = attempt.release.expected_sha256
+        if not expected:
+            raise ValueError("Release has no SHA-256 hash \u2014 cannot verify download integrity")
+
         cache_dir = os.path.join(scripts_dir, "efit_update_cache")
         os.makedirs(cache_dir, exist_ok=True)
-        if not _SAFE_TAG_RE.match(tag):
-            if _owner.download_failed(attempt, "Invalid tag format"):
-                _schedule_redraw()
-            return
-        zip_path = os.path.join(cache_dir, f"ElasticClothingFit-{tag}.zip")
-
-        req = urllib.request.Request(
-            url,
-            headers={
-                "User-Agent": "ElasticClothingFit-Updater",
-                "Accept-Encoding": "gzip",
-            },
-        )
-
-        def _open(req):
-            opener = urllib.request.build_opener(_AllowlistRedirectHandler)
-            resp = _urlopen_with_retry(opener, req=req, timeout=60, cancellation=attempt.lifetime)
-            if resp.headers.get("Content-Encoding") == "gzip":
-                return gzip.GzipFile(fileobj=resp)
-            return resp
-
-        resp = _open(req)
-
-        total = int(resp.headers.get("Content-Length", 0) or 0)
-        chunk_size = 65536
-
+        req = urllib.request.Request(attempt.release.url, headers={"User-Agent": "ElasticClothingFit-Updater", "Accept-Encoding": "gzip"})
+        opener = urllib.request.build_opener(_AllowlistRedirectHandler)
+        response = _urlopen_with_retry(opener, req=req, timeout=60, cancellation=attempt.lifetime)
+        if response is None:
+            return  # Retry cancelled by unregister.
         h = hashlib.sha256()
-
         downloaded = 0
-        _last_redraw_pct = 0.0
-        with contextlib.closing(resp), open(zip_path, "wb") as fh:
-            while True:
-                chunk = resp.read(chunk_size)
-                if attempt.lifetime.is_set():
-                    break
-                if not chunk:
-                    break
-                fh.write(chunk)
-                h.update(chunk)
-                downloaded += len(chunk)
-                if downloaded > MAX_DOWNLOAD_BYTES:
-                    fh.close()
-                    try:
-                        os.remove(zip_path)
-                    except OSError:
-                        pass
-                    if _owner.download_failed(attempt, "Download too large"):
-                        _schedule_redraw()
-                    return
-                progress = downloaded / total if total > 0 else 0.0
-                if not _owner.publish_progress(attempt, progress):
-                    break
-                if progress - _last_redraw_pct >= 0.05:
-                    _schedule_redraw()
-                    _last_redraw_pct = progress
+        with contextlib.ExitStack() as stack:
+            stream = stack.enter_context(contextlib.closing(response))
+            if response.headers.get("Content-Encoding", "").lower() == "gzip":
+                stream = stack.enter_context(gzip.GzipFile(fileobj=response))
+                total = 0  # Content-Length describes the compressed stream.
+            else:
+                total = int(response.headers.get("Content-Length", 0) or 0)
+            # Never truncate another attempt's archive, including an older
+            # nightly that shares this tag or a download in another Blender.
+            with NamedTemporaryFile(dir=cache_dir, prefix=f"ElasticClothingFit-{tag}-", suffix=".zip", delete=False) as fh:
+                zip_path = fh.name
+                while chunk := stream.read(65536):
+                    if attempt.lifetime.is_set():
+                        return
+                    downloaded += len(chunk)
+                    if downloaded > MAX_DOWNLOAD_BYTES:
+                        raise ValueError("Download too large")
+                    fh.write(chunk)
+                    h.update(chunk)
+                    if total > 0 and not _owner.publish_progress(attempt, min(downloaded / total, 1.0)):
+                        return
 
-        if attempt.lifetime.is_set():
-            with contextlib.suppress(OSError):
-                os.remove(zip_path)
-            return
-
-        expected = attempt.release.expected_sha256
-        if expected:
-            if h.hexdigest() != expected:
-                try:
-                    os.remove(zip_path)
-                except OSError:
-                    pass
-                if _owner.download_failed(attempt, "SHA-256 mismatch -- download may be corrupt"):
-                    _schedule_redraw()
-                return
-        else:
-            if _owner.download_failed(attempt, "Release has no SHA-256 hash \u2014 cannot verify download integrity"):
-                _schedule_redraw()
-            return
-
-        published = _owner.complete_download(attempt, zip_path)
-        if not published:
-            with contextlib.suppress(OSError):
-                os.remove(zip_path)
-            return
-
-        try:
-            from . import panels as _panels
-
-            _panels._refresh_nightly_content()
-        except Exception:
-            pass
-
+        if h.hexdigest() != expected:
+            raise ValueError("SHA-256 mismatch -- download may be corrupt")
+        if _owner.complete_download(attempt, zip_path):
+            zip_path = None
     except Exception as exc:
-        if zip_path and os.path.exists(zip_path):
-            try:
+        _owner.download_failed(attempt, str(exc)[:120])
+    finally:
+        if zip_path:
+            with contextlib.suppress(OSError):
                 os.remove(zip_path)
-            except OSError:
-                pass
-        published = _owner.download_failed(attempt, str(exc)[:120])
-
-    if published:
-        _schedule_redraw()
 
 
 def _cleanup_install_files(script_path="", sidecar_path=""):
@@ -572,7 +533,11 @@ def install_and_restart(reopen_filepath=""):
         _owner.archive_missing(ready)
         return
 
-    startup_dir = os.path.join(bpy.utils.user_resource("SCRIPTS"), "startup")
+    scripts = bpy.utils.user_resource("SCRIPTS")
+    if not scripts:
+        _owner.fail("Blender could not find the user scripts folder.")
+        return
+    startup_dir = os.path.join(scripts, "startup")
     script_path = os.path.join(startup_dir, "_efit_pending_update.py")
     sidecar_path = os.path.join(startup_dir, "_efit_update_paths.json")
 
@@ -582,18 +547,27 @@ def install_and_restart(reopen_filepath=""):
         "expected_sha256": ready.release.expected_sha256,
         "max_archive_bytes": MAX_DOWNLOAD_BYTES,
     }
-    tmp_sidecar = sidecar_path + ".tmp"
-    tmp_script = script_path + ".tmp"
     try:
         script_src = Path(__file__).with_name("update_handoff.py").read_bytes()
         os.makedirs(startup_dir, exist_ok=True)
-        Path(tmp_script).write_bytes(script_src)
-        Path(tmp_sidecar).write_text(json.dumps(sidecar_data), encoding="utf-8")
-        os.replace(tmp_sidecar, sidecar_path)
+        # Claim the handoff before writing. Another Blender may already be
+        # restarting from this same profile.
+        if os.path.lexists(script_path):
+            raise FileExistsError("Another update is already waiting for a restart.")
+        sidecar = open(sidecar_path, "x", encoding="utf-8")
+    except OSError as exc:
+        _owner.fail(f"Could not prepare update restart: {exc}")
+        return
+    tmp_script = ""
+    try:
+        with sidecar:
+            json.dump(sidecar_data, sidecar)
+        with NamedTemporaryFile(dir=startup_dir, delete=False) as script:
+            tmp_script = script.name
+            script.write(script_src)
         os.replace(tmp_script, script_path)
     except OSError as exc:
-        _cleanup_install_files(tmp_script, tmp_sidecar)
-        _cleanup_install_files(script_path, sidecar_path)
+        _cleanup_install_files(tmp_script, sidecar_path)
         _owner.fail(f"Could not prepare update restart: {exc}")
         return
 

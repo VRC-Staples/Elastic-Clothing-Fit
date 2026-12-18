@@ -12,6 +12,7 @@ from bpy.props import IntProperty, StringProperty
 from bpy.types import Operator
 from mathutils import Vector
 
+from .avatar_mesh import _posed
 from .avatar_pose import _AvatarOperation, _require_mesh, _restore_selection, _rig
 from .avatar_reduce import _names as _parse_names
 
@@ -59,7 +60,7 @@ def _require_static(rig):
         raise ValueError("Remove armature animation and drivers first.")
     if any(bone.length <= 1e-6 for bone in rig.data.bones):
         raise ValueError("Lengthen very short bones before entering Edit Mode.")
-    if any(not bone.matrix_basis.is_identity for bone in rig.pose.bones):
+    if any(_posed(bone) for bone in rig.pose.bones):
         raise ValueError("Reset the pose before editing the bone hierarchy.")
 
 
@@ -78,9 +79,14 @@ def _edit(context, rig):
         context.view_layer.objects.active = rig
         if bpy.ops.object.mode_set(mode="EDIT") != {"FINISHED"}:
             raise ValueError(f"Cannot edit '{rig.name}'.")
+        mirror = rig.data.use_mirror_x
         try:
+            if mirror:
+                rig.data.use_mirror_x = False
             yield rig.data.edit_bones
         finally:
+            if mirror:
+                rig.data.use_mirror_x = True
             bpy.ops.object.mode_set(mode="OBJECT")
     finally:
         _restore_selection(context, active, selected)
@@ -125,16 +131,17 @@ def _targets(owner, rig):
 
 def _references(rig):
     # A driver can belong to a material, a shape key or another object, not just the rig.
-    for owner in bpy.data.user_map(subset={rig})[rig]:
+    users = bpy.data.user_map(subset={rig, rig.data})
+    for owner in users[rig] | users[rig.data]:
         animation = getattr(owner, "animation_data", None)
         if animation:
             for curve in animation.drivers:
                 for variable in curve.driver.variables:
                     for target in variable.targets:
-                        if target.id == rig:
+                        if target.id in (rig, rig.data):
                             if target.bone_target:
                                 yield target.bone_target
-                            elif "pose.bones[" in target.data_path:
+                            elif "bones[" in target.data_path:
                                 raise ValueError(f"Remove the bone driver on '{owner.name}' first.")
         if not isinstance(owner, bpy.types.Object):
             continue
@@ -503,8 +510,7 @@ CLASSES = (
 )
 
 
-def draw(layout):
-    box = layout.box()
-    box.label(text="Bones and weights", icon="BONE_DATA")
+def draw(box):
+    box.label(text="Select a rig or bound mesh.", icon="BONE_DATA")
     for operation in CLASSES:
         box.operator(operation.bl_idname)

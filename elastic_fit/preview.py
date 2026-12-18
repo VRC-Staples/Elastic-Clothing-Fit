@@ -8,9 +8,9 @@ from . import fit_session
 _last_tick_timings: "dict | None" = None
 
 
-def _efit_preview_update(context, *, smoothing_only=False):
+def _efit_preview_update(context, *, scene=None, smoothing_only=False):
     global _last_tick_timings
-    live = fit_session.current(context)
+    live = fit_session.for_update(context, scene if scene is not None else context.scene, smoothing_only=smoothing_only)
     if live is None:
         return
     from . import panels
@@ -42,8 +42,8 @@ def _efit_preview_update(context, *, smoothing_only=False):
 
 
 def _on_preview_prop_update(self, context):
-    _efit_preview_update(context)
+    _efit_preview_update(context, scene=self.id_data)
 
 
 def _on_smooth_mod_update(self, context):
-    _efit_preview_update(context, smoothing_only=True)
+    _efit_preview_update(context, scene=self.id_data, smoothing_only=True)

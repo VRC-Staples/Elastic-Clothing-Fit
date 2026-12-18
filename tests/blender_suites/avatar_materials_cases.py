@@ -68,6 +68,13 @@ def _repair(original):
         assert obj.active_material == original and obj.data.polygons[0].normal.z > 0.99
         assert not any(face.use_smooth for face in obj.data.polygons)
     _select(selected)
+    other_scene = bpy.data.scenes.new("Linked avatar")
+    try:
+        other_scene.collection.objects.link(selected)
+        _reject(bpy.ops.efit.repair_materials, "separate copy")
+        assert selected.active_material == original and not any(face.use_smooth for face in selected.data.polygons)
+    finally:
+        bpy.data.scenes.remove(other_scene)
     assert bpy.ops.efit.repair_materials(recalculate_normals=True) == {"FINISHED"}
     for loop in selected.data.loops:
         assert uv.data[loop.index].uv.x == loop.vertex_index

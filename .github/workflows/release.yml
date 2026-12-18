@@ -161,7 +161,7 @@ jobs:
     permissions:
       contents: write
     concurrency:
-      group: stable-release-${{ needs.setup.outputs.version }}
+      group: stable-release
       cancel-in-progress: false
     env:
       GH_REPO: ${{ github.repository }}
@@ -187,5 +187,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          if [[ "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" != "$HEAD_SHA" ]]; then
+            echo "::error::main changed during verification. Refusing to publish an older build."
+            exit 1
+          fi
           python3 tools/stable_release.py "$PUBLISH_MODE" "$TAG" \
             "dist/$ZIP" dist/archive-metadata.txt --head "$HEAD_SHA"

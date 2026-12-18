@@ -79,6 +79,7 @@ def _sample_atlas(obj):
     uv.data.foreach_set('uv', original.ravel())
     source = np.tile(quad, (5, 1))
     source[12:16] += (5.25, -1)
+    source[16:] = 0  # The unused render map must not collapse the gray quad on UV0.
     detail.data.foreach_set('uv', source.ravel())
     mesh.update()
 
@@ -95,6 +96,14 @@ def _sample_atlas(obj):
     assert set(bpy.data.materials) == materials and set(bpy.data.images) == images
 
     names = f'"{a.name}", {b.name}, {flat.name}'
+    wire = obj.modifiers.new('Alternate wire material', 'WIREFRAME')
+    try:
+        wire.material_offset = 1
+        _reject(wire.name, materials=names, padding=2)
+        assert mesh.materials[:] == [a, keep, b, flat]
+        np.testing.assert_array_equal([corner.uv[:] for corner in uv.data], original)
+    finally:
+        obj.modifiers.remove(wire)
     remap = avatar_atlas.remap_slots
 
     def fail_after_remap(*args):
@@ -145,6 +154,7 @@ def _sample_atlas(obj):
     np.testing.assert_allclose(rgba[y:y+3, x:x+2], blue.reshape(3, 2, 4), atol=1/255)
     np.testing.assert_allclose(rgba[y-2, x-2], blue[0], atol=1/255)
     np.testing.assert_allclose(rgba[y+4, x+3], blue[-1], atol=1/255)
+    np.testing.assert_allclose(coords[16:] - coords[16], quad, atol=1e-5)
     x, y = coords[16].astype(int)
     np.testing.assert_allclose(rgba[y, x], (0.461, 0.461, 0.461, 1), atol=1/255)
 

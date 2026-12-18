@@ -141,7 +141,7 @@ p.show_displacement_smoothing = True
 for expanded in (False, True):
     p.show_advanced = expanded
     layout = Mock()
-    panels._full_tab(layout, p, in_preview=False)
+    panels._full_tab(layout, p, bpy.context, None)
     shows_passes = any(call[0].endswith(".prop") and call.args == (p, "disp_smooth_passes") for call in layout.mock_calls)
     _assert_equal(shows_passes, expanded, f"Advanced expanded={expanded}: shows displacement smoothing controls")
 
@@ -168,10 +168,9 @@ def _check_mesh_picker_guidance():
         ):
             p.body_obj, p.clothing_obj = body_obj, clothing_obj
             layout = Mock()
-            panels._draw_mesh_pickers(layout, p, in_preview=False)
-            info = _labels(layout, icon="INFO")
-            has_guidance = any("body" in text.lower() and "clothing" in text.lower() for text in info)
-            _assert_equal(has_guidance, missing != "none", f"mesh picker guidance with missing inputs: {missing}")
+            panels._draw_mesh_pickers(layout, p)
+            info = " ".join(_labels(layout, icon="INFO")).lower()
+            _assert_equal(("body" in info, "clothing" in info), (body_obj is None, clothing_obj is None), f"mesh picker identifies missing inputs: {missing}")
     finally:
         p.body_obj, p.clothing_obj = original
         bpy.data.objects.remove(body)
@@ -180,6 +179,36 @@ def _check_mesh_picker_guidance():
 
 
 _check_mesh_picker_guidance()
+
+
+def _check_preview_exits():
+    # Starting Fit via search must not strand the user on a disabled Tools or Update tab.
+    sys.path.insert(0, str(Path(__file__).parent))
+    from _programmatic_geometry import make_icosphere
+    body = make_icosphere("Preview body", subdivisions=1)
+    clothing = make_icosphere("Preview clothing", radius=1.25, subdivisions=1)
+    p.body_obj, p.clothing_obj = body, clothing
+    p.proxy_triangles = 10000
+    p.smooth_iterations = 0
+    bpy.context.view_layer.update()
+    try:
+        for tab in ("TOOLS", "UPDATE"):
+            p.ui_tab = tab
+            _assert_equal(bpy.ops.efit.fit(), {"FINISHED"}, f"start a fit from {tab}")
+            panel = Mock()
+            panels.SVRC_PT_elastic_fit.draw(panel, bpy.context)
+            actions = {call.args[0] for call in panel.layout.mock_calls if call[0].endswith("operator")}
+            _assert_true({"efit.preview_apply", "efit.preview_cancel"} <= actions, f"both Preview exits are visible from {tab}")
+            _assert_equal(bpy.ops.efit.preview_cancel(), {"FINISHED"}, f"leave Preview from {tab}")
+    finally:
+        p.body_obj = p.clothing_obj = None
+        for obj in (body, clothing):
+            mesh = obj.data
+            bpy.data.objects.remove(obj, do_unlink=True)
+            bpy.data.meshes.remove(mesh)
+
+
+_check_preview_exits()
 
 print("\n=== STEP 7: Update tab shows progress through rediscovery ===")
 
@@ -212,6 +241,29 @@ def _check_update_save_guidance():
 
 
 _check_update_save_guidance()
+
+
+def _check_failed_save():
+    from elastic_fit import operators
+
+    # Keep both the save and restart boundaries off the actual Blender session.
+    with (
+        patch.object(operators, "bpy") as app,
+        patch.object(panels.updater, "can_install", return_value=True),
+        patch.object(panels.updater, "install_and_restart") as restart,
+    ):
+        app.data.filepath = "Working copy.blend"
+        app.data.is_dirty = True
+        app.ops.wm.save_mainfile.side_effect = [{"CANCELLED"}, RuntimeError("Write failed"), {"FINISHED"}]
+        p.update_save_file = p.update_reopen_file = True
+        for reason in ("canceled", "failed"):
+            _assert_equal(bpy.ops.efit.install_restart(), {"CANCELLED"}, f"A {reason} save cancels Restart and Install")
+            _assert_true(not restart.called, f"A {reason} save leaves Blender open")
+        _assert_equal(bpy.ops.efit.install_restart(), {"FINISHED"}, "Restart can retry after saving succeeds")
+        _assert_equal(restart.call_args.kwargs["reopen_filepath"], app.data.filepath, "Restart reopens the saved file")
+
+
+_check_failed_save()
 
 print("\n=== ALL UX TAB TESTS COMPLETE ===")
 

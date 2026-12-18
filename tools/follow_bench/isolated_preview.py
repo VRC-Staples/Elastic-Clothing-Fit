@@ -36,6 +36,7 @@ def _launch(command, work, env):
 
 
 def run_backend(blender, name, artifact, inputs):
+    from blender_runtime import offline_flags
     from build_native import native
 
     with TemporaryDirectory(prefix="ecf-preview-") as folder:
@@ -65,7 +66,7 @@ def run_backend(blender, name, artifact, inputs):
             "--background",
             "--factory-startup",
             "--disable-autoexec",
-            *([] if inputs.get("legacy") else ["--offline-mode"]),
+            *offline_flags(blender),
             "--python-exit-code",
             "1",
             "--python",

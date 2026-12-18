@@ -1,10 +1,16 @@
 # Patch Notes
 
-## Unreleased
+## v1.1.0 (release candidate)
 
-These changes are available in the [rolling nightly build](https://github.com/VRC-Staples/Elastic-Clothing-Fit/releases/tag/nightly), not in stable v1.0.6. See the [development walkthrough](https://github.com/VRC-Staples/Elastic-Clothing-Fit/wiki) for examples.
+Changes since v1.0.6. See the [walkthrough](https://github.com/VRC-Staples/Elastic-Clothing-Fit/wiki) for examples.
 
 **Platform change:** The next release supports Windows x64 and Linux x64 only. If you use macOS, keep a copy of your working version. The new package does not include Mac binaries or wheels.
+
+### Blender sidebar
+
+- Fit identifies missing meshes and explains when a shared mesh, shape keys or modifiers prevent a preview.
+- Preview keeps Apply and Cancel above the live controls, even when you start Fit from search or a script. Advanced Settings stays closed unless you open it.
+- Tools groups mesh and rig tasks by purpose and shows the active object. Update shows download progress and warns about unsaved work.
 
 ### Avatar tools
 
@@ -37,6 +43,11 @@ These changes are available in the [rolling nightly build](https://github.com/VR
 - Tune Per Group now updates Preview immediately. After editing group weights in Edit Mode, return to Object Mode and adjust a fit slider. Preview reads the new offset and falloff weights. Start a new fit to change which vertices belong to a seam, rigid detail, Preserve Group or Exclusive selection.
 - If a live adjustment fails, Apply stays blocked until Preview updates successfully. You can still cancel the fit if the original mesh and smoothing modifiers are intact.
 
+- Renaming the original clothing mesh no longer blocks recovery. ECF refuses to overwrite another scene’s active fit or silently bake a changed smoothing stack.
+- Small falloff ranges now use the distances you entered. Pose checks handle inverted masks and smoothing more consistently.
+- Split and rig tools protect unrelated objects and weight bindings. Pose and eye tools stop when an active test or pinned expression would interfere.
+- Material edits protect users of shared materials in other scenes. Failed FBX imports clean up partial results.
+
 ### Performance and compatibility
 
 - Initial Fit and live Preview share the same calculation. Each Preview reuses its own Preserve-follow neighbor lookup until the effective neighbor count or backend changes. Frozen vertices stay fixed, and per-group offset changes do not feed Preserve-follow.
@@ -51,10 +62,13 @@ These changes are available in the [rolling nightly build](https://github.com/VR
 - Nightly verification uses the ZIP built for that run. Publishing checks the ZIP against its metadata and includes the SHA-256 checksum and minimum Blender version in the release notes.
 - Stable publishing runs separately from the build. The automatic path requires successful CI from a push to `main`. New releases use the full source commit ID. A manual hotfix keeps the existing tag and backs up the replaced asset. Publishing jobs for the same version do not cancel one another mid-update.
 
+- Canceling a requested save stops the restart. If Blender cannot save preferences during installation, the verified download remains available for recovery.
+- Publishing checks that the tested commit is still current. Nightly uploads the replacement before retiring the previous ZIP.
+
 ### Testing and maintenance
 
 - The offline runner checks 12 bounded TLA+ models and 31 Lean theorems. These cover specific states and mathematical rules, not every Blender scene. See the [verification groups](.agents/skills/elastic-clothing-fit/COVERAGE.md).
-- [The nightly run](https://github.com/VRC-Staples/Elastic-Clothing-Fit/actions/runs/50222218041) passed on Blender 3.6.23, 4.2.19, 5.1.0 and 5.2.5. See [fitting and avatar tools](https://github.com/VRC-Staples/Elastic-Clothing-Fit/commit/dac856db8207dd3189cc721b1b9123515e2cdbb6) and [legacy Blender fixes](https://github.com/VRC-Staples/Elastic-Clothing-Fit/commit/f389c49feca022f052732518d4eac12b12cb0281).
+- The verification runner chooses Blender independently of host Python. CI pairs Python 3.11 through 3.14 with four Blender versions. Installation tests run in disposable profiles. The runner rejects a packaged report from another ZIP or Blender version.
 
 - CI and nightly share the list of seven required Blender suites. The report check rejects missing suites, failed setup, timeouts, and inconsistent totals. Host CI pins NumPy, and host checks cover updater behavior, release metadata, wheel selection, and workflow commands.
 - Expanded regression coverage for Preview and Saved fits, Proximity Falloff, invalid proxy output, mesh and armature tools, and the release ZIP passed between workflow steps.

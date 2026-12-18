@@ -4,6 +4,7 @@ import argparse
 from pathlib import Path
 import subprocess
 import sys
+import sysconfig
 from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
@@ -89,9 +90,16 @@ def main():
         return
     from follow_bench.benchmark import reference_wheel
 
+    if sysconfig.get_config_var("Py_GIL_DISABLED"):
+        parser.error("The reference wheels require standard CPython. Run this comparison with CPython 3.11.")
+    try:
+        reference = reference_wheel()
+    except SystemExit as exc:
+        parser.error(f"{exc} Run this comparison with CPython 3.11. No native parity checks ran.")
+
     # Clean up only after the operating system releases the mapped extension.
     with TemporaryDirectory(prefix="ecf-native-") as scratch:
-        with ZipFile(reference_wheel()) as wheel:
+        with ZipFile(reference) as wheel:
             wheel.extractall(scratch)
         subprocess.run(
             [sys.executable, "-I", "-B", str(Path(__file__).resolve()), str(args.directory.resolve(strict=True)), "--worker"], cwd=scratch, check=True

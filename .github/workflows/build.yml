@@ -146,13 +146,17 @@ jobs:
       matrix:
         include:
           - blender_version: '5.2.5'
+            python: '3.11'  # Hash-pinned Linux host wheels for the full proof and property job.
             bounded: true
             sha256: 6a93f1316ea794dec3027129fbc05f48b368184be25a8f993dd0301a6020a204
           - blender_version: '5.1.0'
+            python: '3.12'
             sha256: 7f2475990613c8d4c7ac5697803fcf40d09541c1fd8c23936f4b07a169a920c7
           - blender_version: '4.2.19'
+            python: '3.13'
             sha256: 7a6f60b6ded2e11519ccb6a56961511fe45d9170444ea8afe013984a2ec1af2b
           - blender_version: '3.6.23'
+            python: '3.14'
             sha256: 0e9a18af4d0060b825e9617e24a775f759e0f9f67271c062f3d53a539030af00
     env:
       BLENDER_VERSION: ${{ matrix.blender_version }}
@@ -165,7 +169,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
-          python-version: '3.11'
+          python-version: ${{ matrix.python }}
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           artifact-ids: ${{ needs.package.outputs.archive_id }}
@@ -195,12 +199,14 @@ jobs:
       - name: Test installed native Preview
         if: ${{ !matrix.bounded }}
         run: xvfb-run -a python tools/check_installed.py --blender "$HOME/blender-cache/$BLENDER_DIR/blender" --zip "$ADDON_ARCHIVE"
-      - name: Check avatar tools, pose and regional fitting on other Blender versions
+      - name: Check production behavior on the other Python and Blender pairs
         if: ${{ !matrix.bounded }}
         run: |
           xvfb-run -a python -B tools/check_project_contracts.py \
             --blender "$HOME/blender-cache/$BLENDER_DIR/blender" \
-            --check avatar --check pose --check regions --check decimation
+            --check avatar --check pose --check regions --check decimation \
+            --check controls --check fit --check geometry --check quality \
+            --check clearance --check trials --check release --check updater
       - name: Functional regression gate
         uses: ./.github/actions/functional-regression
         with:

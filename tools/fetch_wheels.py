@@ -18,9 +18,11 @@ Wheel targets:
 """
 
 import argparse
+import hashlib
 import importlib.util
 import json
 import pathlib
+from tempfile import TemporaryDirectory
 import urllib.request
 
 _ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -39,10 +41,7 @@ def _load_wheel_tags():
 
 _wheel_tags = _load_wheel_tags()
 
-_PLATFORM_TAGS = [
-    "win_amd64",
-    "manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64",
-]
+_PLATFORM_TAGS = ("win_amd64", "manylinux2014_x86_64")
 
 _PY_TAGS = ["cp310", "cp311", "cp313"]
 
@@ -59,9 +58,21 @@ def _fetch_pypi_meta(package: str, version: str | None) -> tuple[str, list[dict]
     return resolved, data["urls"]
 
 
-def _matches(filename: str) -> bool:
+def _target(filename: str) -> tuple[str, str] | None:
     tags = _wheel_tags.pykdtree_tags(filename)
-    return tags is not None and tags.python in _PY_TAGS and tags.matches_cpython(tags.python) and tags.platform in _PLATFORM_TAGS
+    if tags is None or tags.python not in _PY_TAGS or not tags.matches_cpython(tags.python):
+        return None
+    for platform in _PLATFORM_TAGS:
+        if tags.supports_platform(platform):
+            return tags.python, platform
+    return None
+
+
+def _verified(path: pathlib.Path, info: dict) -> bool:
+    if not path.is_file() or path.stat().st_size != info["size"]:
+        return False
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest() == info["digests"]["sha256"]
 
 
 def main() -> None:
@@ -75,30 +86,47 @@ def main() -> None:
     print(f"pykdtree version: {version}")
     print()
 
-    for old in _WHEELS_DIR.glob("pykdtree-*.whl"):
-        if not old.name.startswith(f"pykdtree-{version}-"):
+    selected = {}
+    for info in urls:
+        name = info["filename"]
+        target = _target(name)
+        if target is None or not name.startswith(f"pykdtree-{version}-"):
+            continue
+        if target in selected:
+            raise ValueError(f"More than one wheel matches {target}")
+        selected[target] = info
+    # Keep the supported transition wheels, even when a new PyPI release
+    # drops an older Python. CPython 3.13 is not available in every release.
+    required = {(tag, platform) for tag in ("cp310", "cp311") for platform in _PLATFORM_TAGS}
+    previous = list(_WHEELS_DIR.glob("pykdtree-*.whl"))
+    required.update(target for path in previous if (target := _target(path.name)))
+    if missing := required.difference(selected):
+        raise ValueError(f"Missing pykdtree wheels: {sorted(missing)}")
+
+    # Verify every replacement before touching the current distribution.
+    with TemporaryDirectory(dir=_ROOT) as scratch:
+        for info in selected.values():
+            name = info["filename"]
+            if _verified(_WHEELS_DIR / name, info):
+                print(f"  already have {name}")
+                continue
+            print(f"  downloading {name} ({info['size'] // 1024}KB)...", flush=True)
+            staged = pathlib.Path(scratch) / name
+            with urllib.request.urlopen(info["url"], timeout=60) as response:
+                staged.write_bytes(response.read(info["size"] + 1))
+            if not _verified(staged, info):
+                raise ValueError(f"Size or SHA-256 mismatch for {name}")
+        for staged in pathlib.Path(scratch).iterdir():
+            staged.replace(_WHEELS_DIR / staged.name)
+
+    retained = {info["filename"] for info in selected.values()}
+    for old in previous:
+        if old.name not in retained and _target(old.name) is not None:
             print(f"  removing stale: {old.name}")
             old.unlink()
 
-    fetched = 0
-    for file_info in urls:
-        fn = file_info["filename"]
-        if not _matches(fn):
-            continue
-        dest = _WHEELS_DIR / fn
-        if dest.exists():
-            print(f"  already have {fn}")
-            fetched += 1
-            continue
-        size_kb = file_info["size"] // 1024
-        print(f"  downloading {fn} ({size_kb}KB)…", flush=True)
-        with urllib.request.urlopen(file_info["url"], timeout=60) as r:
-            dest.write_bytes(r.read())
-        print(f"  done: {fn}")
-        fetched += 1
-
     print()
-    print(f"Fetched {fetched} wheels → {_WHEELS_DIR.relative_to(_ROOT)}")
+    print(f"Fetched {len(selected)} wheels in {_WHEELS_DIR.relative_to(_ROOT)}")
     print("Commit the updated .whl files before building a release.")
 
 

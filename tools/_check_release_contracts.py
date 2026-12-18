@@ -102,10 +102,11 @@ def check_archives(root: Path) -> int:
     digests = [sha256(path.read_bytes()).hexdigest() for path in archives]
     assert digests[0] != digests[1], "The fixture archives must have distinct digests"
     notes = root / "notes.txt"
+    packaged_minimum = deploy._read_blender_min(root / "elastic_fit" / "__init__.py")
     cases = 0
     for archive_index, digest_index, wrong_minimum, extra_field in product(range(2), range(3), (False, True), (False, True)):
         digest = digests[digest_index] if digest_index < 2 else "0" * 64
-        minimum = "99.0.0" if wrong_minimum else "3.2.0"
+        minimum = "99.0.0" if wrong_minimum else packaged_minimum
         text = f"SHA256: {digest}\nBLENDER_MIN={minimum}\n"
         notes.write_text(text + ("UNEXPECTED=1\n" if extra_field else ""), encoding="utf-8")
         try:
@@ -119,7 +120,7 @@ def check_archives(root: Path) -> int:
     return cases
 
 
-def check_handoff_case(root: Path, size: int, cap: int, digest_ok: bool, install_ok: bool, enable_ok: bool) -> None:
+def check_handoff_case(root: Path, size: int, cap: int, digest_ok: bool, install_ok: bool, enable_ok: bool, save_ok: bool) -> None:
     source = root / "downloaded.zip"
     script = root / "_efit_pending_update.py"
     sidecar = script.with_name("_efit_update_paths.json")
@@ -143,10 +144,12 @@ def check_handoff_case(root: Path, size: int, cap: int, digest_ok: bool, install
         effect_order.append("enable")
         return {"FINISHED"} if enable_ok else {"CANCELLED"}
 
+    def save() -> set[str]:
+        effect_order.append("save")
+        return {"FINISHED"} if save_ok else {"CANCELLED"}
+
     bpy = ModuleType("bpy")
-    bpy.__dict__["ops"] = SimpleNamespace(
-        preferences=SimpleNamespace(addon_install=install, addon_enable=enable), wm=SimpleNamespace(save_userpref=lambda: effect_order.append("save"))
-    )
+    bpy.__dict__["ops"] = SimpleNamespace(preferences=SimpleNamespace(addon_install=install, addon_enable=enable), wm=SimpleNamespace(save_userpref=save))
     with patch.dict(sys.modules, {"bpy": bpy}), redirect_stdout(StringIO()):
         runpy.run_path(str(script))["_run"]()
     expected = []
@@ -156,17 +159,20 @@ def check_handoff_case(root: Path, size: int, cap: int, digest_ok: bool, install
             expected.append("enable")
             if enable_ok:
                 expected.append("save")
-    case = (size, cap, digest_ok, install_ok, enable_ok)
+    case = (size, cap, digest_ok, install_ok, enable_ok, save_ok)
     assert effect_order == expected, f"Restart handoff effects {case}: got {effect_order}, expected {expected}"
-    assert source.exists() == ("save" not in expected), f"Restart handoff retired the wrong download {case}"
+    assert source.exists() == ("save" not in expected or not save_ok), f"Restart handoff retired the wrong download {case}"
+    if source.exists():
+        assert source.read_bytes() == content, f"Restart handoff changed the retained download {case}"
     assert not script.exists() and not sidecar.exists() and not any(path.exists() for path in staged_paths), f"Restart handoff leaked staging files {case}"
 
 
 def check_handoffs(root: Path) -> int:
     cases = 0
-    for size, delta, digest_ok, install_ok, enable_ok in product((1, 65536, 65537), (-1, 0, 1), (False, True), (False, True), (False, True)):
-        check_handoff_case(root, size, size + delta, digest_ok, install_ok, enable_ok)
-        cases += 1
+    for size, delta in product((1, 65536, 65537), (-1, 0, 1)):
+        for outcomes in product((False, True), repeat=4):
+            check_handoff_case(root, size, size + delta, *outcomes)
+            cases += 1
     return cases
 
 

@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+from shutil import copyfile
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -22,13 +23,19 @@ def _gh(*args: str, capture: bool = False) -> str:
 
 
 def _release_body(tag: str) -> str:
-    response = _gh("release", "view", tag, "--json", "tagName,isDraft,body", capture=True)
+    response = _gh("release", "view", tag, "--json", "tagName,isDraft,isPrerelease,body", capture=True)
     try:
         release = json.loads(response)
     except json.JSONDecodeError as exc:
         raise ValueError(f"Could not read release details for {tag}") from exc
-    if not isinstance(release, dict) or release.get("tagName") != tag or release.get("isDraft") is not False or not isinstance(release.get("body"), str):
-        raise ValueError(f"Expected a published release for {tag}")
+    if (
+        not isinstance(release, dict)
+        or release.get("tagName") != tag
+        or release.get("isDraft") is not False
+        or release.get("isPrerelease") is not False
+        or not isinstance(release.get("body"), str)
+    ):
+        raise ValueError(f"Expected a published stable release for {tag}")
     return release["body"]
 
 
@@ -78,9 +85,12 @@ def _hotfix(tag: str, archive: Path, notes: str) -> None:
 
 def _release_notes(tag: str, archive_name: str, verified_notes: str) -> str:
     return (
-        f"## {tag}\n\n### Installation\n1. Download `{archive_name}`\n"
-        "2. In Blender: Edit → Preferences → Add-ons → Install → select the zip\n"
-        "3. Enable **.Staples. Elastic Clothing Fit**\n\n### Verification\n\n"
+        f"## {tag}\n\n[Read the patch notes](https://github.com/{os.environ['GH_REPO']}/blob/{tag}/PATCH_NOTES.md)\n\n"
+        f"### Installation\n1. Download `{archive_name}`. Do not use the source ZIP.\n"
+        "2. In Blender, open **Edit > Preferences > Add-ons**.\n"
+        "3. Open the Add-ons menu and choose **Install from Disk**. In older versions, choose **Install**.\n"
+        "4. Select the downloaded ZIP.\n"
+        "5. Enable **.Staples. Elastic Clothing Fit**.\n\n### Verification\n\n"
         f"{verified_notes.rstrip()}"
     )
 
@@ -96,15 +106,20 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", args.tag) or args.archive.name != f"ElasticClothingFit-{args.tag}.zip":
             raise ValueError("Expected a stable tag and its matching archive filename")
-        notes = _release_notes(args.tag, args.archive.name, verified_archive_notes(args.archive, args.metadata))
-        if args.mode == "hotfix":
-            _hotfix(args.tag, args.archive, notes)
-        else:
-            if not args.head or not re.fullmatch(r"[a-f0-9]{40}", args.head):
-                raise ValueError("Creating a release requires its full commit SHA")
-            # Creating the ref fails without changing it if the tag already exists.
-            _gh("api", "--method", "POST", f"repos/{os.environ['GH_REPO']}/git/refs", "-f", f"ref=refs/tags/{args.tag}", "-f", f"sha={args.head}")
-            _gh("release", "create", args.tag, str(args.archive), "--verify-tag", "--title", args.tag, "--notes", notes)
+        # gh opens the path again after several remote operations. Verify and
+        # upload a private copy so a concurrent rebuild cannot change the bytes.
+        with TemporaryDirectory(prefix="ecf-publish-") as directory:
+            archive = Path(directory) / args.archive.name
+            copyfile(args.archive, archive)
+            notes = _release_notes(args.tag, archive.name, verified_archive_notes(archive, args.metadata))
+            if args.mode == "hotfix":
+                _hotfix(args.tag, archive, notes)
+            else:
+                if not args.head or not re.fullmatch(r"[a-f0-9]{40}", args.head):
+                    raise ValueError("Creating a release requires its full commit SHA")
+                # Creating the ref fails without changing it if the tag already exists.
+                _gh("api", "--method", "POST", f"repos/{os.environ['GH_REPO']}/git/refs", "-f", f"ref=refs/tags/{args.tag}", "-f", f"sha={args.head}")
+                _gh("release", "create", args.tag, str(archive), "--verify-tag", "--title", args.tag, "--notes", notes)
     except (OSError, ValueError, KeyError, SyntaxError, BadZipFile, subprocess.SubprocessError) as exc:
         print(f"Stable publication failed: {exc}", file=sys.stderr)
         return 1

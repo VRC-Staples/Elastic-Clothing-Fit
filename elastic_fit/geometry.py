@@ -105,17 +105,9 @@ def active_armatures(obj):
     return [m for m in obj.modifiers if m.type == "ARMATURE" and m.show_viewport and m.object is not None]
 
 
-def local_correction(context, world_linear, start, target, *, skin):
-    """Invert the world transform and, for rigged clothing, skinning on a copy."""
-    delta = (target - start) @ np.asarray(world_linear.inverted()).T
-    if skin is not None:
-        skin.crazyspace_eval(context.evaluated_depsgraph_get(), context.scene)
-        try:
-            for row in np.flatnonzero(delta.any(axis=1)):
-                delta[row] = skin.crazyspace_displacement_to_original(vertex_index=int(row), displacement=tuple(delta[row]))
-        finally:
-            skin.crazyspace_eval_clear()
-    return delta
+def local_correction(world_linear, start, target):
+    """Convert a world displacement to posed clothing units."""
+    return (target - start) @ np.asarray(world_linear.inverted()).T
 
 
 @contextmanager
@@ -128,39 +120,77 @@ def _pose_mesh(context, cloth, suffix):
         yield staged
 
 
-def _set_points(mesh, points):
-    mesh.vertices.foreach_set("co", points.ravel())
+def _set_points(mesh, points, key=None):
+    if key is None:
+        mesh.vertices.foreach_set("co", points.ravel())
+    else:
+        key.data.foreach_set("co", points.ravel())
+        mesh.shape_keys.update_tag()
     mesh.update()
+
+
+def _sample_pose(context, staged, originals, key=None):
+    # Crazyspace can omit the undeformed part of a partially masked Armature.
+    # With fixed weights, three probes measure the actual stack for every row.
+    def evaluated():
+        return read_coordinates(staged.evaluated_get(context.evaluated_depsgraph_get()).data)
+
+    positions = evaluated()
+    axes = np.empty((len(originals), 3, 3), dtype=np.float64)
+    probe = originals.astype(np.float32)
+    step = np.maximum(1.0, np.abs(positions).max(axis=1))
+    for axis in range(3):
+        probe[:, axis] += np.maximum(step, np.abs(originals[:, axis]))
+        _set_points(staged.data, probe, key)
+        axes[:, axis] = (evaluated() - positions) / (probe[:, axis] - originals[:, axis])[:, None]
+        probe[:, axis] = originals[:, axis]
+    return positions, axes
+
+
+def _variable_weights(staged, rigs):
+    return any(
+        modifier.use_bone_envelopes or any(
+            bone.use_deform and (bone.bbone_segments > 1 or bone.use_envelope_multiply) and bone.name in staged.vertex_groups
+            for bone in modifier.object.data.bones
+        )
+        for modifier in rigs
+    )
+
+
+def set_corrective(context, staged, key, delta):
+    """Write Basis + inverse-skinned delta, leaving other relative keys in the mix."""
+    basis = coordinate_buffer(key.relative_key.data).reshape(-1, 3)
+    rigs = active_armatures(staged)
+    if any(modifier.vertex_group for modifier in rigs) and not _variable_weights(staged, rigs):
+        # Probe only the new key on the duplicate. An unrelated singular
+        # row with no requested movement needs no inverse.
+        _, axes = _sample_pose(context, staged, basis, key)
+        moved = delta.any(axis=1)
+        try:
+            delta[moved] = np.linalg.solve(axes[moved].transpose(0, 2, 1), delta[moved, :, None])[:, :, 0]
+        except np.linalg.LinAlgError as exc:
+            raise ValueError("The clothing rig collapses a direction needed for the corrective.") from exc
+    elif rigs:
+        staged.crazyspace_eval(context.evaluated_depsgraph_get(), context.scene)
+        try:
+            for row in np.flatnonzero(delta.any(axis=1)):
+                delta[row] = staged.crazyspace_displacement_to_original(vertex_index=int(row), displacement=tuple(delta[row]))
+        finally:
+            staged.crazyspace_eval_clear()
+    basis += delta
+    _set_points(staged.data, basis, key)
 
 
 class _WrapPose:
     """An affine map per vertex, in clothing units, for one fitting pose."""
 
     def __init__(self, context, staged, originals):
-        for modifier in active_armatures(staged):
-            # Spatially varying weights cannot be inverted by one matrix per row.
-            if modifier.use_bone_envelopes or any(
-                bone.use_deform and (bone.bbone_segments > 1 or bone.use_envelope_multiply) and bone.name in staged.vertex_groups
-                for bone in modifier.object.data.bones
-            ):
-                raise ValueError("Fit needs fixed bone weights. Disable bone envelopes and use one segment per deform bone.")
-
-        def evaluated():
-            return read_coordinates(staged.evaluated_get(context.evaluated_depsgraph_get()).data)
+        # Spatially varying weights cannot be inverted by one matrix per row.
+        if _variable_weights(staged, active_armatures(staged)):
+            raise ValueError("Fit needs fixed bone weights. Disable bone envelopes and use one segment per deform bone.")
 
         self.originals = originals
-        self.positions = evaluated()
-        # Blender's crazyspace matrix can omit the undeformed part of a
-        # partially masked Armature modifier. Sample the actual stack instead.
-        # With fixed weights, each axis probe measures all rows in one pass.
-        axes = np.empty((len(originals), 3, 3), dtype=np.float64)
-        probe = originals.astype(np.float32)
-        step = np.maximum(1.0, np.abs(self.positions).max(axis=1))
-        for axis in range(3):
-            probe[:, axis] += np.maximum(step, np.abs(originals[:, axis]))
-            _set_points(staged.data, probe)
-            axes[:, axis] = (evaluated() - self.positions) / (probe[:, axis] - originals[:, axis])[:, None]
-            probe[:, axis] = originals[:, axis]
+        self.positions, axes = _sample_pose(context, staged, originals)
         try:
             self.inverse = np.linalg.inv(axes)
         except np.linalg.LinAlgError as exc:
@@ -207,7 +237,7 @@ def solve_in_pose(context, cloth, candidate, solve, pose):
         start = world_coordinates(cloth, local)
         target = solve(start, faces)
         if not np.array_equal(target, start):
-            local += local_correction(context, cloth.matrix_world.to_3x3(), start, target, skin=None)
+            local += local_correction(cloth.matrix_world.to_3x3(), start, target)
         elif pose is None:
             return local, start, start, faces
         if pose is not None:
