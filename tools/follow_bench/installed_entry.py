@@ -124,8 +124,10 @@ def main():
     if not bpy.app.background or getattr(bpy.app, "online_access", False) or not __debug__:
         raise RuntimeError("Use offline background Blender with assertions enabled")
     root, worker = sys.argv[sys.argv.index("--") + 1 :]
-    scripts = Path.cwd() / "scripts"
-    if Path(bpy.utils.user_resource("CONFIG")).resolve() != Path.cwd() / "config":
+    # Windows runners can pass an 8.3 alias for the temporary profile directory.
+    profile = Path.cwd().resolve(strict=True)
+    scripts = profile / "scripts"
+    if Path(bpy.utils.user_resource("CONFIG")).resolve() != profile / "config":
         raise RuntimeError("Refusing to use a live Blender configuration")
     if Path(bpy.utils.user_resource("SCRIPTS")).resolve() != scripts or "elastic_fit" in sys.modules:
         raise RuntimeError("Expected a fresh, isolated Blender profile")

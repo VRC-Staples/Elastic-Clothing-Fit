@@ -240,7 +240,9 @@ jobs:
           cd ~/blender-cache
           archive="$BLENDER_DIR.${{ matrix.extension }}"
           if [[ ! -f "$archive" ]]; then
-            curl -fsSLO --retry 3 "https://download.blender.org/release/Blender${BLENDER_VERSION%.*}/$archive"
+            release="release/Blender${BLENDER_VERSION%.*}/$archive"
+            curl -fsSL --retry 3 -o "$archive" "https://download.blender.org/$release" ||
+              curl -fsSL --retry 3 -o "$archive" "https://mirrors.dotsrc.org/blender/$release"
           fi
           echo "${{ matrix.sha256 }}  $archive" | sha256sum --check
           if [[ "$RUNNER_OS" == Windows ]]; then
@@ -251,6 +253,14 @@ jobs:
       - name: Install xvfb
         if: runner.os == 'Linux'
         run: sudo apt-get install -y xvfb
+
+      # Source geometry checks load the library separately from the installed ZIP.
+      - name: Fetch the tested host library
+        if: ${{ !matrix.minimum }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: native-${{ inputs.source_sha }}-${{ matrix.platform }}-x64
+          path: dist/native
 
       - name: Check deployment, core lifecycle and release contracts
         env:
@@ -283,12 +293,6 @@ jobs:
           archive: ${{ env.ADDON_ARCHIVE }}
 
       # Use the same build, Blender binary and installed-suite receipt once per revision.
-      - name: Fetch the tested host library for generated inputs
-        if: ${{ !cancelled() && matrix.bounded }}
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          name: native-${{ inputs.source_sha }}-linux-x64
-          path: dist/native
       - name: Prepare verification tools
         if: ${{ !cancelled() && matrix.bounded }}
         run: |
