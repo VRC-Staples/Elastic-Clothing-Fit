@@ -2,161 +2,20 @@ name: Nightly Dev Build
 
 on:
   schedule:
-    - cron: '0 2 * * *'   # 2am UTC every day
-  push:
-    branches:
-      - dev
-  workflow_dispatch:       # manual trigger for testing
+    - cron: '0 2 * * *' # 2am UTC every day
+  workflow_dispatch:
+
+permissions: {}
 
 jobs:
-  nightly:
-    runs-on: ubuntu-latest
-
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - blender_version: "5.1.0"
-            blender_dir: "blender-5.1.0-linux-x64"
-            url_subdir: "Blender5.1"
-            primary: true
-          - blender_version: "4.2.19"
-            blender_dir: "blender-4.2.19-linux-x64"
-            url_subdir: "Blender4.2"
-            primary: false
-          - blender_version: "3.6.23"
-            blender_dir: "blender-3.6.23-linux-x64"
-            url_subdir: "Blender3.6"
-            primary: false
-
-    env:
-      BLENDER_VERSION: ${{ matrix.blender_version }}
-      BLENDER_DIR: ${{ matrix.blender_dir }}
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-
-      - name: Install dev tools
-        run: pip install ruff pytest
-
-      - name: Lint — ruff
-        run: ruff check elastic_fit/ tests/ tools/
-
-      - name: Pytest
-        run: pytest tests/
-
-      - name: Cache Blender
-        id: cache-blender
-        uses: actions/cache@v4
-        with:
-          path: ~/blender-cache
-          key: blender-${{ env.BLENDER_VERSION }}-linux-x64
-
-      - name: Download Blender
-        if: steps.cache-blender.outputs.cache-hit != 'true'
-        run: |
-          mkdir -p ~/blender-cache
-          cd ~/blender-cache
-          curl -L -O "https://download.blender.org/release/${{ matrix.url_subdir }}/blender-${{ env.BLENDER_VERSION }}-linux-x64.tar.xz"
-          tar -xJf "blender-${{ env.BLENDER_VERSION }}-linux-x64.tar.xz"
-          rm "blender-${{ env.BLENDER_VERSION }}-linux-x64.tar.xz"
-
-      - name: Install xvfb
-        run: sudo apt-get install -y xvfb
-
-      - name: Build and test
-        run: |
-          BLENDER_BIN="$HOME/blender-cache/${{ env.BLENDER_DIR }}/blender"
-          xvfb-run python tools/deploy.py --blender "$BLENDER_BIN" build --nightly
-
-      - name: Run functional regression suites (programmatic JSON)
-        id: functional-run-all
-        run: |
-          RUN_ALL_JSON="/tmp/run-all-${{ matrix.blender_version }}.json"
-          echo "RUN_ALL_JSON=$RUN_ALL_JSON" >> "$GITHUB_ENV"
-          BLENDER_BIN="$HOME/blender-cache/${{ env.BLENDER_DIR }}/blender"
-          xvfb-run -a python tests/run_all.py \
-            --blender "$BLENDER_BIN" \
-            --programmatic \
-            --json-out "$RUN_ALL_JSON"
-
-      - name: Verify functional run_all JSON contract
-        id: verify-run-all-json
-        if: ${{ always() }}
-        run: |
-          python tools/verify_run_all_json.py \
-            --json "$RUN_ALL_JSON" \
-            --expected-suites 7 \
-            --min-checks 240
-
-      - name: Upload run_all JSON artifact on failure
-        if: ${{ always() && (steps.functional-run-all.outcome == 'failure' || steps.verify-run-all-json.outcome == 'failure') }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: run-all-json-${{ matrix.blender_version }}
-          path: ${{ env.RUN_ALL_JSON }}
-          if-no-files-found: warn
-          retention-days: 14
-
-      - name: Static analysis — updater thread safety
-        run: python tests/verify_updater.py
-
-      - name: Upload nightly zip artifact
-        if: ${{ success() && matrix.primary }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: nightly-zip
-          path: ElasticClothingFit-v*-nightly-*.zip
-          if-no-files-found: error
-          retention-days: 1
-
-  publish-nightly:
-    runs-on: ubuntu-latest
-    needs: [nightly]
+  dispatch-dev:
+    # GitHub starts scheduled workflows on main. Build and publish only on dev.
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
     permissions:
-      contents: write
-
+      actions: write
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Download nightly zip artifact
-        uses: actions/download-artifact@v4
-        with:
-          name: nightly-zip
-          path: dist
-
-      - name: Publish rolling nightly release
+      - name: Start the tested nightly workflow on dev
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          ZIP=$(ls dist/ElasticClothingFit-v*-nightly-*.zip 2>/dev/null | head -1)
-          if [ -z "$ZIP" ]; then
-            echo "ERROR: Expected nightly zip artifact was not downloaded."
-            exit 1
-          fi
-
-          BLENDER_MIN="$(python tools/deploy.py meta --field blender-min)"
-          if [ -z "$BLENDER_MIN" ]; then
-            echo "ERROR: Could not derive BLENDER_MIN from addon metadata."
-            exit 1
-          fi
-
-          gh release delete nightly --yes 2>/dev/null || true
-          git push origin :refs/tags/nightly 2>/dev/null || true
-
-          RECENT_COMMITS=$(git log -5 --pretty=format:"- %s" HEAD)
-          NOTES=$(printf '> [!WARNING]\n> This is a nightly development build. It may contain bugs and instability.\n\nAuto-built from `dev` @ %s\n\nAuto-build Run Status: https://github.com/%s/actions/runs/%s\n\n### Recent changes\n%s\n\n[View all commits](https://github.com/%s/commits/dev)\n\nBLENDER_MIN=%s' \
-            '${{ github.sha }}' '${{ github.repository }}' '${{ github.run_id }}' "$RECENT_COMMITS" '${{ github.repository }}' "$BLENDER_MIN")
-
-          gh release create nightly "$ZIP" \
-            --title "Nightly Dev Build $(date -u '+%Y-%m-%d')" \
-            --notes "$NOTES" \
-            --prerelease \
-            --target dev
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run nightly.yml --repo "$GITHUB_REPOSITORY" --ref dev
