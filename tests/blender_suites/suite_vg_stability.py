@@ -1,20 +1,11 @@
-# suite_vg_stability.py
-# Regression suite for vertex group name stability across dynamic list mutations.
-#
 # Run via: blender --background --python tests/blender_suites/suite_vg_stability.py -- --blend-root <repo_root>
-#
 # REQUIRES: elastic_fit addon installed and enabled.
 #           tests/ECF_Test3.blend with Body and outfit objects.
-#
 # Exit codes:
 #   0 — all assertions passed
 #   1 — one or more [FAIL] lines were printed
-#
-# What this suite protects against:
-#   Previously group_name fields used dynamic EnumProperty, which stores selections
-#   as integer indices. When a vertex group was added or removed from the clothing mesh
-#   the stored integer remapped to a different group (index-drift). All group_name fields
-#   now use StringProperty, which stores the identifier string directly.
+# A dynamic enum with implicit values can remap the selection when another group
+# is removed. These fields store group names so list changes do not remap them.
 
 import sys
 import os
@@ -26,8 +17,7 @@ from _programmatic_geometry import (
     make_icosphere,
 )
 
-# ---- parse CLI args ----
-_argv = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
+_argv = sys.argv[sys.argv.index("--") + 1 :] if "--" in sys.argv else []
 _blend_root = None
 _programmatic = False
 _i = 0
@@ -49,7 +39,6 @@ BLEND_PATH = os.path.join(_blend_root, "tests", "ECF_Test3.blend") if _blend_roo
 BODY_NAME = "Body"
 CLOTHING_NAME = "Outfit"
 
-# ---- failure counter ----
 _failed = 0
 
 
@@ -73,12 +62,8 @@ def _assert_equal(actual, expected, label):
     return ok
 
 
-# ---- import bpy ----
 import bpy
 
-# ============================================================
-# STEP 1: Load scene and set clothing/body pickers
-# ============================================================
 print("\n=== STEP 1: Load blend file and set mesh pickers ===")
 if _programmatic:
     clear_programmatic_objects()
@@ -104,18 +89,12 @@ p.clothing_obj = cloth_obj
 _assert_equal(p.body_obj.name, body.name, "body_obj set")
 _assert_equal(p.clothing_obj.name, cloth_obj.name, "clothing_obj set")
 
-# ---- discover two real vertex groups to use as anchors ----
 vg_names = [vg.name for vg in cloth_obj.vertex_groups]
-_assert_true(len(vg_names) >= 2,
-             f"clothing mesh has at least 2 vertex groups (found {len(vg_names)}): {vg_names}")
+_assert_true(len(vg_names) >= 2, f"clothing mesh has at least 2 vertex groups (found {len(vg_names)}): {vg_names}")
 
-vg_anchor = vg_names[0]   # first group — used as the stable reference throughout
-vg_second = vg_names[1]   # second group
+vg_anchor = vg_names[0]
+vg_second = vg_names[1]
 
-# ============================================================
-# STEP 2: offset_groups — add entry, verify name survives
-#         adding a new vertex group to the mesh (the drift case)
-# ============================================================
 print("\n=== STEP 2: offset_groups — stability across vertex group addition ===")
 
 p.offset_groups.clear()
@@ -123,34 +102,24 @@ og = p.offset_groups.add()
 og.group_name = vg_anchor
 _assert_equal(og.group_name, vg_anchor, "STEP 2: offset_groups[0].group_name set to anchor")
 
-# Add a new vertex group to the clothing mesh — this is what triggered drift before.
 new_vg_name = "_efit_regression_drift_test_"
 new_vg = cloth_obj.vertex_groups.new(name=new_vg_name)
-_assert_true(new_vg_name in [vg.name for vg in cloth_obj.vertex_groups],
-             "STEP 2: new vertex group added to mesh")
+_assert_true(new_vg_name in [vg.name for vg in cloth_obj.vertex_groups], "STEP 2: new vertex group added to mesh")
 
-# The critical assertion — must still read the anchor name, not the shifted one.
-_assert_equal(og.group_name, vg_anchor,
-              f"STEP 2: offset_groups[0].group_name stable after adding '{new_vg_name}'")
+_assert_equal(og.group_name, vg_anchor, f"STEP 2: offset_groups[0].group_name stable after adding '{new_vg_name}'")
 
-# ---- also verify: removing the newly added group doesn't cause drift ----
 cloth_obj.vertex_groups.remove(new_vg)
-_assert_equal(og.group_name, vg_anchor,
-              "STEP 2: offset_groups[0].group_name stable after removing new group")
+_assert_equal(og.group_name, vg_anchor, "STEP 2: offset_groups[0].group_name stable after removing new group")
 
-# ---- verify a second entry also holds its name ----
 og2 = p.offset_groups.add()
 og2.group_name = vg_second
 new_vg2 = cloth_obj.vertex_groups.new(name="_efit_regression_drift2_")
-_assert_equal(og.group_name,  vg_anchor, "STEP 2: first entry stable with two entries present")
+_assert_equal(og.group_name, vg_anchor, "STEP 2: first entry stable with two entries present")
 _assert_equal(og2.group_name, vg_second, "STEP 2: second entry stable with two entries present")
 cloth_obj.vertex_groups.remove(cloth_obj.vertex_groups[new_vg2.name])
 
 p.offset_groups.clear()
 
-# ============================================================
-# STEP 3: exclusive_groups — same drift scenario
-# ============================================================
 print("\n=== STEP 3: exclusive_groups — stability across vertex group addition ===")
 
 p.exclusive_groups.clear()
@@ -159,17 +128,12 @@ eg.group_name = vg_anchor
 _assert_equal(eg.group_name, vg_anchor, "STEP 3: exclusive_groups[0].group_name set to anchor")
 
 new_vg3 = cloth_obj.vertex_groups.new(name="_efit_regression_excl_")
-_assert_equal(eg.group_name, vg_anchor,
-              "STEP 3: exclusive_groups[0].group_name stable after adding new group")
+_assert_equal(eg.group_name, vg_anchor, "STEP 3: exclusive_groups[0].group_name stable after adding new group")
 cloth_obj.vertex_groups.remove(cloth_obj.vertex_groups[new_vg3.name])
-_assert_equal(eg.group_name, vg_anchor,
-              "STEP 3: exclusive_groups[0].group_name stable after removing new group")
+_assert_equal(eg.group_name, vg_anchor, "STEP 3: exclusive_groups[0].group_name stable after removing new group")
 
 p.exclusive_groups.clear()
 
-# ============================================================
-# STEP 4: proximity_groups — same drift scenario
-# ============================================================
 print("\n=== STEP 4: proximity_groups — stability across vertex group addition ===")
 
 p.proximity_groups.clear()
@@ -178,72 +142,69 @@ pg.group_name = vg_anchor
 _assert_equal(pg.group_name, vg_anchor, "STEP 4: proximity_groups[0].group_name set to anchor")
 
 new_vg4 = cloth_obj.vertex_groups.new(name="_efit_regression_prox_")
-_assert_equal(pg.group_name, vg_anchor,
-              "STEP 4: proximity_groups[0].group_name stable after adding new group")
+_assert_equal(pg.group_name, vg_anchor, "STEP 4: proximity_groups[0].group_name stable after adding new group")
 cloth_obj.vertex_groups.remove(cloth_obj.vertex_groups[new_vg4.name])
-_assert_equal(pg.group_name, vg_anchor,
-              "STEP 4: proximity_groups[0].group_name stable after removing new group")
+_assert_equal(pg.group_name, vg_anchor, "STEP 4: proximity_groups[0].group_name stable after removing new group")
 
 p.proximity_groups.clear()
 
-# ============================================================
-# STEP 5: preserve_group — same drift scenario
-# ============================================================
 print("\n=== STEP 5: preserve_group — stability across vertex group addition ===")
 
 p.preserve_group = vg_anchor
 _assert_equal(p.preserve_group, vg_anchor, "STEP 5: preserve_group set to anchor")
 
 new_vg5 = cloth_obj.vertex_groups.new(name="_efit_regression_pres_")
-_assert_equal(p.preserve_group, vg_anchor,
-              "STEP 5: preserve_group stable after adding new group")
+_assert_equal(p.preserve_group, vg_anchor, "STEP 5: preserve_group stable after adding new group")
 cloth_obj.vertex_groups.remove(cloth_obj.vertex_groups[new_vg5.name])
-_assert_equal(p.preserve_group, vg_anchor,
-              "STEP 5: preserve_group stable after removing new group")
+_assert_equal(p.preserve_group, vg_anchor, "STEP 5: preserve_group stable after removing new group")
 
 p.preserve_group = ""
 
-# ============================================================
-# STEP 6: empty string / unset group resolves to no group
-# ============================================================
 print("\n=== STEP 6: empty group_name resolves correctly ===")
 from elastic_fit.properties import _resolve_vg_name
 
 p.offset_groups.clear()
 og_blank = p.offset_groups.add()
 og_blank.group_name = ""
-_assert_equal(_resolve_vg_name(og_blank.group_name), "",
-              "STEP 6: _resolve_vg_name('') returns empty string")
+_assert_equal(_resolve_vg_name(og_blank.group_name), "", "STEP 6: _resolve_vg_name('') returns empty string")
 
 p.preserve_group = ""
-_assert_equal(_resolve_vg_name(p.preserve_group), "",
-              "STEP 6: _resolve_vg_name on unset preserve_group returns empty string")
+_assert_equal(_resolve_vg_name(p.preserve_group), "", "STEP 6: _resolve_vg_name on unset preserve_group returns empty string")
 
 p.offset_groups.clear()
 
-# ============================================================
-# STEP 7: group_name set to a name that no longer exists on
-#         the mesh — _resolve_vg_name still returns the string
-#         (callers do their own .get() check)
-# ============================================================
-print("\n=== STEP 7: stale group_name (group deleted) returns string, not error ===")
+print("\n=== STEP 7: Deleting a selected vertex group does not retarget the reference ===")
 p.offset_groups.clear()
+deleted_group = cloth_obj.vertex_groups.new(name="ECF_SelectedGroupToDelete")
+surviving_group = cloth_obj.vertex_groups.new(name="ECF_GroupAfterDeleted")
+deleted_name = deleted_group.name
+surviving_name = surviving_group.name
 og_stale = p.offset_groups.add()
-og_stale.group_name = "DeletedGroup"
-_assert_equal(_resolve_vg_name(og_stale.group_name), "DeletedGroup",
-              "STEP 7: _resolve_vg_name returns stale name without error")
-_assert_true(cloth_obj.vertex_groups.get("DeletedGroup") is None,
-             "STEP 7: stale group correctly absent from vertex_groups")
+og_stale.group_name = deleted_name
+cloth_obj.vertex_groups.remove(deleted_group)
+_assert_true(cloth_obj.vertex_groups.get(surviving_name) is not None, "STEP 7: another vertex group remains selectable")
+_assert_equal(_resolve_vg_name(og_stale.group_name), deleted_name, "STEP 7: the reference retains the deleted group's name")
 p.offset_groups.clear()
+cloth_obj.vertex_groups.remove(surviving_group)
 
-# ============================================================
-# Summary
-# ============================================================
-print(f"\n{'='*50}")
-if _failed == 0:
-    print(f"[PASS] VG Stability suite: all checks passed")
-else:
-    print(f"[FAIL] VG Stability suite: {_failed} check(s) failed")
-print(f"{'='*50}\n")
+if _programmatic:
+    print("\n=== STEP 8: The selected name includes its leading space ===")
+    cloth_obj.vertex_groups.new(name="Cuff").add([0], 1.0, "REPLACE")
+    spaced = cloth_obj.vertex_groups.new(name=" Cuff")
+    spaced.add([1], 1.0, "REPLACE")
+    entry = p.offset_groups.add()
+    entry.group_name = spaced.name
+    entry.influence = 200
+    p.fit_amount = 0
+    p.offset = 0.02
+    p.smooth_iterations = 0
+    p.proxy_triangles = 10000
+    original = [v.co.copy() for v in cloth_obj.data.vertices]
+    _assert_equal(bpy.ops.efit.fit(), {"FINISHED"}, "Fit accepts a group with a leading space")
+    _assert_equal(cloth_obj.data.vertices[0].co, original[0], "Offset leaves the similarly named group alone")
+    _assert_true(abs((cloth_obj.data.vertices[1].co - original[1]).length - p.offset) < 1e-6, "Offset moves the exact group chosen")
+    bpy.ops.efit.preview_cancel()
+
+print("@@ECF_COMPLETE@@ suite_vg_stability.py")
 
 sys.exit(0 if _failed == 0 else 1)

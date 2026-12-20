@@ -1,5 +1,79 @@
 # Patch Notes
 
+## v1.1.0 (release candidate)
+
+Changes since v1.0.6. See the [walkthrough](https://github.com/VRC-Staples/Elastic-Clothing-Fit/wiki) for examples.
+
+**Platform change:** The next release supports Windows x64 and Linux x64 only. If you use macOS, keep a copy of your working version. The new package does not include Mac binaries or wheels.
+
+### Blender sidebar
+
+- Fit identifies missing meshes and explains when a shared mesh, shape keys or modifiers prevent a preview.
+- Preview keeps Apply and Cancel above the live controls, even when you start Fit from search or a script. Advanced Settings stays closed unless you open it.
+- Tools groups mesh and rig tasks by purpose and shows the active object. Update shows download progress and warns about unsaved work.
+
+### Avatar tools
+
+- Convert a Saved fit to a shape key. The slider replaces Remove Fit. Zero shows the original and one shows the applied fit.
+- Reduce Triangles shares one budget across selected meshes. Smart carries shape key offsets onto reduced copies. ECF hides the originals in the current view layer and in renders.
+- Import OBJ, glTF, GLB, VRM geometry, PMX, PMD and reference SMD models, including from ZIP archives.
+- Static and failed FBX imports keep the scene frame rate. Animated Avatar corrects fractional frame timing on new actions in the legacy importer. Existing actions keep their key times.
+- Recalculate or flip custom normals on Blender 3.6. ECF calculates split normals before it reads the face corners.
+- Create Texture Atlas remaps selected faces on the first UV map. It respects unused alpha and checks the image memory estimate. FBX export warns about missing texture sources and conflicting embedded filenames.
+- Translate avatar names offline or repair a static model in a new scene. Create roots, merge weights, shorten chains, remove unused bones or constraints, and attach an accessory to a bone.
+- Create 15 lip-sync keys, set up eye tracking and test or reset the gaze and lids.
+- Pose to Rest refuses bones too short for Blender to retain. Apply Transforms checks Bendy Bone adjustments and dependent shape key drivers.
+
+### Fit and Preview
+
+- Classic remains the default. In Full Mesh Fit, use Add Rigid Detail for each bow or button. Each detail can turn and move as one piece. Detail Gap targets its vertices, not entire faces.
+- Constrained fitting checks body clearance after smoothing and again on Apply. It supports a regional gap, paired seams and one rigid group that moves without rotation.
+- Fit measures the posed clothing and body together. Exclusive smoothing leaves unselected vertices fixed. Use local, single-user clothing for Fit and Clear Blockers.
+- Offset group influence follows the current offset, including when Preview starts at zero. Check Pose and Constrained fitting now detect buried faces at shared triangle edges.
+- Constrained fitting now checks the posed garment. Max Edge Change includes seam and rigid-group adjustments. Follow Neighbors can reach fitted vertices behind the boundary. Classic refuses to apply rigid details if the body or clothing no longer matches Preview.
+- Check Pose accounts for Armature masks. Reset Pose clears Bendy Bone adjustments. Pose conversion and Apply Transforms reject unsupported setups before editing the avatar.
+- Check Pose reports possible clipping and missing deform weights. Create Corrective Copy adds a relative shape key on a duplicate instead of changing the original garment.
+- Renaming the clothing object keeps its Preview attached. Switching scenes or replacing the mesh does not transfer the Preview to another object. Loading a file or using Blender Undo or Redo retires the live session.
+- Fit prepares the result before showing a Preview. Failed fits clean up temporary proxy objects and meshes. A failed setup does not leave new Saved fit markers behind.
+- Apply bakes smoothing on a temporary copy before writing the result to the clothing. If a smoothing modifier is renamed, deleted, or replaced during Preview, Apply and Cancel refuse to modify it. Restore the original modifier or undo back to before Fit.
+- Apply refuses to restore UVs if the face-corner order changed. Apply and Cancel also refuse changed vertex order or topology rather than writing to the wrong rows.
+- Remove Fit leaves all modifiers intact. Replace Previous recognizes smoothing by name and type. Other non-armature modifiers block Fit even if their names start with `EFit_`.
+- Cancel restores the clothing to the start of the current Preview. After Apply, Remove Fit can restore the recorded original coordinates even after saving and reopening the file. It refuses reordered vertices, changed topology, and older Saved fits that lack vertex identities. Fit also refuses to overwrite another object's Saved fit on a shared mesh, even if that object is in another scene.
+- Proximity Falloff measures both distance modes in clothing-local units. Inside points receive full falloff weight. Outside gaps retain their measured distance.
+- Tune Per Group now updates Preview immediately. After editing group weights in Edit Mode, return to Object Mode and adjust a fit slider. Preview reads the new offset and falloff weights. Start a new fit to change which vertices belong to a seam, rigid detail, Preserve Group or Exclusive selection.
+- If a live adjustment fails, Apply stays blocked until Preview updates successfully. You can still cancel the fit if the original mesh and smoothing modifiers are intact.
+
+- Renaming the original clothing mesh no longer blocks recovery. ECF refuses to overwrite another scene’s active fit or silently bake a changed smoothing stack.
+- Small falloff ranges now use the distances you entered. Pose checks handle inverted masks and smoothing more consistently.
+- Split and rig tools protect unrelated objects and weight bindings. Pose and eye tools stop when an active test or pinned expression would interfere.
+- Material edits protect users of shared materials in other scenes. Failed FBX imports clean up partial results.
+
+### Performance and compatibility
+
+- Initial Fit and live Preview share the same calculation. Each Preview reuses its own Preserve-follow neighbor lookup until the effective neighbor count or backend changes. Frozen vertices stay fixed, and per-group offset changes do not feed Preserve-follow.
+- The Blender KDTree fallback batches setup and queries. In earlier paired tests on a synthetic 10,242-vertex garment with eight neighbors, caching lowered median warm Preview time from 79.0 to 51.2 ms. A separate test measured cold Preserve-follow at 56.2 ms before batching and 26.8 ms after. Neither result establishes a whole-Fit speedup on real garments.
+- Fit uses each fitted point’s own movement when the temporary surface keeps the original points in order. This avoids blending in neighboring movements and skips the proxy surface search. Fitted points still win ties with preserved points.
+- Preserve-follow tries the bundled Rust library first. The same library works across Python versions on each platform. The `pykdtree` wheels are deprecated but remain available for Python 3.10 and 3.11 during the transition. Blender's KDTree remains the fallback if neither backend loads. The add-on does not uninstall existing packages.
+
+### Updates and releases
+
+- An update download keeps the selected release and SHA-256 checksum even if a recheck finds another release. The **Restart and Install** button stays available for a verified download. Workers from an unregistered add-on cannot offer a late install.
+- The restart handoff copies the verified archive to temporary storage, rechecks its size and SHA-256 checksum, and installs from that copy. It refuses a changed or oversized archive. Update downloads remain disabled in background Blender.
+- Nightly verification uses the ZIP built for that run. Publishing checks the ZIP against its metadata and includes the SHA-256 checksum and minimum Blender version in the release notes.
+- Stable publishing runs separately from the build. The automatic path requires successful CI from a push to `main`. New releases use the full source commit ID. A manual hotfix keeps the existing tag and backs up the replaced asset. Publishing jobs for the same version do not cancel one another mid-update.
+
+- Canceling a requested save stops the restart. If Blender cannot save preferences during installation, the verified download remains available for recovery.
+- Publishing checks that the tested commit is still current. Nightly uploads the replacement before retiring the previous ZIP.
+
+### Testing and maintenance
+
+- The offline runner checks 12 bounded TLA+ models and 31 Lean theorems. These cover specific states and mathematical rules, not every Blender scene. See the [verification groups](.agents/skills/elastic-clothing-fit/COVERAGE.md).
+- The verification runner chooses Blender independently of host Python. CI pairs Python 3.11 through 3.14 with four Blender versions. Installation tests run in disposable profiles. The runner rejects a packaged report from another ZIP or Blender version.
+
+- CI and nightly share the list of seven required Blender suites. The report check rejects missing suites, failed setup, timeouts, and inconsistent totals. Host CI pins NumPy, and host checks cover updater behavior, release metadata, wheel selection, and workflow commands.
+- Expanded regression coverage for Preview and Saved fits, Proximity Falloff, invalid proxy output, mesh and armature tools, and the release ZIP passed between workflow steps.
+- Added the [AI tooling policy](AIPOLICY.MD) and [project glossary](GLOSSARY.md).
+
 ## v1.0.6
 
 ### Bug fixes

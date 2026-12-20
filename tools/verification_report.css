@@ -1,0 +1,51 @@
+:root {
+  color-scheme: light dark;
+  --ink:#192840; --muted:#51617a; --accent:#4847bc; --soft:#ededff;
+  --line:#dfe5ee; --pass:#06746e; --fail:#aa273e; --warn:#805115;
+  font:16px/1.55 'Segoe UI Variable Text','Segoe UI',system-ui,sans-serif;
+  color:var(--ink); font-variant-numeric:tabular-nums;
+}
+@media (prefers-color-scheme:dark) {
+  :root {
+    --ink:#e6edf3; --muted:#b2c0d4; --accent:#b4b5ff; --soft:#30345b;
+    --line:#39475a; --pass:#75d7ce; --fail:#ff9faf; --warn:#ffda9d;
+  }
+}
+body {margin:0}
+main {max-width:52rem;margin:1.25rem auto;overflow-wrap:anywhere}
+header {border-bottom:2px dashed var(--line);padding-bottom:1rem}
+h1,h2 {letter-spacing:-.035em;line-height:1.17;margin:0 0 .5rem}
+h1 {font-size:clamp(2rem,5vw,3rem);margin-top:.5rem}
+nav,.timing {display:flex;gap:.5rem 1.4rem;flex-wrap:wrap;margin-top:1rem}
+a {color:var(--accent);text-underline-offset:4px}
+section {margin:1.5rem 0;scroll-margin-top:1rem}
+p,ul,small,.omitted {color:var(--muted);margin:.35rem 0 .75rem}
+small {font-size:.86rem}
+table {width:100%;border-collapse:collapse;font-size:.91rem}
+th,td {text-align:right;border-bottom:1px solid var(--line);padding:.56rem 0 .56rem .6rem}
+th:first-child {text-align:left;padding-left:0}
+th {font-weight:550}
+thead,td:last-child {color:var(--muted);font-size:.83rem}
+tr>:last-child {width:24%}
+.track,i {display:block;height:8px;border-radius:4px;background:var(--soft)}
+i {background:var(--accent)}
+.timing {justify-content:space-between;font-size:.94rem}
+.timing b {color:var(--accent);margin-left:.5rem}
+.timing+p,details p,ul {font-size:.91rem}
+summary, .omitted {cursor:pointer;font-weight:600;padding:.65rem 0}
+summary:hover,summary:focus-visible {color:var(--accent)}
+:focus-visible {outline:2px solid var(--accent);outline-offset:3px}
+details,.omitted {border-bottom:1px solid var(--line)}
+details[open] {padding-bottom:.65rem}
+summary b,.omitted b {float:right;margin-left:.5rem;font-size:.9rem}
+.omitted {cursor:default;margin:0}
+.Passed {color:var(--pass)}
+.Failed {color:var(--fail)}
+.skip {color:var(--warn)}
+pre {white-space:pre-wrap;overflow-wrap:anywhere;font-size:.85rem;border-left:3px solid var(--fail);padding-left:.75rem}
+@media(max-width:560px) {
+  table {font-size:.84rem}
+  tr>:last-child {display:none}
+  th,td {padding-left:.32rem}
+  summary b,.omitted b {float:none;display:block;margin-left:1rem}
+}

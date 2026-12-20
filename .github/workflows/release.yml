@@ -12,6 +12,8 @@ on:
         default: false
         description: "Rebuild and overwrite release at current version (artifact fix only -- does not bump version)"
 
+permissions: {}
+
 jobs:
 
   setup:
@@ -20,28 +22,28 @@ jobs:
     permissions:
       contents: read
     if: >
-      github.event_name == 'workflow_dispatch' ||
-      github.event.workflow_run.conclusion == 'success'
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'workflow_run' &&
+       github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_repository.full_name == github.repository &&
+       github.event.workflow_run.head_branch == 'main' &&
+       github.event.workflow_run.conclusion == 'success')
     outputs:
       version: ${{ steps.resolve.outputs.version }}
       should_release: ${{ steps.decide.outputs.should_release }}
-      create_tag: ${{ steps.decide.outputs.create_tag }}
-      head_sha: ${{ steps.resolve.outputs.head_sha }}
+      publish_mode: ${{ steps.decide.outputs.publish_mode }}
+      head_sha: ${{ steps.checkout.outputs.commit }}
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        id: checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
-          fetch-depth: 0
-
-      - name: Restore dev tooling from dev
-        run: |
-          git fetch origin dev
-          git checkout origin/dev -- tools/ tests/
+          persist-credentials: false
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.11'
 
@@ -49,14 +51,12 @@ jobs:
         id: resolve
         run: |
           VERSION=$(python tools/deploy.py meta --field version)
-          if [ -z "$VERSION" ]; then
-            echo "::error::Could not resolve version from bl_info"
+          if [[ ! "$VERSION" =~ ^[0-9]+(\.[0-9]+)*$ ]]; then
+            echo "::error::Could not resolve a numeric version from bl_info"
             exit 1
           fi
-          HEAD_SHA="${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "head_sha=$HEAD_SHA" >> "$GITHUB_OUTPUT"
-          echo "::notice::Resolved version $VERSION at $HEAD_SHA"
+          echo "::notice::Resolved version $VERSION at ${{ steps.checkout.outputs.commit }}"
 
       - name: Decide if we should release
         id: decide
@@ -84,7 +84,7 @@ jobs:
               print("::notice::Hotfix mode — overwriting artifacts for current version.")
               with open(output, "a") as fh:
                   print("should_release=true", file=fh)
-                  print("create_tag=false", file=fh)
+                  print("publish_mode=hotfix", file=fh)
               sys.exit(0)
 
           try:
@@ -124,112 +124,72 @@ jobs:
               return parts + (0,) * (length - len(parts))
 
           should_release = False
-          create_tag     = False
 
           if not latest_parts:
               should_release = True
-              create_tag     = True
           else:
               max_len = max(len(version_parts), len(latest_parts))
               v = normalize(version_parts, max_len)
               l = normalize(latest_parts,  max_len)
               if v > l:
                   should_release = True
-                  create_tag     = True
               else:
                   print(f"::notice::Version {version} is not newer than latest release {latest_version}. Skipping.")
 
           with open(output, "a") as fh:
               print(f"should_release={'true' if should_release else 'false'}", file=fh)
-              print(f"create_tag={'true' if create_tag else 'false'}", file=fh)
+              print("publish_mode=create", file=fh)
 
           if should_release:
-              print(f"::notice::Will release version {version} (create_tag={create_tag})")
+              print(f"::notice::Will create stable release {version}")
           PY
 
   build:
-    name: Build & Publish
+    name: Build release
     needs: [setup]
     if: needs.setup.outputs.should_release == 'true'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/build.yml
+    with:
+      source_sha: ${{ needs.setup.outputs.head_sha }}
+
+  publish:
+    name: Publish release
+    needs: [setup, build]
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    concurrency:
+      group: stable-release
+      cancel-in-progress: false
+    env:
+      GH_REPO: ${{ github.repository }}
+      TAG: v${{ needs.setup.outputs.version }}
+      ZIP: ElasticClothingFit-v${{ needs.setup.outputs.version }}.zip
+      HEAD_SHA: ${{ needs.setup.outputs.head_sha }}
+      PUBLISH_MODE: ${{ needs.setup.outputs.publish_mode }}
 
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - name: Checkout release verifier
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           ref: ${{ needs.setup.outputs.head_sha }}
-          fetch-depth: 0
+          persist-credentials: false
 
-      - name: Restore dev tooling from dev
-        run: |
-          git fetch origin dev
-          git checkout origin/dev -- tools/ tests/
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - name: Download this run's release zip
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          python-version: '3.11'
+          artifact-ids: ${{ needs.build.outputs.archive_id }}
+          path: dist
 
-      - name: Build release zip
+      - name: Verify and publish stable archive
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          python tools/deploy.py build --skip-test
-          ZIP=$(ls ElasticClothingFit-v*.zip 2>/dev/null | grep -v nightly | head -1 || true)
-          if [ -z "$ZIP" ]; then
-            echo "::error::Expected release zip was not produced."
+          if [[ "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" != "$HEAD_SHA" ]]; then
+            echo "::error::main changed during verification. Refusing to publish an older build."
             exit 1
           fi
-          echo "ZIP=$ZIP" >> "$GITHUB_ENV"
-
-      - name: Guard against duplicate tag
-        if: needs.setup.outputs.create_tag == 'true'
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          TAG="v${{ needs.setup.outputs.version }}"
-          http_status=$(curl -s -o /tmp/tag-check.json -w "%{http_code}" \
-            -H "Accept: application/vnd.github+json" \
-            -H "Authorization: Bearer $GITHUB_TOKEN" \
-            "https://api.github.com/repos/${{ github.repository }}/git/ref/tags/${TAG}")
-          if [ "$http_status" = "200" ]; then
-            echo "::error::Tag $TAG already exists — release blocked to prevent overwrite."
-            exit 1
-          fi
-          if [ "$http_status" != "404" ]; then
-            echo "::error::Unexpected HTTP $http_status checking tag $TAG."
-            exit 1
-          fi
-
-      - name: Read BLENDER_MIN and compute SHA-256
-        id: meta
-        run: |
-          BLENDER_MIN=$(python tools/deploy.py meta --field blender-min)
-          SHA=$(sha256sum "$ZIP" | awk '{print $1}')
-          echo "BLENDER_MIN=$BLENDER_MIN" >> "$GITHUB_OUTPUT"
-          echo "SHA256=$SHA"              >> "$GITHUB_OUTPUT"
-
-      - name: Create release tag
-        if: needs.setup.outputs.create_tag == 'true'
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          TAG="v${{ needs.setup.outputs.version }}"
-          gh api --method POST /repos/${{ github.repository }}/git/refs \
-            -f "ref=refs/tags/$TAG" \
-            -f "sha=${{ needs.setup.outputs.head_sha }}"
-
-      - name: Create GitHub release
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          TAG="v${{ needs.setup.outputs.version }}"
-          BLENDER_MIN="${{ steps.meta.outputs.BLENDER_MIN }}"
-          SHA256="${{ steps.meta.outputs.SHA256 }}"
-
-          NOTES=$(printf '## %s\n\n### Installation\n1. Download `%s`\n2. In Blender: Edit → Preferences → Add-ons → Install → select the zip\n3. Enable **.Staples. Elastic Clothing Fit**\n\n### Verification\n```\nSHA256: %s\n```\n\nBLENDER_MIN=%s' \
-            "$TAG" "$ZIP" "$SHA256" "$BLENDER_MIN")
-
-          gh release create "$TAG" "$ZIP" \
-            --title "$TAG" \
-            --notes "$NOTES"
+          python3 tools/stable_release.py "$PUBLISH_MODE" "$TAG" \
+            "dist/$ZIP" dist/archive-metadata.txt --head "$HEAD_SHA"

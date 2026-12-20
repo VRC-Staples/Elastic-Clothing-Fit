@@ -1,54 +1,30 @@
-# panels.py
-# Blender panel definition for Elastic Clothing Fit.
-# Three-tab layout: Fit, Tools, Update.
-# Each tab has pinned controls (always visible) and collapsible sections.
-
 import pathlib
+from textwrap import wrap
 
 import bpy
 from bpy.types import Panel
 
-from . import _meta
-from . import state
-from . import updater
-from .state import _has_blockers_cached, PANEL_CATEGORY
+from . import _meta, fit_session, updater
+from . import avatar_atlas, avatar_bones, avatar_face, avatar_fbx, avatar_import, avatar_materials, avatar_mesh, avatar_pose, avatar_repair
+from .operators import _missing_fit_group
+from .preview_smoothing import is_previous_smoothing
+from .state import PANEL_CATEGORY
 from .properties import _resolve_vg_name
 
 _nightly_path = pathlib.Path(__file__).parent / "_nightly.txt"
 
-# ---------------------------------------------------------------------------
-# Module-level caches — populated at load and refreshed by callbacks.
-# These replace per-draw disk I/O, circular imports, and repeated string
-# formatting that previously ran on every panel redraw.
-# ---------------------------------------------------------------------------
-
-# Blender version string computed once at module load.
-# panels.py is only ever imported inside Blender, so bpy.app.version is
-# available at this point.
 _BLENDER_VERSION_STR: str = "v" + ".".join(str(x) for x in bpy.app.version)
 
-# Cached content of _nightly.txt (None = file absent or unreadable).
-# Updated by _refresh_nightly_content(), called from __init__.register()
-# and from the download-completion callback in updater.py.
 _nightly_content: "str | None" = None
 
-# Cached developer_mode preference value.
-# Written by the BoolProperty update= callback in properties.py so the draw
-# function never has to traverse context.preferences.addons on every redraw.
 _cached_developer_mode: bool = False
 
 
 def _refresh_nightly_content() -> None:
-    """Re-read _nightly.txt and update the module-level cache.
+    """Cache the installed nightly marker, or None if it cannot be read.
 
-    Called once at addon registration (via __init__.register()) and again
-    whenever a download completes (via updater._download_thread).
-    Safe to call from any thread — the GIL makes the single-name rebind atomic.
-
-    Observability: After this function runs, ``panels._nightly_content`` holds
-    the current file contents (or None).  Inspect it in a Python REPL or
-    Blender's Python console to confirm the cache is populated:
-        from elastic_fit import panels; print(panels._nightly_content)
+    The read and assignment are not synchronized. The last refresh to assign
+    its result wins, even if it read the file before another refresh.
     """
     global _nightly_content
     try:
@@ -57,207 +33,204 @@ def _refresh_nightly_content() -> None:
         _nightly_content = None
 
 
-# Populate on module load so the first draw has content available.
 _refresh_nightly_content()
 
 
-def _wrap_text(text, max_chars=40, max_lines=3):
-    """Split text into word-wrapped lines, capped at max_lines."""
-    words = text.split()
-    lines = []
-    current = ""
-    for word in words:
-        if current and len(current) + 1 + len(word) > max_chars:
-            lines.append(current)
-            if len(lines) == max_lines:
-                return lines
-            current = word
-        else:
-            current = (current + " " + word).strip()
-    if current and len(lines) < max_lines:
-        lines.append(current)
-    return lines
+def _message(layout, context, text, icon="INFO"):
+    # Keep the recovery step visible even when the sidebar is narrow.
+    width = context.region.width / context.preferences.system.ui_scale if context.region else 300
+    for i, line in enumerate(wrap(text, width=max(14, int((width - 58) / 7.5)), break_on_hyphens=False)):
+        layout.label(text=line, icon=icon if i == 0 else "NONE")
 
 
-# ---------------------------------------------------------------------------
-# Shared drawing helpers
-# ---------------------------------------------------------------------------
-
-def _draw_mesh_pickers(layout, p, in_preview):
-    box         = layout.box()
-    box.enabled = not in_preview
-    both_set = p.body_obj and p.clothing_obj
-    icon = 'CHECKMARK' if both_set else 'MESH_DATA'
-    box.label(text="Select Meshes", icon=icon)
-    if not p.body_obj or not p.clothing_obj:
-        box.label(text="Pick your avatar body, then the clothing item to fit.", icon='INFO')
-    box.prop(p, "body_obj",     icon='OUTLINER_OB_MESH')
-    box.prop(p, "clothing_obj", icon='MATCLOTH')
-    if p.body_obj and p.clothing_obj and p.body_obj == p.clothing_obj:
-        col = box.column()
-        col.alert = True
-        col.label(text="Body and clothing must be different meshes.", icon='ERROR')
-
-
-def _draw_blocker_warnings(layout, p):
-    if not (p.clothing_obj and p.clothing_obj.type == 'MESH'):
-        return
-    has_sk, blocker_mods = _has_blockers_cached(p.clothing_obj)
-    if not (has_sk or blocker_mods):
-        return
-    warn_box       = layout.box()
-    warn_box.alert = True
-    warn_box.label(text="Blockers Detected", icon='ERROR')
-    if has_sk:
-        sk_count = len(p.clothing_obj.data.shape_keys.key_blocks)
-        warn_box.label(text=f"  {sk_count} shape key(s)", icon='SHAPEKEY_DATA')
-    if blocker_mods:
-        warn_box.label(
-            text=f"  {len(blocker_mods)} modifier(s): {', '.join(blocker_mods[:3])}"
-                 + ("..." if len(blocker_mods) > 3 else ""),
-            icon='MODIFIER',
-        )
-    warn_box.operator("efit.clear_blockers", icon='TRASH')
-
-
-def _draw_action_buttons(layout, p, in_preview):
-    layout.separator()
-    if in_preview:
-        box = layout.box()
-        box.label(text="Preview Active", icon='HIDE_OFF')
-        box.label(text="Adjust sliders to see changes live.")
-        row         = box.row(align=True)
-        row.scale_y = 1.5
-        row.operator("efit.preview_apply",  icon='CHECKMARK', text="Apply")
-        row.operator("efit.preview_cancel", icon='CANCEL',    text="Cancel")
+def _draw_mesh_pickers(layout, p):
+    box = layout.box()
+    box.prop(p, "body_obj", icon="OUTLINER_OB_MESH")
+    box.prop(p, "clothing_obj", icon="MATCLOTH")
+    if not p.body_obj and not p.clothing_obj:
+        box.label(text="Pick the body, then the clothing.", icon="INFO")
+    elif not p.body_obj:
+        box.label(text="Pick the body to fit onto.", icon="INFO")
+    elif not p.clothing_obj:
+        box.label(text="Pick the clothing to reshape.", icon="INFO")
+    elif p.body_obj.type != "MESH" or p.clothing_obj.type != "MESH":
+        box.label(text="Choose two mesh objects.", icon="ERROR")
+    elif p.body_obj == p.clothing_obj:
+        row = box.row()
+        row.alert = True
+        row.label(text="Choose two different meshes.", icon="ERROR")
     else:
-        cloth    = p.clothing_obj
-        has_fit  = bool(
-            cloth and (
-                cloth.name in state._efit_originals
-                or "_efit_originals" in cloth
-            )
-        )
-        fit_row         = layout.row()
-        fit_row.scale_y = 1.5
-        fit_row.operator("efit.fit", icon='CHECKMARK')
-        rm_row         = layout.row()
-        rm_row.scale_y = 1.0
-        rm_row.enabled = has_fit
-        rm_row.operator("efit.remove", icon='X')
+        return True
+    return False
+
+
+def _draw_fit_blockers(layout, context, p):
+    cloth = p.clothing_obj
+    if fit_session.has_live_preview():
+        owner = context.window_manager.efit_preview_scene
+        _message(layout, context, f"Finish Preview in scene {owner.name} first." if owner else "Finish Preview in the other scene first.")
+        return True
+    for obj in (cloth, p.body_obj):
+        if obj.name not in context.view_layer.objects:
+            _message(layout, context, f"Include {obj.name} in this view layer first.", "ERROR")
+            return True
+    if not fit_session.private_clothing(cloth):
+        _message(layout, context, "Make the clothing and its mesh local and single-user before fitting.", "ERROR")
+        return True
+    keys, modifiers = fit_session.fit_blockers(cloth)
+    if keys or modifiers:
+        box = layout.box()
+        box.label(text="Fit needs a clean mesh.", icon="ERROR")
+        if keys:
+            box.label(text=f"Shape keys: {len(cloth.data.shape_keys.key_blocks)}", icon="SHAPEKEY_DATA")
+        if modifiers:
+            _message(box, context, f"Modifiers: {', '.join(mod.name for mod in modifiers)}", "MODIFIER")
+        box.label(text="Save a copy first.", icon="INFO")
+        box.label(text="Clearing deletes these items.")
+        box.operator("efit.clear_blockers", text="Clear Blockers...", icon="TRASH")
+        return True
+    if not p.cleanup and any(is_previous_smoothing(mod) for mod in cloth.modifiers):
+        _message(layout, context, "Resolve the old smoothing modifier or enable Replace Previous under Advanced Settings.", "ERROR")
+        return True
+    if p.fit_solver == "CONSTRAINED":
+        for name in (p.seam_group, p.rigid_group, p.clearance_group):
+            if name and cloth.vertex_groups.get(name) is None:
+                _message(layout, context, f"Group {name} is missing. Change or clear it under Seams, Rigid Parts and Gaps.", "ERROR")
+                return True
+    elif p.fit_mode == "FULL":
+        if any(cloth.vertex_groups.get(row.group_name) is None for row in p.detail_groups):
+            _message(layout, context, "In Shape Preservation, choose a group for each rigid detail or remove the row.", "ERROR")
+            return True
+    return False
+
+
+def _draw_preview_actions(layout, context, cloth, status):
+    box = layout.box()
+    box.label(text=f"Preview: {cloth.name}", icon="HIDE_OFF")
+    error = status.error
+    if not error and not fit_session.private_clothing(cloth):
+        error = "The clothing now shares its mesh. Cancel before making it single-user."
+    if not error and cloth.name not in context.view_layer.objects:
+        error = "Switch to the clothing's view layer to apply."
+    if error:
+        warning = box.column(align=True)
+        warning.alert = True
+        if status.smoothing_conflict:
+            warning.label(text="Preview smoothing changed.", icon="ERROR")
+        else:
+            warning.label(text="Apply unavailable.", icon="ERROR")
+            if status.error and not cloth.data.shape_keys:
+                box.label(text="Showing the last valid fit.")
+        _message(box, context, error)
+    else:
+        box.label(text="Apply keeps the fit.")
+        box.label(text="Cancel restores the starting fit.")
+    row = box.row(align=True)
+    row.scale_y = 1.4
+    apply = row.row(align=True)
+    apply.enabled = not error
+    apply.operator("efit.preview_apply", icon="CHECKMARK", text="Apply")
+    cancel = row.row(align=True)
+    cancel.enabled = not status.smoothing_conflict and not cloth.data.shape_keys
+    cancel.operator("efit.preview_cancel", icon="CANCEL", text="Cancel")
 
 
 def _collapsible(layout, p, prop_name):
-    """Draw a collapsible toggle row. Returns True if expanded."""
     row = layout.row()
     row.prop(
-        p, prop_name,
-        icon='TRIA_DOWN' if getattr(p, prop_name) else 'TRIA_RIGHT',
+        p,
+        prop_name,
+        icon="TRIA_DOWN" if getattr(p, prop_name) else "TRIA_RIGHT",
         emboss=False,
     )
     return getattr(p, prop_name)
 
 
 def _section(layout, p, prop_name, draw_fn, *args):
-    """Box with a collapsible header; calls draw_fn(box, *args) when expanded."""
-    box      = layout.box()
+    box = layout.box()
     expanded = _collapsible(box, p, prop_name)
     if expanded:
         draw_fn(box, *args)
 
 
-# ---------------------------------------------------------------------------
-# Section content helpers
-# ---------------------------------------------------------------------------
-
 def _draw_fit_settings(layout, p, in_preview):
     col = layout.column(align=True)
-    col.prop(p, "fit_amount")
+    col.prop(p, "fit_amount", slider=True)
     col.prop(p, "offset")
-    row         = col.row()
-    row.enabled = not in_preview
-    row.prop(p, "proxy_triangles")
-    row         = col.row()
-    row.enabled = not in_preview
-    row.prop(p, "preserve_uvs")
-    row         = col.row()
-    row.enabled = not in_preview
-    row.prop(p, "use_proxy_hull")
+    if not in_preview:
+        layout.separator()
+        layout.prop(p, "proxy_triangles")
+        layout.prop(p, "preserve_uvs")
+        layout.prop(p, "use_proxy_hull")
 
 
 def _draw_proximity_falloff(layout, p, in_preview):
-    """Draw the Proximity Falloff block with three states:
-      - use_proximity_falloff off: only the checkbox shown
-      - on, use_proximity_group_tuning off (or no groups): global controls + tuning checkbox
-      - on, use_proximity_group_tuning on, 1+ groups: per-group rows; global controls hidden
-    """
     layout.prop(p, "use_proximity_falloff")
     if not p.use_proximity_falloff:
         return
 
-    sub = layout.row()
-    sub.separator(factor=1.0)
-    sub.prop(p, "use_proximity_group_tuning")
-
-    if p.use_proximity_group_tuning and len(p.proximity_groups) > 0:
-        # Per-group mode: draw one sub-box per group entry.
-        header         = layout.row(align=True)
-        header.scale_y = 0.6
-        header.label(text="Vertex Group")
-        header.label(text="Settings")
+    if not in_preview or p.proximity_groups:
+        layout.prop(p, "use_proximity_group_tuning")
+    if not in_preview and p.use_proximity_group_tuning and not p.proximity_groups:
+        layout.label(text="No groups. Global settings apply.", icon="INFO")
+    if p.use_proximity_group_tuning and p.proximity_groups:
         for i, pg in enumerate(p.proximity_groups):
-            grp_box = layout.box()
-            row = grp_box.row(align=True)
-            name_col         = row.column()
-            name_col.enabled = not in_preview
-            name_col.prop(pg, "group_name", text="")
-            rm_col         = row.column()
-            rm_col.enabled = not in_preview
-            op             = rm_col.operator("efit.proximity_group_remove", text="", icon='REMOVE')
-            op.index       = i
-            col = grp_box.column(align=True)
-            col.prop(pg, "proximity_mode")
-            col.prop(pg, "proximity_start")
-            col.prop(pg, "proximity_end")
-            col.prop(pg, "proximity_curve")
-        add_row         = layout.row()
-        add_row.enabled = not in_preview
-        add_row.operator("efit.proximity_group_add", text="Add Group", icon='ADD')
+            box = layout.box()
+            _group_picker(box, pg, "efit.proximity_group_remove", i, in_preview)
+            _falloff_fields(box, pg)
     else:
-        if p.use_proximity_group_tuning:
-            # Intermediate state: tuning enabled but no groups defined yet.
-            layout.label(text="Add a group to override global settings.", icon='INFO')
-        # Global fallback controls — always shown so the user can pre-set
-        # values before adding groups.
-        col = layout.column(align=True)
-        col.prop(p, "proximity_mode")
-        col.prop(p, "proximity_start")
-        col.prop(p, "proximity_end")
-        col.prop(p, "proximity_curve")
-        if p.use_proximity_group_tuning:
-            add_row         = layout.row()
-            add_row.enabled = not in_preview
-            add_row.operator("efit.proximity_group_add", text="Add Group", icon='ADD')
+        _falloff_fields(layout, p)
+    if p.use_proximity_group_tuning and not in_preview:
+        layout.operator("efit.proximity_group_add", text="Add Group", icon="ADD")
+
+
+def _falloff_fields(layout, settings):
+    col = layout.column(align=True)
+    col.prop(settings, "proximity_mode")
+    col.prop(settings, "proximity_start")
+    col.prop(settings, "proximity_end")
+    col.prop(settings, "proximity_curve")
+
+
+def _group_picker(layout, entry, remove, index, in_preview):
+    if in_preview:
+        layout.label(text=entry.group_name or "No group selected", icon="GROUP_VERTEX")
+    else:
+        row = layout.row(align=True)
+        row.prop(entry, "group_name", text="")
+        row.operator(remove, text="", icon="REMOVE").index = index
 
 
 def _draw_shape_preservation(layout, p, in_preview):
     col = layout.column(align=True)
     col.prop(p, "smooth_factor")
     col.prop(p, "smooth_iterations")
+    if p.fit_solver == "CLASSIC" and p.fit_mode == "FULL":
+        if p.detail_groups:
+            layout.label(text="One group per bow or accessory.")
+        for i, detail in enumerate(p.detail_groups):
+            box = layout.box()
+            _group_picker(box, detail, "efit.detail_group_remove", i, in_preview)
+            box.prop(detail, "detail_gap")
+        if not in_preview:
+            layout.operator("efit.detail_group_add", icon="ADD")
+    elif p.detail_groups:
+        layout.label(text="Rigid details off in this mode", icon="INFO")
+    layout.separator()
     _draw_proximity_falloff(layout, p, in_preview)
 
 
 def _draw_preserve_group(layout, p, in_preview):
-    if p.clothing_obj and p.clothing_obj.type == 'MESH':
-        row         = layout.row()
+    if p.clothing_obj and p.clothing_obj.type == "MESH":
+        row = layout.row()
         row.enabled = not in_preview
         row.prop(p, "preserve_group", text="Group")
         if _resolve_vg_name(p.preserve_group):
             col = layout.column(align=True)
-            col.prop(p, "follow_strength")
+            col.prop(p, "follow_strength", slider=True)
             col.prop(p, "follow_neighbors")
     else:
-        layout.label(text="Select clothing first", icon='INFO')
+        layout.label(text="Select clothing first", icon="INFO")
 
 
 def _draw_displacement_smoothing(layout, p):
@@ -273,278 +246,292 @@ def _draw_displacement_smoothing(layout, p):
         col.prop(p, "laplacian_iterations")
 
 
-def _draw_offset_fine_tuning(layout, p, in_preview):
-    if p.offset_groups:
-        header         = layout.row(align=True)
-        header.scale_y = 0.6
-        header.label(text="Vertex Group")
-        header.label(text="Influence")
-    for i, og in enumerate(p.offset_groups):
-        row              = layout.row(align=True)
-        name_col         = row.column()
-        name_col.enabled = not in_preview
-        name_col.prop(og, "group_name", text="")
-        row.prop(og, "influence", text="")
-        rm_col         = row.column()
-        rm_col.enabled = not in_preview
-        op             = rm_col.operator("efit.offset_group_remove", text="", icon='REMOVE')
-        op.index       = i
-    add_row         = layout.row()
-    add_row.enabled = not in_preview
-    add_row.operator("efit.offset_group_add", text="Add Group", icon='ADD')
+def _draw_influences(layout, p, in_preview):
+    exclusive = p.fit_mode == "EXCLUSIVE"
+    entries = p.exclusive_groups if exclusive else p.offset_groups
+    kind = "exclusive" if exclusive else "offset"
+    if entries:
+        layout.label(text="100% uses the current Offset.")
+        if not p.offset:
+            layout.label(text="Raise Offset to use Influence.", icon="INFO")
+    for i, entry in enumerate(entries):
+        col = layout.column(align=True)
+        _group_picker(col, entry, f"efit.{kind}_group_remove", i, in_preview)
+        col.prop(entry, "influence")
+    if not in_preview:
+        layout.operator(f"efit.{kind}_group_add", text="Add Group", icon="ADD")
 
 
 def _draw_misc(layout, p):
     layout.prop(p, "cleanup")
-    layout.operator("efit.reset_defaults", icon='LOOP_BACK')
+    layout.operator("efit.reset_defaults", icon="LOOP_BACK")
 
 
 def _draw_armature_display(layout, p):
+    layout.label(text="Select the armature to show.", icon="ARMATURE_DATA")
     col = layout.column(align=True)
     col.prop(p, "armature_display_type")
     col.prop(p, "armature_show_in_front")
     layout.separator()
-    layout.operator("efit.armature_display", icon='ARMATURE_DATA')
+    layout.operator("efit.armature_display", icon="ARMATURE_DATA")
 
 
 def _draw_merge_armatures(layout, p):
+    layout.label(text="Keep Base. Check both rigs.", icon="INFO")
     col = layout.column(align=True)
-    col.prop(p, "merge_source_armature", icon='ARMATURE_DATA')
-    col.prop(p, "merge_target_armature", icon='ARMATURE_DATA')
+    col.prop(p, "merge_source_armature", icon="ARMATURE_DATA")
+    col.prop(p, "merge_target_armature", icon="ARMATURE_DATA")
     layout.separator()
     col = layout.column(align=True)
     col.prop(p, "merge_bones")
     col.prop(p, "merge_align_first")
     layout.separator()
-    layout.operator("efit.merge_armatures", icon='CONSTRAINT_BONE')
+    if p.merge_source_armature and p.merge_source_armature == p.merge_target_armature:
+        layout.label(text="Choose two different rigs.", icon="ERROR")
+    layout.operator("efit.merge_armatures", text="Merge Armatures" if p.merge_bones else "Reparent Meshes", icon="CONSTRAINT_BONE")
 
 
-def _draw_mesh_split(layout, p):
+def _draw_mesh_split(layout, p, active):
+    if not active or active.type != "MESH":
+        layout.label(text="Select a mesh to split.", icon="INFO")
     layout.prop(p, "mesh_split_mode")
-    if p.mesh_split_mode == 'BY_VERTEX_GROUP':
-        layout.prop(p, "mesh_split_group", text="Group", icon='GROUP_VERTEX')
+    if p.mesh_split_mode == "BY_VERTEX_GROUP" and active and active.type == "MESH":
+        layout.prop_search(p, "mesh_split_group", active, "vertex_groups", text="Group")
     layout.separator()
-    layout.operator("efit.mesh_split", icon='MESH_DATA')
+    layout.operator("efit.mesh_split", icon="MESH_DATA")
 
 
 def _draw_mesh_join(layout, p):
+    layout.label(text="Select two or more meshes.", icon="INFO")
+    layout.label(text="The active mesh stays.")
     layout.prop(p, "mesh_join_merge")
     if p.mesh_join_merge:
         layout.prop(p, "mesh_join_threshold")
     layout.separator()
-    layout.operator("efit.mesh_join", icon='OBJECT_DATA')
+    layout.operator("efit.mesh_join", icon="OBJECT_DATA")
 
 
-def _tools_tab(layout, p):
-    layout.label(text="Mesh and armature utilities.", icon='TOOL_SETTINGS')
-    _section(layout, p, 'show_armature_display', _draw_armature_display, p)
-    _section(layout, p, 'show_merge_armatures',  _draw_merge_armatures,  p)
-    _section(layout, p, 'show_mesh_split',        _draw_mesh_split,       p)
-    _section(layout, p, 'show_mesh_join',         _draw_mesh_join,        p)
+def _draw_material_tools(layout):
+    avatar_materials.draw(layout)
+    avatar_atlas.draw(layout)
 
 
-def _draw_exclusive_groups(layout, p, in_preview):
-    layout.label(text="Groups to Fit", icon='GROUP_VERTEX')
-    if p.exclusive_groups:
-        header         = layout.row(align=True)
-        header.scale_y = 0.6
-        header.label(text="Vertex Group")
-        header.label(text="Influence")
-    for i, eg in enumerate(p.exclusive_groups):
-        row              = layout.row(align=True)
-        name_col         = row.column()
-        name_col.enabled = not in_preview
-        name_col.prop(eg, "group_name", text="")
-        row.prop(eg, "influence", text="")
-        rm_col         = row.column()
-        rm_col.enabled = not in_preview
-        op             = rm_col.operator("efit.exclusive_group_remove", text="", icon='REMOVE')
-        op.index       = i
-    add_row         = layout.row()
-    add_row.enabled = not in_preview
-    add_row.operator("efit.exclusive_group_add", text="Add Group", icon='ADD')
+def _tools_tab(layout, p, active):
+    files = layout.box()
+    files.label(text="Import and export", icon="FILE_FOLDER")
+    avatar_fbx.draw(files)
+    avatar_import.draw(files)
+    files.operator("efit.import_avatar_zip", icon="IMPORT")
+
+    layout.label(text=f"Active: {active.name}" if active else "No active object", icon="OBJECT_DATA")
+    layout.operator("efit.fit_to_shape_key", icon="SHAPEKEY_DATA")
+    layout.operator("efit.reduce_avatar", icon="MOD_DECIM")
+
+    layout.label(text="Mesh and avatar", icon="MESH_DATA")
+    _section(layout, p, "show_mesh_split", _draw_mesh_split, p, active)
+    _section(layout, p, "show_mesh_join", _draw_mesh_join, p)
+    _section(layout, p, "show_mesh_cleanup", avatar_mesh.draw)
+    _section(layout, p, "show_avatar_repair", avatar_repair.draw)
+    _section(layout, p, "show_material_tools", _draw_material_tools)
+
+    layout.label(text="Rig and expressions", icon="ARMATURE_DATA")
+    _section(layout, p, "show_armature_display", _draw_armature_display, p)
+    _section(layout, p, "show_merge_armatures", _draw_merge_armatures, p)
+    _section(layout, p, "show_bone_tools", avatar_bones.draw)
+    _section(layout, p, "show_pose_tools", avatar_pose.draw)
+    _section(layout, p, "show_face_tools", avatar_face.draw)
 
 
 def _draw_update_tab(layout, context):
     p = context.scene.efit_props
     s = updater.get_state()
 
-    # --- version header ---
-    # _meta.ADDON_VERSION is set from bl_info by __init__.register(); falls back
-    # to the placeholder (1,0,4) only if panels.py is imported before register().
     version_str = "v" + ".".join(str(x) for x in _meta.ADDON_VERSION)
-    # _nightly_content is populated at module load and after each download; no
-    # disk I/O occurs inside this draw function.
     nightly_ts = _nightly_content
     if nightly_ts:
         parts = nightly_ts.split()
         ts_part = parts[0] if parts else nightly_ts
-        commit_part = parts[1] if len(parts) > 1 else ''
+        commit_part = parts[1] if len(parts) > 1 else ""
         if len(ts_part) >= 8 and ts_part[:8].isdigit():
             d = ts_part[:8]
             display_date = f"{d[:4]}-{d[4:6]}-{d[6:8]}"
         else:
             display_date = ts_part
-        suffix = f"-nightly ({display_date})"
-        if commit_part:
-            suffix += f" [{commit_part}]"
-        version_str += suffix
     split = layout.split(factor=0.4)
-    split.label(text="Addon")
+    split.label(text="ECF")
     split.label(text=version_str)
+    if nightly_ts:
+        layout.label(text=f"Nightly: {display_date}  {commit_part[:8]}")
     split = layout.split(factor=0.4)
     split.label(text="Blender")
-    # _BLENDER_VERSION_STR is computed once at module load — no per-draw format.
     split.label(text=_BLENDER_VERSION_STR)
     layout.separator()
 
-    # --- nightly channel toggle (developer mode only) ---
-    # _cached_developer_mode is kept current by the BoolProperty update= callback
-    # in properties.py; no preferences.addons traversal per redraw.
     developer_mode = _cached_developer_mode
     if developer_mode:
-        layout.prop(p, "use_nightly_channel")
+        layout.prop(p, "use_nightly_channel", text="Use nightly builds")
         if updater._is_dev_mode():
             layout.prop(p, "dev_update_url")
         layout.separator()
     elif p.use_nightly_channel:
-        # Already opted in before dev mode was introduced — keep it visible so
-        # the user can turn it off, but add a note about where the setting lives.
-        layout.prop(p, "use_nightly_channel")
-        layout.label(text="Enable Developer Mode in Preferences to manage this.", icon='INFO')
+        layout.prop(p, "use_nightly_channel", text="Use nightly builds")
+        _message(layout, context, "Enable Developer Mode in Preferences to manage nightly builds.")
         layout.separator()
 
-    if s['status'] == 'checking':
-        layout.label(text="Checking for updates...", icon='SORTTIME')
+    if s["transfer_tag"]:
+        fraction = min(1.0, max(0.0, s["progress"]))
+        layout.label(text=f"Downloading {s['transfer_tag']}... {int(fraction * 100)}%", icon="SORTTIME")
+        if hasattr(layout, "progress"):
+            layout.progress(factor=fraction, type="BAR")
 
-    elif s['status'] == 'up_to_date':
+    if s["status"] == "checking":
+        layout.label(text="Checking for updates...", icon="SORTTIME")
+
+    elif s["status"] == "up_to_date":
         row = layout.row()
-        row.label(text="Up to date.", icon='CHECKMARK')
-        row.operator("efit.check_update", text="", icon='FILE_REFRESH')
+        row.label(text="Up to date.", icon="CHECKMARK")
+        row.operator("efit.check_update", text="", icon="FILE_REFRESH")
 
-    elif s['status'] == 'available':
-        layout.label(text=f"Update available: {s['tag']}", icon='ERROR')
-        if s.get('blender_blocked'):
-            req = s['blender_min_required']
-            req_str = '.'.join(str(x) for x in req)
-            layout.label(text=f"Requires Blender {req_str} or later.", icon='ERROR')
-        dl_col = layout.column()
-        dl_col.enabled = not s.get('blender_blocked', False)
-        dl_col.operator("efit.download_update",
-                        text=f"Download {s['tag']}", icon='IMPORT')
-        layout.operator("efit.check_update", text="Re-check", icon='FILE_REFRESH')
+    elif s["status"] == "available":
+        layout.label(text=f"Update available: {s['tag']}", icon="INFO")
+        if s["blender_blocked"] and (req := s["blender_min_required"]) is not None:
+            req_str = ".".join(str(x) for x in req)
+            layout.label(text=f"Requires Blender {req_str} or later.", icon="ERROR")
+        if not s["transfer_tag"]:
+            dl_col = layout.column()
+            dl_col.enabled = s["can_download"]
+            dl_col.operator("efit.download_update", text=f"Download {s['tag']}", icon="IMPORT")
+        layout.operator("efit.check_update", text="Re-check", icon="FILE_REFRESH")
 
-    elif s['status'] == 'downloading':
-        pct = int(s['progress'] * 100)
-        layout.label(text=f"Downloading... {pct}%", icon='SORTTIME')
+    elif s["status"] == "error":
+        _message(layout, context, s["error"], "ERROR")
+        layout.operator("efit.check_update", text="Try Again", icon="FILE_REFRESH")
 
-    elif s['status'] == 'ready':
-        layout.label(text=f"{s['tag']} downloaded.", icon='INFO')
-        has_filepath = bool(bpy.data.filepath)
-        if has_filepath:
+    elif s["status"] not in {"downloading", "ready"}:
+        layout.operator("efit.check_update", text="Check for Updates", icon="FILE_REFRESH")
+
+    if s["install_tag"]:
+        layout.label(text=f"{s['install_tag']} downloaded.", icon="INFO")
+        if bpy.data.filepath:
             if bpy.data.is_dirty:
                 layout.prop(p, "update_save_file")
             layout.prop(p, "update_reopen_file")
         else:
-            warn       = layout.box()
+            warn = layout.box()
             warn.alert = True
-            warn.label(text="Your .blend file is untitled and unsaved.", icon='ERROR')
-            warn.label(text="Save before restarting or lose work.")
-        layout.operator("efit.install_restart",
-                        text="Restart and Install", icon='LOOP_BACK')
+            warn.label(text="Untitled and unsaved.", icon="ERROR")
+            _message(warn, context, "Save the file first. Restarting discards unsaved work.")
+        layout.operator("efit.install_restart", text="Restart and Install", icon="LOOP_BACK")
 
-    elif s['status'] == 'error':
-        lines = _wrap_text("Error: " + s['error'], max_chars=40, max_lines=3)
-        for i, line in enumerate(lines):
-            layout.label(text=line, icon='ERROR' if i == 0 else 'NONE')
-        layout.operator("efit.check_update", text="Try Again", icon='FILE_REFRESH')
 
+def _constraint_groups(layout, p):
+    for name in ("seam_group", "rigid_group", "clearance_group"):
+        field = layout.column(align=True)
+        field.label(text=p.bl_rna.properties[name].name)
+        field.prop_search(p, name, p.clothing_obj, "vertex_groups", text="")
+
+
+def _clearance_controls(layout, p, in_preview):
+    box = layout.box()
+    if not in_preview:
+        box.label(text="Gap checks need a closed body.", icon="INFO")
+    box.prop(p, "minimum_clearance")
+    if not in_preview and p.clothing_obj:
+        _section(box, p, "show_constraint_groups", _constraint_groups, p)
+    if p.clearance_group:
+        box.label(text=p.clearance_group, icon="GROUP_VERTEX")
+        box.prop(p, "region_clearance")
+    box.prop(p, "repair_strain", slider=True)
+
+
+def _draw_setup(layout, p, context):
+    ready = _draw_mesh_pickers(layout, p)
+    blocked = not ready or _draw_fit_blockers(layout, context, p)
+    layout.row(align=True).prop(p, "fit_solver", expand=True)
+    if p.fit_solver == "CONSTRAINED":
+        _clearance_controls(layout, p, False)
     else:
-        row = layout.row()
-        row.label(text="", icon='CHECKMARK')
-        row.operator("efit.check_update", text="Check for Updates", icon='FILE_REFRESH')
+        layout.label(text="For clipping, try Constrained.", icon="INFO")
+    layout.prop(p, "use_exclusive_mode", text="Fit only listed groups")
+    if p.fit_mode == "EXCLUSIVE":
+        box = layout.box()
+        box.label(text="Groups to Fit", icon="GROUP_VERTEX")
+        box.label(text="Other vertices stay in place.")
+        if p.clothing_obj and _missing_fit_group(p):
+            box.label(text="Choose a clothing group.", icon="INFO")
+            blocked = True
+        _draw_influences(box, p, False)
+
+    if fit_session.can_remove(p.clothing_obj):
+        _message(layout, context, "Starting another fit replaces the Saved fit. Remove Fit first to start from the original.")
+        layout.operator("efit.remove", icon="LOOP_BACK")
+    fit = layout.row()
+    fit.scale_y = 1.5
+    fit.enabled = not blocked
+    fit.operator("efit.fit", text="Fit Clothing (Preview)", icon="HIDE_OFF")
+    if p.fit_solver == "CONSTRAINED":
+        pose = layout.column(align=True)
+        pose.operator("efit.check_pose", icon="VIEWZOOM")
+        pose.operator("efit.corrective", icon="DUPLICATE")
 
 
-# ---------------------------------------------------------------------------
-# Tab content functions
-# ---------------------------------------------------------------------------
-
-def _draw_exclusive_mode_warning(layout):
-    """Warning box shown when exclusive vertex group mode is active."""
-    warn       = layout.box()
-    warn.alert = True
-    warn.label(text="Exclusive Vertex Group Mode Active", icon='INFO')
-    warn.label(text="Only vertices in the listed groups")
-    warn.label(text="will be moved by the fit.")
-
-
-def _full_tab(layout, p, in_preview):
-    _draw_mesh_pickers(layout, p, in_preview)
-    _draw_blocker_warnings(layout, p)
-
-    # Exclusive mode toggle — sits between pickers and action buttons.
-    layout.separator()
-    row         = layout.row(align=True)
-    row.enabled = not in_preview
-    row.prop(p, "use_exclusive_mode", toggle=True, icon='GROUP_VERTEX')
-
-    is_exclusive = p.fit_mode == 'EXCLUSIVE'
-
-    if is_exclusive:
-        _draw_exclusive_mode_warning(layout)
-        _draw_exclusive_groups(layout, p, in_preview)
-
-    _draw_action_buttons(layout, p, in_preview)
-
-    layout.separator()
-
-    _section(layout, p, 'show_fit_settings',      _draw_fit_settings,       p, in_preview)
-    _section(layout, p, 'show_shape_preservation', _draw_shape_preservation, p, in_preview)
-    if not is_exclusive:
-        _section(layout, p, 'show_preserve_group', _draw_preserve_group, p, in_preview)
+def _full_tab(layout, p, context, live):
+    in_preview = live is not None
+    is_exclusive = p.fit_mode == "EXCLUSIVE"
+    if in_preview:
+        cloth, preview = live
+        status = preview.status(cloth)
+        _draw_preview_actions(layout, context, cloth, status)
+        if status.smoothing_conflict:
+            return
+    else:
+        _draw_setup(layout, p, context)
 
     layout.separator()
+    _section(layout, p, "show_fit_settings", _draw_fit_settings, p, in_preview)
+    if in_preview:
+        if p.fit_solver == "CONSTRAINED":
+            _clearance_controls(layout, p, True)
+        if is_exclusive:
+            _draw_influences(layout.box(), p, True)
+    _section(layout, p, "show_shape_preservation", _draw_shape_preservation, p, in_preview)
+    if not is_exclusive and (not in_preview or p.preserve_group):
+        _section(layout, p, "show_preserve_group", _draw_preserve_group, p, in_preview)
 
-    if _collapsible(layout, p, 'show_advanced'):
-        _section(layout, p, 'show_displacement_smoothing', _draw_displacement_smoothing, p)
-        _section(layout, p, 'show_offset_fine_tuning',     _draw_offset_fine_tuning,     p, in_preview)
-        _section(layout, p, 'show_misc',                   _draw_misc,                   p)
+    if _collapsible(layout, p, "show_advanced"):
+        _section(layout, p, "show_displacement_smoothing", _draw_displacement_smoothing, p)
+        if not is_exclusive and (not in_preview or p.offset_groups):
+            _section(layout, p, "show_offset_fine_tuning", _draw_influences, p, in_preview)
+        if not in_preview:
+            _section(layout, p, "show_misc", _draw_misc, p)
 
-
-# ---------------------------------------------------------------------------
-# Panel
-# ---------------------------------------------------------------------------
 
 class SVRC_PT_elastic_fit(Panel):
-    bl_label       = "Elastic Clothing Fit"
-    bl_idname      = "SVRC_PT_elastic_fit"
-    bl_space_type  = 'VIEW_3D'
-    bl_region_type = 'UI'
-    bl_category    = PANEL_CATEGORY
-    bl_order       = 1
+    bl_label = "Elastic Clothing Fit"
+    bl_idname = "SVRC_PT_elastic_fit"
+    bl_space_type = "VIEW_3D"
+    bl_region_type = "UI"
+    bl_category = PANEL_CATEGORY
+    bl_order = 1
 
     def draw(self, context):
-        layout     = self.layout
-        p          = context.scene.efit_props
-        in_preview = bool(state._efit_cache)
-
-        if in_preview:
-            alert_row       = layout.row()
-            alert_row.alert = True
-            alert_row.label(
-                text="Preview Mode — Adjust sliders, then Apply or Cancel",
-                icon='HIDE_OFF',
-            )
-
-        row         = layout.row(align=True)
-        row.enabled = not in_preview
-        row.prop(p, "ui_tab", expand=True)
-
+        layout = self.layout
+        p = context.scene.efit_props
+        live = fit_session.current(context)
+        # F3 and scripts can start Preview from any tab. Always expose its exit.
+        if live is not None:
+            _full_tab(layout, p, context, live)
+            return
+        manager = context.window_manager
+        if fit_session.has_live_preview() and manager.efit_preview_scene == context.scene:
+            cloth = manager.efit_preview_clothing
+            _message(layout, context, f"Restore the original mesh and vertex count on {cloth.name} to resume Preview. Otherwise, undo back to before Fit.", "ERROR")
+            return
+        layout.row(align=True).prop(p, "ui_tab", expand=True)
         layout.separator()
-
-        if p.ui_tab == 'FULL':
-            _full_tab(layout, p, in_preview)
-        elif p.ui_tab == 'TOOLS':
-            _tools_tab(layout, p)
-        elif p.ui_tab == 'UPDATE':
+        if p.ui_tab == "FULL":
+            _full_tab(layout, p, context, None)
+        elif p.ui_tab == "TOOLS":
+            _tools_tab(layout, p, context.active_object)
+        elif p.ui_tab == "UPDATE":
             _draw_update_tab(layout, context)

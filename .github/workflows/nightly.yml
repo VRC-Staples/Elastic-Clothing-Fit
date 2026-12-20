@@ -2,20 +2,116 @@ name: Nightly Dev Build
 
 on:
   schedule:
-    - cron: '0 2 * * *' # 2am UTC every day
+    - cron: '0 2 * * *'   # 2am UTC every day
+  push:
+    branches:
+      - dev
   workflow_dispatch:
 
 permissions: {}
 
 jobs:
-  dispatch-dev:
-    # GitHub starts scheduled workflows on main. Build and publish only on dev.
-    if: github.ref == 'refs/heads/main'
+  source:
+    # Scheduled runs start on the default branch. Resolve dev once for the entire run.
+    if: github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     permissions:
-      actions: write
+      contents: read
+    outputs:
+      sha: ${{ steps.checkout.outputs.commit }}
     steps:
-      - name: Start the tested nightly workflow on dev
+      - id: checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.ref == 'refs/heads/dev' && github.sha || 'refs/heads/dev' }}
+          persist-credentials: false
+
+  nightly:
+    needs: source
+    permissions:
+      contents: read
+    uses: ./.github/workflows/build.yml
+    with:
+      source_sha: ${{ needs.source.outputs.sha }}
+      nightly: true
+
+  publish-nightly:
+    runs-on: ubuntu-latest
+    concurrency:
+      group: publish-nightly
+      cancel-in-progress: false
+    needs: [source, nightly]
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout nightly verifier
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ needs.source.outputs.sha }}
+          fetch-depth: 5
+          persist-credentials: false
+
+      - name: Download nightly release artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          artifact-ids: ${{ needs.nightly.outputs.archive_id }}
+          path: dist
+
+      - name: Publish rolling nightly release
         env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh workflow run nightly.yml --repo "$GITHUB_REPOSITORY" --ref dev
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SOURCE_SHA: ${{ needs.source.outputs.sha }}
+        run: |
+          shopt -s nullglob
+          zips=(dist/ElasticClothingFit-v*-nightly-*.zip)
+          if [[ ${#zips[@]} != 1 ]]; then
+            echo "::error::Expected exactly one nightly zip artifact."
+            exit 1
+          fi
+          ZIP=${zips[0]}
+          archive_notes=$(python3 tools/release_metadata.py \
+            "$ZIP" dist/archive-metadata.txt)
+
+          if [[ "$(gh api "repos/$GITHUB_REPOSITORY/commits/dev" --jq .sha)" != "$SOURCE_SHA" ]]; then
+            echo "::notice::dev advanced during verification. Skipping the older build."
+            exit 0
+          fi
+
+          RECENT_COMMITS=$(git log -5 --pretty=format:"- %s" HEAD)
+          run_url="https://github.com/$GITHUB_REPOSITORY/actions/runs"
+          warning='This is a nightly development build.'
+          warning="$warning It may contain bugs and instability."
+          NOTES=$(cat <<EOF
+          > [!WARNING]
+          > $warning
+
+          Auto-built from \`dev\` @ $SOURCE_SHA
+
+          Auto-build Run Status: $run_url/$GITHUB_RUN_ID
+
+          $archive_notes
+
+          ### Recent changes
+          $RECENT_COMMITS
+
+          [View all commits](https://github.com/$GITHUB_REPOSITORY/commits/dev)
+          EOF
+          )
+
+          title="Nightly Dev Build $(date -u '+%Y-%m-%d')"
+          previous="$RUNNER_TEMP/nightly-assets"
+          if gh api "repos/$GITHUB_REPOSITORY/releases/tags/nightly" \
+              --jq '.assets[] | select(.name | test("^ElasticClothingFit-v[0-9.]+-nightly-[0-9]+[.]zip$")) | .id' > "$previous"; then
+            # Upload first. A failed upload must not remove yesterday's build.
+            gh release upload nightly "$ZIP"
+            gh api --method PATCH "repos/$GITHUB_REPOSITORY/git/refs/tags/nightly" \
+              -f sha="$SOURCE_SHA" -F force=true
+            gh release edit nightly --title "$title" --notes "$NOTES" --prerelease
+            while read -r id; do
+              gh api --method DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$id"
+            done < "$previous"
+          else
+            gh release create nightly "$ZIP" --title "$title" --notes "$NOTES" \
+              --prerelease --target "$SOURCE_SHA"
+          fi

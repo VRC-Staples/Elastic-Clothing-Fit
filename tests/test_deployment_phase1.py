@@ -1,10 +1,6 @@
-# tests/test_deployment_phase1.py
-#
 # Deployment test Phase 1: install, enable, verify, disable, verify cleanup, uninstall.
-#
 # Run via:
 #   blender --background --python tests/test_deployment_phase1.py -- --zip <path>
-#
 # Prints [PASS] / [FAIL] lines to stdout.
 
 import os
@@ -12,10 +8,6 @@ import sys
 
 import bpy
 
-
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
 
 def _assert_true(condition, label):
     status = "PASS" if condition else "FAIL"
@@ -34,7 +26,7 @@ def _assert_equal(actual, expected, label):
 def _get_zip_path():
     argv = sys.argv
     if "--" in argv:
-        rest = argv[argv.index("--") + 1:]
+        rest = argv[argv.index("--") + 1 :]
         for i, a in enumerate(rest):
             if a == "--zip" and i + 1 < len(rest):
                 return rest[i + 1]
@@ -43,9 +35,10 @@ def _get_zip_path():
 
 
 def _uninstall_addon(module_name):
-    """
-    Remove the addon directory from the user addon path.
-    Used instead of bpy.ops.preferences.addon_remove which requires UI context.
+    """Remove the add-on directory without an operator area for redraw.
+
+    On Blender 5.2.4, addon_remove can delete the files before raising if
+    context.area is missing.
     """
     import addon_utils
     import shutil
@@ -57,10 +50,6 @@ def _uninstall_addon(module_name):
             return True
     return False
 
-
-# ---------------------------------------------------------------------------
-# Test steps
-# ---------------------------------------------------------------------------
 
 ZIP_PATH = _get_zip_path()
 
@@ -113,4 +102,4 @@ print("\n=== STEP 7: Uninstall addon ===")
 removed = _uninstall_addon("elastic_fit")
 _assert_true(removed, "addon directory removed from user addons path")
 
-print("\n=== PHASE 1 COMPLETE ===")
+print("@@ECF_COMPLETE@@ test_deployment_phase1.py")

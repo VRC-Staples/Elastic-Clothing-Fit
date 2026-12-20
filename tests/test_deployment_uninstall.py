@@ -1,12 +1,6 @@
-# tests/test_deployment_uninstall.py
-#
 # Deployment uninstall: disable elastic_fit in preferences and remove its
 # addon directory. Runs WITHOUT --factory-startup so user preferences are
 # loaded and can be properly cleared before the directory is deleted.
-#
-# Run via:
-#   blender --background --python tests/test_deployment_uninstall.py
-#
 # Prints [PASS] / [FAIL] lines to stdout.
 
 import os
@@ -41,4 +35,4 @@ if os.path.isdir(addon_dir):
 else:
     print("  [PASS] addon directory not present (already clean)")
 
-print("\n=== UNINSTALL COMPLETE ===")
+print("@@ECF_COMPLETE@@ test_deployment_uninstall.py")
