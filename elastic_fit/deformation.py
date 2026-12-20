@@ -8,6 +8,8 @@ Callers resolve mesh groups and read and write mesh coordinates.
 """
 
 import time
+from contextlib import contextmanager
+from functools import cached_property
 from typing import NamedTuple
 
 import numpy as np
@@ -15,6 +17,68 @@ import numpy as np
 
 _FOLLOW_BATCH_SIZE = 1024
 _USE_CONFIGURED_BACKEND = object()
+
+
+def body_to_clothing(cloth_world, body_world, *, bake=False):
+    """Solve and check the affine map in the precision used by the caller."""
+    cloth = np.asarray(cloth_world, dtype=np.float64)
+    body = np.asarray(body_world, dtype=np.float64)
+    storage = np.finfo(np.float32)
+    orientation = 1
+    for name, matrix in (("clothing", cloth), ("body", body)):
+        if (matrix.shape != (4, 4) or not np.array_equal(matrix[3], (0, 0, 0, 1))
+                or not np.all(np.abs(matrix) <= storage.max)):
+            raise ValueError(f"The {name} transform must be a finite affine matrix.")
+        # Test independence of the axes, not the volume in world units.
+        # A small model or a nonuniform scale alone does not collapse a frame.
+        axes = matrix[:3, :3]
+        scales = np.max(np.abs(axes), axis=0)
+        volume = 0 if (scales < storage.smallest_subnormal).any() else np.linalg.det(axes / scales)
+        if abs(volume) <= storage.eps:
+            raise ValueError(f"The {name} transform collapses a direction. Check its scale and axes before fitting.")
+        orientation *= np.sign(volume)
+
+    # Solve the translation difference separately from the common world origin.
+    rhs = body[:3].copy()
+    rhs[:, 3] -= cloth[:3, 3]
+    try:
+        solution = np.linalg.solve(cloth[:3, :3], rhs)
+    except np.linalg.LinAlgError as exc:
+        raise ValueError("The clothing transform cannot be inverted. Set its scale to nonzero values before fitting.") from exc
+    if not np.all(np.abs(solution) <= storage.max):
+        raise ValueError("The body transform exceeds the range of clothing coordinates. Check both object scales.")
+    local = np.eye(4, dtype=np.float32 if bake else np.float64)
+    local[:3] = solution
+    # Check every basis vector and the shift independently. In particular, a
+    # large translation must not hide a lost axis or an inaccurate small shift.
+    residual = cloth[:3, :3] @ local[:3] - rhs
+    tolerance = 8 * storage.eps * np.max(np.abs(rhs), axis=0)
+    if not np.all(np.abs(residual) <= tolerance) or np.linalg.slogdet(local[:3, :3])[0] != orientation:
+        raise ValueError("The body and clothing transforms cannot be aligned accurately. Check both object scales.")
+    return local
+
+
+def require_mesh_range(points):
+    """Reject NaN and out-of-range coordinates before Blender narrows them."""
+    limit = np.finfo(np.float32).max
+    if points.size and not (-limit <= points.min() and points.max() <= limit):
+        raise ValueError("Fit coordinates are outside the mesh range. Check the geometry and object scales.")
+
+
+@contextmanager
+def _fit_arithmetic():
+    # An overflowing weighted sum can turn into NaN and silently fail the
+    # movement mask. Reject it before the result reaches the mesh buffer.
+    try:
+        with np.errstate(over="raise", invalid="raise", divide="raise"):
+            yield
+    except FloatingPointError as exc:
+        raise ValueError("Fit arithmetic exceeded the mesh range. Check the coordinates and object scales.") from exc
+
+
+def _require_distances(distances):
+    if distances.size and not (distances.min() >= 0 and np.isfinite(distances.max())):
+        raise ValueError("Fit distances must be finite and nonnegative.")
 
 
 class _FollowNeighbors(NamedTuple):
@@ -48,8 +112,11 @@ class _MathutilsFollow:
                 for _, row, distance in find(point, count):
                     batch_rows.append(row)
                     batch_distances.append(distance)
+            if len(batch_rows) != (stop - start) * count:
+                raise ValueError("Preserve-follow could not find the requested fitted vertices.")
             rows[start:stop].flat[:] = batch_rows
             distances[start:stop].flat[:] = batch_distances
+        _require_distances(distances)
         weights = 1.0 / np.maximum(distances, 0.0001)
         totals = np.zeros((len(rows), 1), dtype=np.float64)
         for column in weights.T:
@@ -77,6 +144,7 @@ class _BatchFollow:
     def neighbors(self, rest, count):
         rest = rest.astype(np.float32)
         distances, rows = self.tree.query(rest, k=count)
+        _require_distances(distances)
         shape = (len(rest), count)
         weights = 1.0 / np.maximum(distances.reshape(shape), np.float32(1e-4))
         return _FollowNeighbors(rows.reshape(shape), weights, weights.sum(axis=1, keepdims=True), rest)
@@ -105,6 +173,8 @@ class _PreserveFollow:
         self.table = None
 
     def apply(self, coordinates, fitted_positions, strength, count, factory):
+        if count < 1:
+            raise ValueError("Preserve-follow needs at least one neighbor.")
         count = min(count, len(self.fitted))
         if self.adapter is None or self.factory is not factory:
             self.adapter = _MathutilsFollow(self.fitted) if factory is None else _BatchFollow(self.fitted, factory)
@@ -117,9 +187,17 @@ class _PreserveFollow:
 
 def compute_proximity_weights(distances, start, end, curve_key):
     """Return aligned falloff rows, with full weight at start and zero at end."""
+    start, end = float(start), float(end)
+    if not (0 <= start < np.inf and 0 <= end < np.inf):
+        raise ValueError("Proximity thresholds must be finite and nonnegative.")
+    distances = np.asarray(distances, dtype=np.float64)
+    _require_distances(distances)
     if end <= start:
         return np.where(distances <= start, 1.0, 0.0)
-    t_arr = np.clip((distances - start) / (end - start), 0.0, 1.0)
+    # Clip before division so distant samples cannot overflow a tiny ramp.
+    t_arr = np.clip(distances, start, end)
+    t_arr -= start
+    t_arr /= end - start
     if curve_key == "LINEAR":
         w_arr = 1.0 - t_arr
     elif curve_key == "SHARP":
@@ -153,12 +231,17 @@ class PreparedFit:
         offset_group_weights=None,
         post_wrap_distances=None,
         *,
+        wrap=None,
         follow_backend=None,
         pose=None,
+        alignment=None,
     ):
         self.originals = originals
         self.pose = pose
         self.positions = originals if pose is None else pose.positions
+        self.alignment_y = None
+        if alignment is not None:
+            self.positions, self.alignment_y = alignment
         self.displacements = displacements
         self.body_normals = body_normals
         self.fitted_indices = tuple(fitted_indices)
@@ -166,6 +249,7 @@ class PreparedFit:
         self.original_offset = original_offset
         self.body_distances = body_distances
         self.post_wrap_distances = post_wrap_distances
+        self._wrap = wrap
         count = len(self.fitted_indices)
         if originals.ndim != 2 or originals.shape[1] != 3:
             raise ValueError("Original coordinates must have shape (N, 3)")
@@ -199,8 +283,19 @@ class PreparedFit:
         if offset_group_weights:
             self.set_offset_weights(offset_group_weights)
 
+    def refresh_offset(self, context, offset):
+        """Finish a new wrap before replacing the previous slider sample."""
+        if self._wrap is None or offset == self.original_offset:
+            return
+        self.displacements = self._wrap.displacements(context, offset)
+        self.original_offset = offset
+        self.post_wrap_distances = None
+        self._global_falloff = None
+
     def proximity_for(self, falloff, rows=None):
-        """Evaluate falloff against the requested fit-time measurement."""
+        """Measure the current wrap only when a group or global falloff needs it."""
+        if falloff.mode == "POST_SHRINKWRAP" and self.post_wrap_distances is None and self._wrap is not None:
+            self.post_wrap_distances = self._wrap.distances(self.fitted_originals, self.displacements)
         distances = self.post_wrap_distances if falloff.mode == "POST_SHRINKWRAP" else self.body_distances
         if distances is None:
             raise ValueError(f"Prepared fit has no distances for {falloff.mode}")
@@ -236,29 +331,72 @@ class PreparedFit:
         self._global_falloff = None if initial_fit else falloff
         return self.proximity_weights
 
+    @cached_property
+    def _panel_lengths(self):
+        # Don't add independent smoothing to opposite sides of an unmarked
+        # split. Find connected components once per fit, ignoring loose rows.
+        src, dst = self.source_rows, self.destination_rows
+        parent = np.arange(len(self.fitted_indices), dtype=np.int32)
+        while True:
+            a, b = parent[src], parent[dst]
+            if np.array_equal(a, b):
+                break
+            np.minimum.at(parent, np.maximum(a, b), np.minimum(a, b))
+            parent = parent[parent]
+        if np.any(a != a[0]):
+            return None
+        return np.linalg.norm(self.fitted_originals[src] - self.fitted_originals[dst], axis=1)
+
     def _smooth(self, displacements, p):
         count = len(self.fitted_indices)
         source, destination = self.source_rows, self.destination_rows
         if not p.disp_smooth_passes or not len(source):
             return displacements
+        low, high = p.disp_smooth_min, p.disp_smooth_max
+        if not (0 <= low <= 1 and 0 <= high <= 1):
+            raise ValueError("Smooth blends must be between zero and one.")
+        if low == high == 0:
+            return displacements
+        local_threshold = None
+        if low != high:
+            if not 0 < p.disp_smooth_threshold < np.inf:
+                raise ValueError("Gradient Threshold must be finite and positive.")
+            gradient = np.empty(count, dtype=np.float64)
+            if self._panel_lengths is not None:
+                # At default sensitivity a jump over 20% of the edge length
+                # triggers extra smoothing. Coincident endpoints have no
+                # length scale, so use only the mesh-wide ramp there.
+                local_threshold = self._panel_lengths * (0.1 * p.disp_smooth_threshold)
+                local_threshold[local_threshold == 0] = np.inf
         buf_a = displacements.copy()
         buf_b = np.empty_like(buf_a)
         for _pass in range(p.disp_smooth_passes):
-            gradient = np.zeros(count, dtype=np.float64)
-            diffs = buf_a[source] - buf_a[destination]
-            norms = np.sqrt((diffs**2).sum(axis=1))
-            np.maximum.at(gradient, source, norms)
-            np.maximum.at(gradient, destination, norms)
-            median_grad = float(np.median(gradient))
-            threshold = max(median_grad * p.disp_smooth_threshold, 0.0001)
-            t = np.clip((gradient - threshold) / max(threshold, 0.0001), 0.0, 1.0)
-            blend = np.where(gradient <= threshold, p.disp_smooth_min, p.disp_smooth_min + (p.disp_smooth_max - p.disp_smooth_min) * t)
-            neighbor_sum = np.zeros_like(buf_a)
-            np.add.at(neighbor_sum, source, buf_a[destination])
-            np.add.at(neighbor_sum, destination, buf_a[source])
-            avg = neighbor_sum / self.degree[:, None]
-            blended = buf_a * (1.0 - blend[:, None]) + avg * blend[:, None]
-            buf_b[:] = np.where(self.has_neighbors[:, None], blended, buf_a)
+            buf_b.fill(0)
+            np.add.at(buf_b, source, buf_a[destination])
+            np.add.at(buf_b, destination, buf_a[source])
+            buf_b /= self.degree[:, None]
+            if low == high:
+                blend = low
+            else:
+                norms = np.linalg.norm(buf_a[source] - buf_a[destination], axis=1)
+                gradient.fill(0)
+                np.maximum.at(gradient, source, norms)
+                np.maximum.at(gradient, destination, norms)
+                threshold = max(float(np.median(gradient)) * p.disp_smooth_threshold, 0.0001)
+                ramp = np.clip(gradient / threshold - 1, 0.0, 1.0)
+                if local_threshold is not None:
+                    local = np.clip(norms / local_threshold - 1, 0.0, 1.0)
+                    gradient.fill(0)
+                    np.maximum.at(gradient, source, local)
+                    np.maximum.at(gradient, destination, local)
+                    # Keep the mesh-wide blend where extra smoothing would
+                    # pull the fold further into the body.
+                    gradient[np.einsum('ij,ij->i', buf_b - buf_a, self.body_normals) < 0] = 0
+                    np.maximum(ramp, gradient, out=ramp)
+                blend = (low + (high - low) * ramp)[:, None]
+            buf_b *= blend
+            buf_b += buf_a * (1.0 - blend)
+            buf_b[~self.has_neighbors] = buf_a[~self.has_neighbors]
             buf_a, buf_b = buf_b, buf_a
         return buf_a
 
@@ -272,12 +410,15 @@ class PreparedFit:
             self._preserve_follow.clear()
 
     def _apply_follow(self, coordinates, fitted_positions, p, batch_tree):
-        if self._preserve_follow is None or p.follow_strength <= 0.0:
+        if self._preserve_follow is None or p.follow_strength == 0.0:
             return
+        if not 0 < p.follow_strength < np.inf:
+            raise ValueError("Follow Strength must be finite and nonnegative.")
         if batch_tree is _USE_CONFIGURED_BACKEND:
             batch_tree = self._follow_backend() if self._follow_backend is not None else None
         self._preserve_follow.apply(coordinates, fitted_positions, p.follow_strength, p.follow_neighbors, batch_tree)
 
+    @_fit_arithmetic()
     def evaluate(self, p, proximity_weights=None, batch_tree=_USE_CONFIGURED_BACKEND, profile=False, initial_fit=False, *, posed=False):
         """Return mesh coordinates, or keep them in fitting space for posed repair."""
         timings = {} if profile else None
@@ -326,4 +467,5 @@ class PreparedFit:
             self.last_timings = timings
         if self.pose is not None and not posed:
             coordinates = self.pose.unpose(coordinates)
+        require_mesh_range(coordinates)
         return coordinates

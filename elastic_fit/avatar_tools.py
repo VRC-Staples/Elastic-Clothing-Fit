@@ -29,7 +29,7 @@ def _convert_saved_fit(cloth, name):
     mesh = cloth.data
     if not name or name == 'Basis' or len(name.encode('utf-8')) > 63:
         raise ValueError('Use a short shape key name other than Basis.')
-    if cloth.library or cloth.override_library or mesh.library or mesh.override_library or mesh.users - mesh.use_fake_user > 1 or mesh.shape_keys:
+    if not fit_session.private_clothing(cloth) or mesh.shape_keys:
         raise ValueError('Use local, single-user clothing without shape keys.')
     coords = saved_fit.restore_coordinates(cloth)
     if coords is None:

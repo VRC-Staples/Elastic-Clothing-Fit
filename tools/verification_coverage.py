@@ -8,6 +8,7 @@ OPERATORS = {
         f'{kind}_group_{action}' for kind in ('offset', 'exclusive', 'detail', 'proximity') for action in ('add', 'remove')),
     ('updater', 'host', 'controls'): 'check_update download_update',
     ('host', 'blender-suites', 'release'): 'install_restart',
+    ('regions',): 'add_adjustment',
     ('pose',): 'check_pose corrective',
     ('geometry', 'blender-suites'): 'mesh_split mesh_join merge_armatures',
     ('blender-suites',): 'armature_display',
@@ -33,6 +34,7 @@ SETTINGS = {
     ('clearance', 'regions'): 'minimum_clearance clearance_group region_clearance seam_group rigid_group repair_strain',
     ('fit', 'regions'): 'post_laplacian laplacian_factor laplacian_iterations smooth_factor smooth_iterations',
     ('regions', 'pose'): 'detail_groups',
+    ('regions',): 'ring_group correction_group auto_correct_clipping start_alignment alignment_y show_start_position',
     ('fit', 'properties', 'regions'): 'offset_groups preserve_group follow_strength follow_neighbors',
     ('properties', 'host', 'fit'): 'disp_smooth_passes disp_smooth_threshold disp_smooth_min disp_smooth_max',
     ('blender-suites', 'properties'): 'use_proximity_falloff proximity_mode proximity_start proximity_end proximity_curve '
@@ -59,6 +61,44 @@ MODEL_EVIDENCE = {
 }
 
 
+# Independent of the Blender runner. Each claim needs a completed case,
+# not just a passing group or the expected number of assertions.
+CLEARANCE_CASES = {
+    'Clearance.contact_conflict': 'check_contact_conflicts',
+    'Clearance.edge_reach': 'check_projected_edge_reach',
+    'Clearance.translated_separator': 'check_padded_layer_shift',
+    'Clearance.shared_corner': 'check_altitude_weighted_votes',
+    'Clearance.spread_bound': 'check_lift_gradient',
+    'Clearance.shared_step': 'check_short_edge_slack',
+    'Clearance.joint_start': 'check_endpoint_relative_shift',
+    'Clearance.exit_edge': 'check_exit_margins',
+    'Clearance.patch_opposition': 'check_incident_opposition',
+    'Clearance.patch_backtrack': 'check_owner_backtracking',
+    'Clearance.midpoint_travel': 'check_midpoint_lower_bound',
+    'Clearance.taper_edge': 'check_rigid_core_and_taper',
+}
+
+
+# Each group has its own execution receipt. A math-only run must show the
+# corresponding missing Blender, property, release or host evidence.
+LEAN_EVIDENCE = {
+    'geometry': 'Application.partition_preserves_faces ProxyTransfer.aligned_transfer ProxyTransfer.neighbor_bias',
+    'controls': 'Application.remove_group_row',
+    'fit': 'Application.remaining_rejections',
+    'release': 'Application.archive_bound',
+    'avatar': 'Decimation.share_bounds Decimation.exact_budget Decimation.reserved_budget Decimation.account Decimation.accepted_bound',
+    'regions': 'Clearance.triangle_lower_bound Clearance.contact_transfer Clearance.joint_contact Clearance.corner_slide Clearance.carry_vote '
+               + ' '.join(CLEARANCE_CASES) + ' '
+               'Clearance.correction_noop Clearance.correction_safe Clearance.correction_minimal Clearance.correction_idempotent Clearance.corridor_infeasible '
+               'Clearance.nearest_shift Clearance.balanced_shift Clearance.area_path Clearance.area_floor Fitting.relative_lift Fitting.lift_headroom',
+    'properties': 'Fitting.normalized_bounds Fitting.normalized_constant Fitting.follow_bounds Fitting.nearest_order',
+    'host': 'Clearance.axis_pruning Clearance.recenter_distance Fitting.mix_bounds Fitting.smoothing_stable Fitting.falloff_bounds '
+            'Fitting.falloff_antitone Fitting.neutral_influence Fitting.additive_offsets Fitting.world_alignment Fitting.displacement_transform '
+            'Fitting.material_isometry Fitting.direction_bound Fitting.material_band Fitting.prefit_length Fitting.face_relaxation '
+            'Fitting.budget_fraction Fitting.stage_bound',
+}
+
+
 def check_surface(surface):
     for label, groups in (('operators', OPERATORS), ('settings', SETTINGS)):
         listed = [name for names in groups.values() for name in names.split()]
@@ -78,4 +118,5 @@ def coverage_rows(results):
         'Operators': [row(names, dict.fromkeys(('controls', *groups))) for groups, names in OPERATORS.items()],
         'Scene settings': [row(names, dict.fromkeys(('controls', *groups))) for groups, names in SETTINGS.items()],
         'Model properties': [row(names, (model, *groups.split())) for model, (groups, names) in MODEL_EVIDENCE.items()],
+        'Lean claims and regression groups': [row(names, ('lean', group)) for group, names in LEAN_EVIDENCE.items()],
     }

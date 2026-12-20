@@ -10,7 +10,7 @@ import numpy as np
 
 _ORIGINALS = "_efit_originals"
 _MESH_KEY = "_efit_saved_fit_key"
-_MESH_NAME = "_efit_saved_fit_mesh_name"
+_MESH = "_efit_saved_fit_mesh"
 _TOPOLOGY = "_efit_saved_fit_topology"
 _ORDERED_KEY_PREFIX = "v2_"
 
@@ -103,10 +103,7 @@ class PreviewLayout:
             raise ValueError("Clothing topology changed during Preview. Undo back to before Fit.")
 
     def finish_apply(self, cloth):
-        # The live Preview has verified the original mesh by identity, even after a rename.
-        mesh = cloth.data
-        _remove_rows(mesh, self._key, "CORNER")
-        cloth[_MESH_NAME] = mesh.name
+        _remove_rows(cloth.data, self._key, "CORNER")
 
 
 def _set_property(owner, key, value):
@@ -121,12 +118,12 @@ def _set_property(owner, key, value):
 def stage_preview(cloth, coordinates, rollback, *, track_uvs=False):
     """Stage a Saved fit and its Preview layout; shed the old markers on success."""
     mesh = cloth.data
-    previous_key = cloth.get(_MESH_KEY) if _matches_mesh(cloth, check_name=False) else None
+    previous_key = cloth.get(_MESH_KEY) if _matches_mesh(cloth) else None
     previous = cloth.get(_ORIGINALS)
     if previous is not None:
         previous = list(previous)
     rollback.callback(_set_property, cloth, _ORIGINALS, previous)
-    for field in (_MESH_KEY, _MESH_NAME, _TOPOLOGY):
+    for field in (_MESH_KEY, _MESH, _TOPOLOGY):
         rollback.callback(_set_property, cloth, field, cloth.get(field))
     rollback.callback(_set_property, mesh, _MESH_KEY, mesh.get(_MESH_KEY))
     key = _ORDERED_KEY_PREFIX + uuid4().hex
@@ -137,7 +134,7 @@ def stage_preview(cloth, coordinates, rollback, *, track_uvs=False):
     cloth[_ORIGINALS] = coordinates.ravel().tolist()
     cloth[_TOPOLOGY] = layout._topology
     cloth[_MESH_KEY] = key
-    cloth[_MESH_NAME] = mesh.name
+    cloth[_MESH] = mesh
     mesh[_MESH_KEY] = key
     yield layout
     _discard_rows(mesh, previous_key)
@@ -148,14 +145,20 @@ def _discard_rows(mesh, key):
     _remove_rows(mesh, key, "POINT")
 
 
-def _matches_mesh(cloth, *, check_name=True):
+def data_users(obj):
+    """Exclude only the extra mesh reference held by this object's Saved fit."""
+    data = obj.data
+    return data.users - data.use_fake_user - int(obj.type == "MESH" and obj.get(_MESH) == data)
+
+
+def _matches_mesh(cloth):
     if cloth is None or cloth.type != "MESH" or cloth.data is None:
         return False
     mesh = cloth.data
     key = cloth.get(_MESH_KEY)
-    # Blender duplicates mesh custom properties. The datablock name distinguishes
-    # ordinary copies without adding a mesh user that blocks modifier application.
-    return key is not None and mesh.get(_MESH_KEY) == key and (not check_name or mesh.name == cloth.get(_MESH_NAME))
+    # Copies inherit all row markers and can take the old name. Only the
+    # object-side ID reference tracks a rename and survives save/reopen.
+    return key is not None and mesh.get(_MESH_KEY) == key and cloth.get(_MESH) == mesh
 
 
 def can_restore(cloth):
@@ -169,7 +172,7 @@ def can_restore(cloth):
 
 def shared_saved_fit_clothing(cloth: bpy.types.Object) -> bpy.types.Object | None:
     mesh = cloth.data
-    if mesh.users < 2:
+    if data_users(cloth) < 2:
         return None
     for other in bpy.data.objects:
         if other != cloth and other.data == mesh and can_restore(other) and _topology(mesh) == other.get(_TOPOLOGY):
@@ -203,8 +206,8 @@ def restore_coordinates(cloth):
 
 
 def discard(cloth):
-    if _matches_mesh(cloth, check_name=False):
+    if _matches_mesh(cloth):
         _discard_rows(cloth.data, cloth.get(_MESH_KEY))
         del cloth.data[_MESH_KEY]
-    for key in (_ORIGINALS, _MESH_KEY, _MESH_NAME, _TOPOLOGY):
+    for key in (_ORIGINALS, _MESH_KEY, _MESH, _TOPOLOGY):
         _set_property(cloth, key, None)

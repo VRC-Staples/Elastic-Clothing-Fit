@@ -21,6 +21,7 @@ class Result:
     skips: list[str] = field(default_factory=list)
     metrics: list[dict] = field(default_factory=list)
     trace: list = field(default_factory=list)
+    regressions: dict[str, str] = field(default_factory=dict)
 
 
 def compare_trace(results, model, implementation):
@@ -99,6 +100,7 @@ def _evidence(key, result):
     if result.status == "Not run":
         return f'<p class="omitted">{title}{status}</p>'
     notes = ''.join(f'<li>{escape(item)}</li>' for item in result.notes)
+    notes += ''.join(f'<li>{escape(claim)}: <code>{escape(case)}</code></li>' for claim, case in result.regressions.items())
     skips = ''.join(f'<p class="skip">{escape(item)}</p>' for item in result.skips)
     text = escape(result.detail)
     body = f'<pre>{text}</pre>' if failure else f'<p>{text}</p>'

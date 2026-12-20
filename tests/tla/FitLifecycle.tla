@@ -7,7 +7,7 @@
 Scenes == {"front", "back"}
 Meshes == {"shirt", "copy"}
 Controls == {"gap", "amount"}
-NoPreview == [scene |-> "none", mesh |-> "none", original |-> "none", smooth |-> FALSE, rejected |-> {}]
+NoPreview == [scene |-> "none", mesh |-> "none", original |-> "none", smooth |-> FALSE, rejected |-> {}, pending |-> FALSE]
 NoSaved == [mesh |-> "none", original |-> "none"]
 Initial == [points |-> [m \in Meshes |-> m], mods |-> {"rig"},
             preview |-> NoPreview, saved |-> NoSaved]
@@ -48,7 +48,7 @@ Start(smooth) ==
            !.points[mesh] = "fit",
            !.mods = IF smooth THEN @ \cup {"owned"} ELSE @,
            !.preview = [scene |-> scene, mesh |-> mesh,
-                        original |-> cloth.points[mesh], smooth |-> smooth, rejected |-> {}]])
+                        original |-> cloth.points[mesh], smooth |-> smooth, rejected |-> {}, pending |-> FALSE]])
 
 Publish ==
     /\ phase = "starting" /\ phase' = "started"
@@ -65,10 +65,16 @@ Reject(control) ==
     /\ Editable /\ requested' = control
     /\ Begin("rejected", [cloth EXCEPT !.preview.rejected = @ \cup {control}])
 
+\* A sidebar burst queues one refresh, not a sequence of coordinate writes.
+QueueOffset ==
+    /\ Editable
+    /\ cloth' = [cloth EXCEPT !.preview.pending = TRUE]
+    /\ UNCHANGED <<context, phase, before, original>>
+
 Adjust(control) ==
     /\ Editable /\ ~shared /\ requested' = control
     /\ Begin("adjusted", [cloth EXCEPT !.points[mesh] = IF @ = "fit" THEN "tuned" ELSE "fit",
-                                       !.preview.rejected = @ \ {control}])
+                                       !.preview.pending = FALSE, !.preview.rejected = @ \ {control}])
 
 Cancel ==
     /\ Editable
@@ -82,7 +88,7 @@ Remove ==
 \* Smoothing bakes on a private copy. Model a failure even after the live
 \* coordinate write, before modifier removal and retirement of the Preview.
 StageApply ==
-    /\ Editable /\ cloth.preview.rejected = {} /\ ~shared
+    /\ Editable /\ cloth.preview.rejected = {} /\ ~cloth.preview.pending /\ ~shared
     /\ Begin("applying", [cloth EXCEPT !.points[mesh] = IF cloth.preview.smooth THEN "baked" ELSE @])
 
 CommitApply ==
@@ -106,7 +112,7 @@ Next ==
        /\ \E control \in Controls : Adjust(control) \/ Reject(control)
     \/ /\ requested' = "none"
        /\ \/ /\ phase = "idle"
-             /\ \/ ChangeContext \/ ReplaceModifier \/ Cancel \/ Remove \/ StageApply
+             /\ \/ ChangeContext \/ ReplaceModifier \/ QueueOffset \/ Cancel \/ Remove \/ StageApply
                 \/ \E smooth \in BOOLEAN : Start(smooth)
           \/ Publish \/ CommitApply \/ RollBack \/ Return
 
@@ -149,7 +155,8 @@ SafeApply ==
         /\ \A c \in Controls :
              (c \in cloth.preview.rejected) <=> (c # requested /\ c \in before.preview.rejected)
     /\ phase \in {"starting", "adjusted", "applying"} => ~shared
-    /\ phase = "applying" => before.preview.rejected = {}
+    /\ phase = "applying" => before.preview.rejected = {} /\ ~before.preview.pending
+    /\ phase \in {"adjusted", "cancelled", "applied", "removed"} => ~cloth.preview.pending
     /\ phase = "applied" =>
         /\ cloth.preview = NoPreview /\ cloth.saved = before.saved
         /\ cloth.mods = before.mods \ {"owned"}

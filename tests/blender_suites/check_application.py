@@ -44,10 +44,14 @@ def check_reset(settings, body, clothing):
         settings.ui_tab = tab
         settings.use_proximity_falloff = True
         settings.follow_neighbors = 2
+        settings.ring_group = NAMES[0]
+        settings.correction_group = NAMES[1]
+        settings.auto_correct_clipping = True
         assert bpy.ops.efit.reset_defaults() == {"FINISHED"}
         assert settings.fit_mode == settings.ui_tab == "FULL" and not settings.use_exclusive_mode
         assert not settings.use_proximity_falloff
-        for key in ("fit_amount", "follow_neighbors"):
+        assert not settings.auto_correct_clipping
+        for key in ("fit_amount", "follow_neighbors", "ring_group", "correction_group"):
             assert getattr(settings, key) == settings.bl_rna.properties[key].default
         assert settings.body_obj == body and settings.clothing_obj == clothing
         assert [tuple(v.co) for v in clothing.data.vertices] == original

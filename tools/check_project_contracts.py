@@ -17,7 +17,7 @@ from xml.etree import ElementTree
 from blender_outcome import evaluate_blender_output
 from blender_runtime import blender_version, host_environment, offline_flags
 from functional_regression import MINIMUM_TOTAL_CHECKS, REQUIRED_SUITES
-from verification_coverage import MODEL_EVIDENCE, check_surface
+from verification_coverage import CLEARANCE_CASES, LEAN_EVIDENCE, MODEL_EVIDENCE, check_surface
 from verification_report import Result, compare_trace, write_report
 from verification_traces import PATHS, prepare_replay, read_replay
 from verify_run_all_json import DEFAULT_REQUIRED_SUITES, verify_identity, verify_payload
@@ -26,7 +26,7 @@ from verify_run_all_json import DEFAULT_REQUIRED_SUITES, verify_identity, verify
 ROOT = Path(__file__).resolve().parents[1]
 BLENDER_ENTRY = ROOT / "tests" / "blender_suites" / "_offline_entry.py"
 NATIVE = {
-    "regions": ("check_regions.py", {"regional_cases": 6, "surface_checks": 9}),
+    "regions": ("check_regions.py", {"regional_cases": 18, "surface_checks": 13}),
     "pose": ("check_pose.py", {"pose_diagnostics": 7, "posed_fits": 10, "pose_correctives": 5, "pose_guards": 7}),
     "controls": ("check_application.py", {"group_edits": 20, "reset": 6, "blockers": 9, "history": 2}),
     "fit": ("check_fit_contracts.py", {"prepared_fit": 2304, "fit_lifecycle": 625, "saved_rows": 18}),
@@ -55,20 +55,6 @@ MODELS = {
     "release-model": "ReleaseGate",
     "update-model": "UpdateOwnership",
     "restart-model": "RestartHandoff",
-}
-PROOFS = {
-    "Clearance": (
-        "triangle_lower_bound", "correction_noop", "correction_safe", "correction_minimal", "correction_idempotent",
-        "corridor_infeasible", "axis_pruning", "recenter_distance",
-    ),
-    "Application": ("partition_preserves_faces", "remove_group_row", "remaining_rejections", "archive_bound"),
-    "Decimation": ("share_bounds", "exact_budget", "reserved_budget", "account", "accepted_bound"),
-    "ProxyTransfer": ("aligned_transfer", "neighbor_bias"),
-    "Fitting": (
-        "normalized_bounds", "normalized_constant", "follow_bounds", "mix_bounds", "smoothing_stable",
-        "falloff_bounds", "falloff_antitone", "neutral_influence", "additive_offsets",
-        "world_alignment", "displacement_transform", "nearest_order",
-    ),
 }
 MEASUREMENTS = {
     "quality": ("check_fit_quality.py", "@@ECF_QUALITY@@ ", 5),
@@ -134,7 +120,13 @@ def _receipt(output, marker):
     records = [line.removeprefix(marker) for line in output.splitlines() if line.startswith(marker)]
     if len(records) != 1:
         raise RuntimeError(f"Expected exactly one {marker} result.")
-    payload = json.loads(records[0])
+    def unique_fields(pairs):
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            raise ValueError(f"Duplicate field in {marker} result.")
+        return fields
+
+    payload = json.loads(records[0], object_pairs_hook=unique_fields)
     if not isinstance(payload, dict):
         raise ValueError(f"Invalid {marker} result.")
     return payload
@@ -175,25 +167,43 @@ def _model(name, scratch, logs, row):
 
 
 def _lean(scratch, logs):
-    portable = TOOLS / "lean-4.24.0-windows" / "bin" / "lean.exe"
-    lean = os.environ.get("ECF_LEAN") or (str(portable) if portable.is_file() else "lean")
-    verified = []
-    if {path.stem for path in (ROOT / "tests" / "lean").glob("*.lean")} != PROOFS.keys():
-        raise ValueError("Lean modules and proof registry disagree.")
-    for module, theorems in PROOFS.items():
-        # Ask Lean for the transitive axioms of each exported result. An empty
-        # file, missing theorem or custom axiom must not count as a proof.
-        source = (ROOT / "tests" / "lean" / f"{module}.lean").read_text(encoding="utf-8")
-        names = [f"{module}.{t}" for t in theorems]
-        file = scratch / f"{module}.lean"
-        file.write_text(source + "\n" + "".join(f"#print axioms {n}\n" for n in names), encoding="utf-8")
-        output = run_process([lean, "-DwarningAsError=true", file.name], scratch, logs, module)
-        for name in names:
-            deps = re.search(rf"'{re.escape(name)}' (?:does not depend on any axioms|depends on axioms:\s*\[([^\]]*)\])", output)
-            if not deps or set((deps[1] or "").replace(",", " ").split()) - {"propext", "Classical.choice", "Quot.sound"}:
-                raise RuntimeError(f"Missing proof or unexpected axioms for {name}. See {module}.log.")
-        verified.append(f"{module}: {len(names)} theorems")
-    return "LEAN · " + ", ".join(verified)
+    # Elan resolves the toolchain from the working directory, not the source path.
+    pin = (ROOT / "lean-toolchain").read_text(encoding="utf-8").strip()
+    (scratch / "lean-toolchain").write_text(pin + "\n", encoding="utf-8")
+    version = pin.removeprefix("leanprover/lean4:v")
+    portable = TOOLS / f"lean-{version}-windows" / "bin" / "lean.exe"
+    lean = os.environ.get("ECF_LEAN") or (str(portable) if portable.is_file() else shutil.which("lean"))
+    if not lean:
+        elan_bin = Path(os.environ.get("ELAN_HOME", Path.home() / ".elan")) / "bin"
+        lean = shutil.which("lean", path=str(elan_bin))
+    if not lean:
+        raise RuntimeError(f"Lean {version} not found. Install Elan or set ECF_LEAN to the Lean executable.")
+    actual = run_process([lean, "--short-version"], scratch, logs, "lean-version").strip()
+    if actual != version:
+        raise RuntimeError(f"Expected Lean {version}, got {actual}. Check ECF_LEAN and PATH.")
+    checker = ROOT / "tools" / "CheckProofs.lean"
+    digest = sha256(checker.read_text(encoding="utf-8").encode()).hexdigest()
+    if digest != checker.with_suffix(".sha256").read_text(encoding="ascii").split()[0]:
+        raise RuntimeError("CheckProofs.lean differs from the reviewed checker. Sync the checker and its checksum.")
+    output = run_process(
+        [lean, "-DwarningAsError=true", "--run", str(checker), str(ROOT / "tests" / "lean"), str(ROOT)],
+        scratch, logs, "lean",
+    )
+    groups = {f"tests/blender_suites/{script}": key for key, (script, _) in NATIVE.items()}
+    groups.update({"tools/check_fit_properties.py": "properties", "tools/_check_release_contracts.py": "release",
+                   "tests/test_deformation.py": "host", "tests/test_fit_geometry.py": "host"})
+    pending = {name: group for group, names in LEAN_EVIDENCE.items() for name in names.split()}
+    for line in (ROOT / "tests/lean/contracts.txt").read_text(encoding="utf-8").splitlines():
+        if not line.strip() or line.startswith("#"):
+            continue
+        module, names, _, _, test = (field.strip() for field in line.split("|"))
+        for name in names.split():
+            claim = f"{module}.{name}"
+            if test not in groups or pending.pop(claim, None) != groups[test]:
+                raise RuntimeError(f"{claim}: no matching regression group for {test}")
+    if pending:
+        raise RuntimeError(f"Missing Lean regression contracts: {sorted(pending)}")
+    return "LEAN · " + ", ".join(line for line in output.splitlines() if line.endswith("public theorems"))
 
 
 def _properties(directory, scratch, logs):
@@ -202,6 +212,27 @@ def _properties(directory, scratch, logs):
     if counts.keys() != {"falloff", "smoothing", "neighbors", "preview", "releases", "contacts"} or not all(type(n) is int and n > 0 for n in counts.values()):
         raise RuntimeError(f"Incomplete generated cases: {counts!r}")
     return f"GENERATED · {sum(counts.values()):,} cases: " + ", ".join(f"{n} {k}" for k, n in counts.items())
+
+
+def _clearance_cases(output):
+    for line in output.splitlines():
+        if line.lstrip().startswith(("[SKIP]", "[FAIL]")):
+            raise RuntimeError(f"Incomplete regions run: {line.strip()}")
+    receipt = _receipt(output, "@@ECF_CLEARANCE_CASES@@ ")
+    if receipt.keys() != {"passed"} or not isinstance(receipt["passed"], list):
+        raise ValueError("Expected only completed clearance cases.")
+    cases = {}
+    for entry in receipt["passed"]:
+        if not isinstance(entry, list) or len(entry) != 2 or not all(isinstance(s, str) for s in entry):
+            raise ValueError(f"Invalid clearance case: {entry!r}")
+        claim, case = entry
+        if claim in cases or CLEARANCE_CASES.get(claim) != case:
+            raise ValueError(f"Repeated or unexpected clearance case: {claim} / {case}")
+        cases[claim] = case
+    missing = CLEARANCE_CASES.keys() - cases.keys()
+    if missing:
+        raise ValueError(f"Missing clearance cases: {sorted(missing)}")
+    return cases
 
 
 def run_native(name: str, blender: Path, scratch: Path, logs: Path, native_dir: Path | None, row: Result) -> str:
@@ -214,6 +245,9 @@ def run_native(name: str, blender: Path, scratch: Path, logs: Path, native_dir: 
         check_surface(_receipt(output, "@@ECF_SURFACE@@ "))
     if counts != expected or any(type(value) is not int for value in counts.values()):
         raise RuntimeError(f"Unexpected {name} contract counts: {counts!r}")
+    if name == "regions":
+        row.regressions = _clearance_cases(output)
+        counts["named_clearance_cases"] = len(row.regressions)
     return "BOUNDED · " + ", ".join(f"{n:,} {key.replace('_', ' ')}" for key, n in counts.items())
 
 

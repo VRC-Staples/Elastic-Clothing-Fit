@@ -246,11 +246,17 @@ class EFIT_OT_reset_defaults(Operator):
         for prop_name in (
             "fit_mode",
             "fit_solver",
+            "start_alignment",
+            "alignment_y",
+            "show_start_position",
             "minimum_clearance",
             "region_clearance",
             "repair_strain",
+            "auto_correct_clipping",
+            "correction_group",
             "clearance_group",
             "rigid_group",
+            "ring_group",
             "seam_group",
             "use_exclusive_mode",
             "ui_tab",
@@ -280,6 +286,9 @@ class EFIT_OT_reset_defaults(Operator):
             "show_fit_settings",
             "show_shape_preservation",
             "show_preserve_group",
+            "show_proximity_falloff",
+            "show_constraint_groups",
+            "show_advanced",
             "show_displacement_smoothing",
             "show_offset_fine_tuning",
             "show_misc",
@@ -292,8 +301,8 @@ class EFIT_OT_reset_defaults(Operator):
 
 class EFIT_OT_detail_group_add(Operator):
     bl_idname = "efit.detail_group_add"
-    bl_label = "Add Rigid Detail"
-    bl_description = "Keep one bow, button or buckle in its original shape during Classic full mesh fitting"
+    bl_label = "Add Keep Shape Group"
+    bl_description = "Keep one group in its original shape during Classic full mesh fitting"
     bl_options = {"REGISTER", "UNDO"}
 
     @classmethod
@@ -307,7 +316,7 @@ class EFIT_OT_detail_group_add(Operator):
 
 class EFIT_OT_detail_group_remove(Operator):
     bl_idname = "efit.detail_group_remove"
-    bl_label = "Remove Rigid Detail"
+    bl_label = "Remove Keep Shape Group"
     bl_description = "Stop protecting this detail without deleting the vertex group"
     bl_options = {"REGISTER", "UNDO"}
 

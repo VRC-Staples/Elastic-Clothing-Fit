@@ -37,6 +37,93 @@ def settings(**changes):
     return SimpleNamespace(**values)
 
 
+@pytest.mark.parametrize("scale", [2.0**-60, 1, 2.0**60])
+@pytest.mark.parametrize("bake", [False, True])
+def test_body_alignment_preserves_world_points_in_reflected_sheared_frames(numeric, scale, bake):
+    cloth = np.array([[0., -2, 0, 8], [4, 1, 0, -3], [0, 0, 0.25, 2], [0, 0, 0, 1]])
+    body = np.array([[-1., 0, 0, 4], [0, 2, 0, 5], [0, 0, 0.5, 1], [0, 0, 0, 1]])
+    cloth[:3] *= scale
+    body[:3] *= scale
+    local = numeric.body_to_clothing(cloth, body, bake=bake)
+    # The origin maps to (4,5,1). A second sample maps to (2,3,3).
+    origin = local @ [0, 0, 0, 1]
+    sample = local @ [2, -1, 4, 1]
+    np.testing.assert_array_equal((cloth @ origin)[:3], np.array([4, 5, 1]) * scale, err_msg="The aligned body origin moved in world space")
+    np.testing.assert_array_equal(sample - origin, [-0.75, 1, 8, 0], err_msg="The local displacement lost the body scale")
+    np.testing.assert_array_equal((cloth @ sample)[:3], np.array([2, 3, 3]) * scale)
+    assert np.linalg.det(local[:3, :3]) < 0
+
+
+@pytest.mark.parametrize("side", ["clothing", "body"])
+@pytest.mark.parametrize("invalid", ["singular", "parallel", "nonfinite", "projective"])
+def test_alignment_refuses_invalid_frames_before_building_the_surface(numeric, side, invalid):
+    cloth, body = np.eye(4), np.eye(4)
+    frame = cloth if side == "clothing" else body
+    if invalid == "singular":
+        frame[1, 1] = 0
+    elif invalid == "parallel":
+        frame[:3, 1] = [1, 1e-12, 0]
+    elif invalid == "nonfinite":
+        frame[1, 3] = np.nan
+    else:
+        frame[3, 2] = 0.01
+    with pytest.raises(ValueError, match=side):
+        numeric.body_to_clothing(cloth, body)
+
+
+@pytest.mark.parametrize("column", [1, 3])
+def test_baked_alignment_detects_a_lost_axis_or_shift_even_far_from_the_origin(numeric, column):
+    # The two terms 3*(-32768/3) + 32768 cancel in X only before baking.
+    cloth = np.eye(4)
+    cloth[:2, :2] = [[3, 1], [0, 2.0**-15]]
+    cloth[0, 3] = 2.0**30
+    body = cloth.copy()
+    body[:3, column] = [0, 1, 0] if column == 1 else [2.0**30, 1, 0]
+    precise = numeric.body_to_clothing(cloth, body)
+    np.testing.assert_allclose(precise[:2, column], [-32768 / 3, 32768], rtol=1e-15)
+    with pytest.raises(ValueError, match="aligned"):
+        numeric.body_to_clothing(cloth, body, bake=True)
+
+
+def test_alignment_distinguishes_anisotropic_axes_from_an_unstorable_map(numeric):
+    cloth = np.diag([2.0**-80, 1.0, 2.0**60, 1.0])
+    np.testing.assert_array_equal(numeric.body_to_clothing(cloth, cloth, bake=True), np.eye(4))
+    with pytest.raises(ValueError, match="range"):
+        numeric.body_to_clothing(cloth, np.diag([2.0**60, 1, 1, 1]))
+
+
+def test_proximity_clips_distant_samples_before_dividing_by_a_subnormal_span(numeric):
+    step = float(np.nextafter(0., 1.))
+    with np.errstate(over="raise", invalid="raise"):
+        weights = numeric.compute_proximity_weights(np.array([0, step, step * 2, 1]), 0, step * 2, "LINEAR")
+    np.testing.assert_array_equal(weights, [1, 0.5, 0, 0])
+
+
+@pytest.mark.parametrize("bad", [np.nan, np.inf, -1.0])
+def test_invalid_distances_do_not_silently_select_a_falloff_endpoint(numeric, bad):
+    with pytest.raises(ValueError, match="distances"):
+        numeric.compute_proximity_weights(np.array([bad]), 1, 0, "LINEAR")
+    with pytest.raises(ValueError, match="thresholds"):
+        numeric.compute_proximity_weights(np.array([0.0]), 0, bad, "ROOT")
+
+
+def test_collapsed_proximity_compares_the_actual_threshold_to_stored_samples(numeric):
+    samples = np.array([1, 1 + 2.0**-23], dtype=np.float32)
+    threshold = 1 + 3 * 2.0**-25
+    weights = numeric.compute_proximity_weights(samples, threshold, threshold, "LINEAR")
+    np.testing.assert_array_equal(weights, [1, 0])
+
+
+@pytest.mark.parametrize("initial", [False, True])
+def test_smoothing_rejects_extrapolation_and_out_of_range_mesh_writes(numeric, initial):
+    motion = np.array([[1., 0, 0], [0, 0, 0]])
+    fit = numeric.PreparedFit(np.zeros_like(motion), motion, [0, 1], np.array([[0, 1]]), np.zeros_like(motion))
+    with pytest.raises(ValueError, match="blends"):
+        fit.evaluate(settings(disp_smooth_passes=1, disp_smooth_max=np.nextafter(1., 2.)))
+    with pytest.raises(ValueError, match="mesh range"):
+        fit.evaluate(settings(fit_amount=2.0**128), initial_fit=initial)
+
+
 def test_prepared_fit_reuses_follow_queries_until_count_or_backend_changes(numeric):
     class BatchTree:
         builds = queries = 0
@@ -140,6 +227,40 @@ def test_adaptive_smoothing_reclassifies_flat_ramp_and_sharp_edges_each_pass(num
     np.testing.assert_array_equal(result[1::2] + result[::2], motion[1::2])
 
 
+def test_smoothing_spreads_outward_wrap_across_short_edges_without_flattening_a_pleat(numeric):
+    # Equal wrap differences across a fine fold and two broad panels.
+    # Only the fold needs redistribution. Pulling its lower point back
+    # toward its buried position would undo the wrap on a wider body.
+    original = np.zeros((6, 3))
+    original[1::2, 0] = [1, 20, 20]
+    original[::2, 2] = -2
+    movement = np.zeros_like(original)
+    movement[::2, 2] = 2
+    normals = np.tile([0., 0., 1.], (6, 1))
+    original[2:4, 1] = 20
+    original[4:, 1] = 40
+    edges = np.array([[0, 1], [2, 3], [4, 5], [0, 2], [4, 2]])
+    fit = numeric.PreparedFit(original, movement, range(6), edges, normals)
+    p = settings(fit_amount=1, disp_smooth_passes=1, disp_smooth_threshold=2)
+    result = fit.evaluate(p)
+    np.testing.assert_allclose(result[:2], original[:2] + [0, 0, 2])
+    np.testing.assert_allclose(result[2:], original[2:] + movement[2:])
+
+
+def test_extra_smoothing_does_not_open_a_split_between_fine_and_coarse_panels(numeric):
+    # Both cuts end at the same position and have the same wrap there.
+    # Moving just the fine side toward its neighbor would leave a 2 mm gap.
+    original = np.array([[-1., 0, -2], [0., 0, 0], [0., 0, 0], [20., 0, -2]]) * 0.001
+    movement = np.zeros_like(original)
+    movement[[0, 3], 2] = 0.002
+    normals = np.tile([0., 0., 1.], (4, 1))
+    fit = numeric.PreparedFit(original, movement, range(4), np.array([[0, 1], [3, 2]]), normals)
+    for amount in (0.5, 1.0):
+        result = fit.evaluate(settings(fit_amount=amount, disp_smooth_passes=1, disp_smooth_threshold=2))
+        np.testing.assert_array_equal(result[1], result[2])
+        np.testing.assert_allclose(result[[0, 3], 2], -0.002 * (1 - amount))
+
+
 def test_smoothing_counts_repeated_edges_but_ignores_self_edges_and_nonfitted_endpoints(numeric):
     original = np.zeros((8, 3))
     original[0] = [20.0, 30.0, 40.0]
@@ -181,7 +302,7 @@ def test_overlapping_offsets_accumulate_and_neutral_influence_changes_nothing(nu
     groups[0].influence = 200.0
     groups[1].influence = 300.0
     result = prepared.evaluate(p)
-    np.testing.assert_array_equal(result[7], [21.25, 22.0, 23.0])
+    np.testing.assert_array_equal(result[7], [21.25, 22.0, 23.0], err_msg="The fitted vertex needs both group offsets")
     np.testing.assert_array_equal(result[[0, 1, 2, 3, 4, 5, 6, 8]], original[[0, 1, 2, 3, 4, 5, 6, 8]])
 
 
@@ -204,6 +325,32 @@ def test_initial_fit_preserves_float32_mesh_boundaries(numeric, group_offset):
     np.testing.assert_array_equal(prepared.evaluate(p, initial_fit=True), original)
     preview_x = 32.0 + epsilon * (2 if group_offset else 1)
     np.testing.assert_array_equal(prepared.evaluate(p)[:, 0], [preview_x, preview_x])
+
+
+def test_smoothing_rounds_halfway_coordinates_only_on_initial_fit(numeric):
+    # A half blend moves each endpoint half a float32 step. The two ties
+    # round in opposite directions because the middle float has an odd mantissa.
+    step = 2.0**-23
+    original = np.array([[1.0, 0, 0], [1.0 + step, 1, 0]])
+    prepared = numeric.PreparedFit(
+        original, np.array([[0.0, 0, 0], [step, 0, 0]]), [0, 1], np.array([[0, 1]]), np.zeros((2, 3))
+    )
+    p = settings(fit_amount=1.0, disp_smooth_passes=1, disp_smooth_min=0.5, disp_smooth_max=0.5)
+    np.testing.assert_array_equal(prepared.evaluate(p, initial_fit=True)[:, 0], [1.0, 1.0 + 2 * step])
+    np.testing.assert_array_equal(prepared.evaluate(p)[:, 0], [1.0 + step / 2, 1.0 + 1.5 * step])
+
+
+def test_proximity_uses_the_actual_span_even_across_two_float32_steps(numeric):
+    start = 2.0**-10
+    step = 2.0**-33
+    distances = np.array([start, start + step, start + 2 * step], dtype=np.float32)
+    end = float(distances[-1])
+    weights = numeric.compute_proximity_weights(distances, start, end, "LINEAR")
+    np.testing.assert_array_equal(weights, [1.0, 0.5, 0.0])
+    # A slider change smaller than half a stored step collapses the ramp.
+    collapsed = float(np.float32(start + step / 4))
+    weights = numeric.compute_proximity_weights(distances, start, collapsed, "LINEAR")
+    np.testing.assert_array_equal(weights, [1.0, 0.0, 0.0])
 
 
 def test_replacing_offset_membership_discards_previous_scatter_targets(numeric):

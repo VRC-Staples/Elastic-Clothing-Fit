@@ -6,6 +6,8 @@
 - [ ] Run the [offline checks](../README.md#run-offline-verification). Review failures, missing results and skips. Keep the report and the exact ZIP tested. Never use a host-only build for distribution.
 - [ ] Check the Windows x64 and Linux x64 libraries, license notices and fallback. Require both 3.2.0 smoke checks and all eight full rows in the [build matrix](workflows/build.yml). Match each installed suite receipt to the archive SHA-256, Blender version and suite fingerprint. Review every skip reason.
 - [ ] In disposable profiles, try a clean install and an upgrade from the last stable release. Check a real garment, detail groups, Apply, Cancel, reopening, Remove Fit, a corrective copy and FBX round-trip. Check Undo and Redo. Inspect the result in motion.
+- [ ] Drag Distance from Body rapidly. Compare Apply with a fresh Preview at the final value. Cancel during a pending update and check that the garment stays restored. Rename the original mesh and reopen the file. Remove Fit must recognize the original, not a replacement with the old name.
+- [ ] Compare the installed ZIP with the previous build on reserved garments and bodies. Inspect silhouettes, visible clipping, layer order and attachment points. Record safe refusals separately from applied fits. Keep private scenes and measurements out of CI.
 - [ ] Check offline behavior, cancelled saves, download verification and restart on a test machine. Do not test updates on a working project.
 - [ ] Review the tutorial and promo at normal speed, including the audio and credits. Confirm distribution rights before posting either file.
 

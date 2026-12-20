@@ -8,7 +8,8 @@ import bpy
 from mathutils import Vector
 import numpy as np
 
-from elastic_fit.pipeline import _build_body_bvh, _measure_body_surface, _proxy_displacements
+from elastic_fit.geometry import local_correction, temporary_mesh
+from elastic_fit.pipeline import _build_body_bvh, _measure_body_surface, _proxy_samples
 
 
 def select(*objects):
@@ -247,12 +248,24 @@ def check_surface(scale, reflection):
     try:
         body.location = (2, 0, 3)
         body.scale.x = reflection
-        cloth.location = (2, 0, 1)
-        cloth.scale = (scale, scale, scale)
+        cloth.location = (1, 0, 1)
+        cloth.scale = (scale, 2 * scale, scale)
         bpy.context.view_layer.update()
         surface, sign = _build_body_bvh(cloth, body)
-        gap, normal = _measure_body_surface(surface, Vector((0, 0, 3 / scale)), sign)
+        gap, normal = _measure_body_surface(surface, Vector((1 / scale, 0, 3 / scale)), sign)
         assert gap == 1 / scale and tuple(normal) == (0, 0, 1), (scale, reflection, gap, normal)
+
+        # The shrinkwrap path bakes the evaluated mesh into float32, unlike
+        # the BVH solve. Check its stored vertices and winding in Blender.
+        with temporary_mesh(bpy.context, body, "Alignment", evaluated_in=cloth) as staged:
+            world = np.array([staged.matrix_world @ vertex.co for vertex in staged.data.vertices])
+            expected = [[2 - 4 * reflection, -4, 3], [2 + 4 * reflection, -4, 3], [2, 4, 3]]
+            np.testing.assert_array_equal(world, expected)
+            assert staged.data.polygons[0].normal.z > 0
+            # A world correction is a vector: no object translation, and
+            # the same world movement along Y needs half as many local units.
+            delta = local_correction(cloth.matrix_world.to_3x3(), world, world + [2, 2, -1])
+            np.testing.assert_array_equal(delta, np.tile([2, 1, -1], (3, 1)) / scale)
     finally:
         for obj in (body, cloth):
             mesh = obj.data
@@ -267,7 +280,7 @@ def check_collapsed_proxy(scale):
     proxy = mesh_object("Collapsed", points, [(0, 1, 2)])
     try:
         after = points + np.array([(1, 2, 3), (4, 5, 6), (-1, -2, -3)]) * scale
-        moves = _proxy_displacements(proxy, points, after, points, [2, 1], [0])
+        moves = _proxy_samples(proxy, points, points, [2, 1], [0]).displacements(points, after)
         np.testing.assert_array_equal(points[[2, 1]] + moves, after[[2, 1]])
     finally:
         mesh = proxy.data

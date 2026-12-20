@@ -426,6 +426,10 @@ def check_falloff_modes():
         p.offset = 0.1
         _assert_equal(bpy.ops.efit.fit(), {"FINISHED"}, "offset Post Shrinkwrap fit starts")
         _assert_equal(coordinates(), original, "Post Shrinkwrap suppresses fit when the wrap remains beyond End")
+        p.offset = 0.0
+        _assert_equal(coordinates(), post, "a live zero offset restores the full wrap inside Start")
+        p.offset = 0.1
+        _assert_equal(coordinates(), original, "moving outside End again restores the input")
         bpy.ops.efit.preview_cancel()
         p.offset = 0.0
 
@@ -444,6 +448,10 @@ def check_falloff_modes():
         second = [v.index for v in cloth.data.vertices if any(g.group == 1 for g in v.groups)]
         _assert_true(bool(first) and all((after[i] - original[i]).length > 0.1 for i in first), "changing group Mode moves that group")
         _assert_true(bool(second) and all(after[i] == original[i] for i in second), "changing group Mode leaves the other group unchanged")
+        p.offset = 0.1
+        _assert_equal(coordinates(), original, "live spacing also refreshes group Post Shrinkwrap distances")
+        p.offset = 0.0
+        _assert_equal(coordinates(), after, "mixed falloff groups recover after a spacing round trip")
         bpy.ops.efit.preview_cancel()
         _assert_equal(bpy.ops.efit.fit(), {"FINISHED"}, "mixed group Modes start a preview")
         _assert_true(all((a - b).length < 1e-6 for a, b in zip(after, coordinates())), "initial fit honors mixed per-group proximity modes")

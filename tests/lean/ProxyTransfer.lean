@@ -1,6 +1,6 @@
 import Std
 
-/- Run with `lean tests/lean/ProxyTransfer.lean` (Lean 4.24). Model one mesh in
+/- Run with `lean tests/lean/ProxyTransfer.lean`. Model one mesh in
    common fixed-point units. This covers raw movement before smoothing, falloff,
    group offsets and follow. It does not model Blender or floating-point rounding. -/
 namespace ProxyTransfer

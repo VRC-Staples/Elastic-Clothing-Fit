@@ -300,18 +300,24 @@ jobs:
           python -m pip install --require-hashes --only-binary=:all: --no-deps \
             -r .github/requirements-ci-numpy.txt -r .github/requirements-ci-workflows.txt \
             -r .github/requirements-verification.txt
+          pin=$(<lean-toolchain)
+          version=${pin#leanprover/lean4:v}
+          dist="lean-$version-linux"
           cd "$RUNNER_TEMP"
           curl -fsSL --retry 3 https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar -o tla2tools.jar
-          curl -fsSL --retry 3 https://github.com/leanprover/lean4/releases/download/v4.24.0/lean-4.24.0-linux.tar.zst -o lean.tar.zst
-          echo 'b14f5e5159219dd1a1956c3b806813319f5e94ccd5bdfd56f54520609a5bb5ec  lean.tar.zst' | sha256sum --check
-          tar --zstd -xf lean.tar.zst lean-4.24.0-linux/bin lean-4.24.0-linux/lib
+          curl -fsSL --retry 3 "https://github.com/leanprover/lean4/releases/download/v$version/$dist.tar.zst" -o lean.tar.zst
+          echo 'dd354d8f12414de3ca9c53290c70c38f4272bd6d6c9b659da24fd3438873bea1  lean.tar.zst' | sha256sum --check
+          mkdir lean
+          tar --zstd -xf lean.tar.zst -C lean --strip-components=1 "$dist/bin" "$dist/lib"
       - name: Verify models, proofs, production contracts and garment quality
         if: ${{ !cancelled() && matrix.bounded }}
         env:
-          ECF_LEAN: ${{ runner.temp }}/lean-4.24.0-linux/bin/lean
+          ECF_LEAN: ${{ runner.temp }}/lean/bin/lean
           TLA2TOOLS_JAR: ${{ runner.temp }}/tla2tools.jar
         run: |
           export PATH="$JAVA_HOME_17_X64/bin:$PATH"
+          timeout 300s "$ECF_LEAN" -DwarningAsError=true --run tools/CheckProofs.lean --self-test
+          timeout 180s python -B tools/test_lean_mutations.py
           xvfb-run -a python -B tools/check_project_contracts.py \
             --blender "$HOME/blender-cache/$BLENDER_DIR/blender" --archive "$ADDON_ARCHIVE" \
             --functional-report "$RUNNER_TEMP/run-all-$BLENDER_VERSION.json" \

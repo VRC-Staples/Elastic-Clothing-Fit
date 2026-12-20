@@ -330,19 +330,43 @@ if _programmatic:
         _assert_true(np.allclose(_mesh_coordinates(cloth), expected, atol=2e-7, rtol=0), "full fit reaches the plane without neighboring height bleed")
         _assert_equal(bpy.ops.efit.preview_cancel(), {"FINISHED"}, "cancel the panel fit")
 
+    # Past a finite edge the nearest-point offset has a sideways component.
+    # Sliding along the face normal instead would leave every X at 2.
+    for vertex in cloth.data.vertices:
+        vertex.co.x += 2.125
+    cloth.data.update()
+    p.offset = 0.05
+    _assert_equal(bpy.ops.efit.fit(), {"FINISHED"}, "fit beyond a body edge")
+    fresh = np.array(_mesh_coordinates(cloth))
+    _assert_true(np.all(fresh[:, 0] > 2.03), "the outside wrap moves away from the edge, not straight up")
+    bpy.ops.efit.preview_cancel()
+    p.offset = 0.0
+    _assert_equal(bpy.ops.efit.fit(), {"FINISHED"}, "start with zero offset at the edge")
+    zero = np.array(_mesh_coordinates(cloth))
+    previous_ids = _scene_ids()
+    body.location.z += 1
+    bpy.context.view_layer.update()
+    p.offset = 0.05
+    np.testing.assert_array_equal(_mesh_coordinates(cloth), fresh)
+    p.offset = 0.0
+    np.testing.assert_array_equal(_mesh_coordinates(cloth), zero)
+    _assert_equal(_scene_ids(), previous_ids, "spacing edits leave no temporary meshes or objects")
+    body.location.z -= 1
+    bpy.ops.efit.preview_cancel()
+
     # A coincident preserved point must not pin a fitted sample. Gather in fitted order.
     originals = np.array([(0, 0, 0), (0, 0, 0), (1, 0, 0), (0, 1, 0)], dtype=np.float64)
     pre = np.vstack((originals, [0.5, 0.5, 0]))
     post = pre.copy()
     post[:, 2] = [2, 2, 4, 8, 16]
-    moves = pipeline._proxy_displacements(cloth, pre, post, originals, [3, 0], [1, 2])
+    moves = pipeline._proxy_samples(cloth, pre, originals, [3, 0], [1, 2]).displacements(pre, post)
     _assert_true(np.array_equal(moves, [[0, 0, 8], [0, 0, 2]]), "sparse transfer keeps fitted row order and fitted wins coincident ties")
 
     # A loose vertex in the original prefix is not a face sample.
     pre[4] = (0.25, 0.25, 0)
     post = pre.copy()
     post[:4, 2] = 3
-    moves = pipeline._proxy_displacements(cloth, pre, post, pre.copy(), [4], [])
+    moves = pipeline._proxy_samples(cloth, pre, pre.copy(), [4], []).displacements(pre, post)
     _assert_true(np.allclose(moves, [[0, 0, 3]]), "loose points still sample the nearest face")
 
     # A loose sample in the same request must not make two coincident seam
@@ -350,7 +374,7 @@ if _programmatic:
     pre[4] = pre[3]
     post = pre.copy()
     post[:, 2] = [2, 7, 4, 8, 16]
-    moves = pipeline._proxy_displacements(cloth, pre, post, pre.copy(), [4, 1, 0], [])
+    moves = pipeline._proxy_samples(cloth, pre, pre.copy(), [4, 1, 0], []).displacements(pre, post)
     _assert_true(np.array_equal(moves, [[0, 0, 8], [0, 0, 7], [0, 0, 2]]), "loose fallback preserves aligned seam movements")
 
     # Reordered corners: the center is equidistant from four corners. The right
@@ -359,7 +383,7 @@ if _programmatic:
     post = pre.copy()
     post[:, 2] = [4, 0, 12, 0]
     originals = np.array([(0, 0, 0), (1, 0, 0), (-1, 0, 0)], dtype=np.float64)
-    moves = pipeline._proxy_displacements(cloth, pre, post, originals, [0, 2], [1])
+    moves = pipeline._proxy_samples(cloth, pre, originals, [0, 2], [1]).displacements(pre, post)
     _assert_true(np.array_equal(moves, [[0, 0, 1], [0, 0, 4]]), "surface lookup interpolates missing samples but reproduces exact corners")
 
     # At the center, the two horizontal corners are twice as close as the vertical ones.
@@ -367,7 +391,7 @@ if _programmatic:
     pre = np.array([(-1, 0, 0), (0, -2, 0), (1, 0, 0), (0, 2, 0)], dtype=np.float64)
     post = pre.copy()
     post[0, 2] = 6
-    moves = pipeline._proxy_displacements(cloth, pre, post, np.zeros((1, 3)), [0], [])
+    moves = pipeline._proxy_samples(cloth, pre, np.zeros((1, 3)), [0], []).displacements(pre, post)
     _assert_true(np.allclose(moves, [[0, 0, 2]], rtol=0, atol=1e-7), "closer corners contribute more to the fallback movement")
 
     print("\n=== STEP 8: Hull Fit bridges a notch ===")

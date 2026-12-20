@@ -350,6 +350,7 @@ if _programmatic:
 
     with tempfile.TemporaryDirectory() as directory:
         path = os.path.join(directory, "applied_fit.blend")
+        fit_mesh.name = "Saved fit renamed after Apply"
         bpy.ops.wm.save_as_mainfile(filepath=path, copy=True)
         fit_mesh.edges.add(1)
         fit_mesh.edges[-1].vertices = (0, 2)
@@ -558,16 +559,14 @@ def _check_native_preserve_follow(backend_name, batch_tree):
 
 
 def _check_preserved_proxy_boundary():
-    from elastic_fit.pipeline import _pin_preserved_proxy_vertices
+    from elastic_fit.pipeline import _preserved_proxy_mask
 
     originals = [mathutils.Vector((-2, 0, 0)), mathutils.Vector((2, 0, 0))]
     positions = [mathutils.Vector((x, y, z)) for x in range(-4, 5) for y in (-2, 0, 2) for z in (-2, 0, 2)]
-    offset = mathutils.Vector((0, 0, 1))
     for fitted, preserved, sign in ((0, 1, 1), (1, 0, -1)):
-        wrapped = [position + offset for position in positions]
-        _pin_preserved_proxy_vertices(positions, wrapped, originals, [fitted], [preserved])
-        expected = [position if sign * position.x > 0 else position + offset for position in positions]
-        _assert_equal(wrapped, expected, f"preserved proxy vertices stop at the midpoint in direction {sign:+}")
+        pinned = _preserved_proxy_mask(positions, originals, [fitted], [preserved])
+        expected = [sign * position.x > 0 for position in positions]
+        _assert_equal(pinned.tolist(), expected, f"preserved proxy vertices stop at the midpoint in direction {sign:+}")
 
 
 def _check_preserve_follow_backend_switch():

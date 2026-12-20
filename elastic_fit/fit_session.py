@@ -9,6 +9,7 @@ import numpy as np
 from bpy.props import PointerProperty
 
 from . import fit_groups, geometry, saved_fit
+from .clearance import RepairRejected
 from .deformation import PreparedFit
 from .fit_strategy import Classic, PosedFit, strategy_for
 from .preview_smoothing import SmoothingOwnershipError, is_previous_smoothing, startup_cleanup
@@ -37,6 +38,7 @@ class PreviewStatus:
 
 def _evaluate(context, cloth, prepared, strategy, settings, *, initial_fit=False, profile=False):
     start = perf_counter() if profile else 0.0
+    prepared.refresh_offset(context, settings.offset)
     weights = fit_groups.prepare_groups(prepared, cloth, settings, initial_fit=initial_fit)
     proximity = perf_counter() - start if profile else 0.0
     coordinates = strategy.evaluate(context, cloth, prepared, settings, proximity_weights=weights, initial_fit=initial_fit, profile=profile)
@@ -53,8 +55,10 @@ class FitSession:
     mesh_identity: int
     layout: saved_fit.PreviewLayout
     error: str = ""
+    showing_start: bool = False
     _updating: bool = False
     _pending_smoothing: bool = False
+    pending_offset: bool = False
     _rejected: set = field(default_factory=set)
 
     def reject_control(self, row, key):
@@ -77,6 +81,10 @@ class FitSession:
             return PreviewStatus(str(exc), smoothing_conflict=True)
         if cloth.data.shape_keys:
             return PreviewStatus(_SHAPE_KEY_CONFLICT)
+        if self.pending_offset:
+            return PreviewStatus("Wait for the new distance to appear in Preview.")
+        if self.showing_start and not self.error:
+            return PreviewStatus("Turn off Show Starting Position to apply the fit.")
         if self._rejected:
             names = ", ".join(sorted({key for _, key in self._rejected}))
             return PreviewStatus(f"Correct the rejected Preview settings ({names}) or cancel before Apply.")
@@ -101,12 +109,19 @@ class FitSession:
                 return
             self.require_layout(cloth.data, live=True)
             self.modifiers(cloth)
-            coordinates = _evaluate(context, cloth, self.prepared, self.strategy, settings, profile=profile)
+            show_start = self.prepared.alignment_y is not None and settings.show_start_position
+            if show_start:
+                coordinates = self.prepared.positions
+                if self.prepared.pose is not None:
+                    coordinates = self.prepared.pose.unpose(coordinates)
+            else:
+                coordinates = _evaluate(context, cloth, self.prepared, self.strategy, settings, profile=profile)
             if self._pending_smoothing and smoothing:
                 smoothing.sync(cloth, settings)
                 self._pending_smoothing = False
             start = perf_counter() if profile else 0.0
             _write_coordinates(cloth.data, coordinates, None)
+            self.showing_start = show_start
             if profile:
                 self.prepared.last_timings["fset"] = perf_counter() - start
             self.error = ""
@@ -132,7 +147,7 @@ _active: FitSession | None = None
 
 def private_clothing(cloth):
     mesh = cloth.data
-    return mesh.users - mesh.use_fake_user <= 1 and not (mesh.library or mesh.override_library or cloth.library or cloth.override_library)
+    return saved_fit.data_users(cloth) <= 1 and not (mesh.library or mesh.override_library or cloth.library or cloth.override_library)
 
 
 def require_private_clothing(cloth):
@@ -159,10 +174,61 @@ def fit_blockers(cloth):
     return keys is not None and len(keys.key_blocks) > 0, modifiers
 
 
-def start(context, cloth, body, settings) -> "FitPreparation":
-    """Fit the current coordinates and publish only after preview setup succeeds."""
+def _initial_fit(context, cloth, body, settings):
     from .pipeline import prepare_fit
 
+    def evaluate(preparation):
+        prepared = preparation.prepared
+        if settings.fit_mode == "EXCLUSIVE" and not prepared.fitted_indices:
+            raise ValueError("Assign vertices with positive weights to at least one group in Groups to Fit.")
+        strategy = strategy_for(context, cloth, body, preparation, settings)
+        coordinates = _evaluate(context, cloth, prepared, strategy, settings, initial_fit=True)
+        return preparation, strategy, coordinates
+
+    def candidate(shift_y):
+        return evaluate(prepare_fit(context, cloth, body, settings, shift_y=shift_y))
+
+    initial = prepare_fit(context, cloth, body, settings)
+    if initial.alternate_y is not None:
+        # Only Constrained Auto supplies a second placement. Rebuild the
+        # wrap from the source; never move an already corrected result.
+        try:
+            return evaluate(initial)
+        except RepairRejected:
+            alternate = initial.alternate_y
+        del initial
+        return candidate(alternate)
+
+    proposed = evaluate(initial)
+    del initial
+    shift = proposed[0].prepared.alignment_y
+    # Constrained checks its own clearance. Never override a manual placement.
+    if settings.start_alignment != "AUTO" or settings.fit_solver != "CLASSIC" or not shift:
+        return proposed
+
+    screen = geometry.AlignmentScreen(body.evaluated_get(context.evaluated_depsgraph_get()))
+    score = screen.measure(context, cloth, proposed[2])
+    if not any(score):
+        return proposed
+
+    baseline = candidate(0.0)
+    limits = screen.measure(context, cloth, baseline[2])
+
+    def no_worse(values):
+        return all(value <= limit for value, limit in zip(values, limits))
+
+    if no_worse(score):
+        return proposed
+    # Try one shorter step, not a search fitted to a particular garment.
+    del proposed
+    shorter = candidate(shift * 0.5)
+    if no_worse(screen.measure(context, cloth, shorter[2])):
+        return shorter
+    return baseline
+
+
+def start(context, cloth, body, settings) -> "FitPreparation":
+    """Fit the current coordinates and publish only after preview setup succeeds."""
     if has_live_preview():
         raise PreviewBakeError("Finish the current Preview before starting another fit.")
     previous_modifiers = startup_cleanup(cloth, cleanup=settings.cleanup)
@@ -184,12 +250,8 @@ def start(context, cloth, body, settings) -> "FitPreparation":
         if mesh.is_editmode or body.data.is_editmode:
             raise PreviewBakeError("Switch the clothing and body to Object Mode before starting Fit.")
         saved_uvs = _save_uvs(mesh) if settings.preserve_uvs else None
-        preparation = prepare_fit(context, cloth, body, settings)
+        preparation, strategy, coordinates = _initial_fit(context, cloth, body, settings)
         prepared = preparation.prepared
-        if settings.fit_mode == "EXCLUSIVE" and not prepared.fitted_indices:
-            raise ValueError("Assign vertices with positive weights to at least one group in Groups to Fit.")
-        strategy = strategy_for(context, cloth, body, preparation, settings)
-        coordinates = _evaluate(context, cloth, prepared, strategy, settings, initial_fit=True)
 
         with saved_fit.stage_preview(cloth, prepared.originals, rollback, track_uvs=bool(saved_uvs)) as layout:
             rollback.callback(_write_coordinates, mesh, prepared.originals, saved_uvs)
@@ -199,6 +261,7 @@ def start(context, cloth, body, settings) -> "FitPreparation":
             if smoothing:
                 owned, obsolete = smoothing.stage(cloth, settings, rollback)
             rollback.callback(retire)
+            settings.property_unset("show_start_position")
             _publish(context, cloth, prepared, layout=layout, strategy=strategy, saved_uvs=saved_uvs)
             if smoothing:
                 smoothing.finish(cloth, owned, previous_modifiers + obsolete)
@@ -237,6 +300,10 @@ def _publish(context, cloth, prepared, *, layout: saved_fit.PreviewLayout, strat
 
 def retire():
     global _active
+    if _active is not None and _active.pending_offset:
+        from .preview import _cancel_offset
+
+        _cancel_offset(_active)
     _active = None
     for manager in bpy.data.window_managers:
         for name, _ in _BINDINGS:
@@ -285,6 +352,7 @@ def for_update(context, scene, *, smoothing_only):
     if live is None:
         # The setting changed, but the original mesh or scene was not available.
         preview.error = "Adjust a slider in the original scene to refresh Preview before Apply."
+        preview.pending_offset = False
         if smoothing_only:
             preview._pending_smoothing = True
     return live
@@ -315,6 +383,8 @@ def _write_originals(cloth, flat):
 def _finish(context):
     retire()
     settings = context.scene.efit_props
+    settings.property_unset("show_start_position")
+    settings.property_unset("start_alignment")
     settings.fit_mode = "FULL"
     settings.use_exclusive_mode = False
     settings.ui_tab = "FULL"

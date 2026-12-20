@@ -22,6 +22,224 @@ def _normals(t):
     return n / size[:, None]
 
 
+def _link_lift(delta, linked, fixed):
+    for group in linked:
+        moves = delta[group]
+        delta[group] = moves[np.argmax(_dot(moves, moves))] if not fixed[group].any() else 0
+
+
+def _spread_lift(points, faces, field, fixed, *, buried=None):
+    """Diffuse the correction, not the garment, along triangle edges only."""
+    src = faces.ravel()
+    dst = faces[:, [1, 2, 0]].ravel()
+    edge = points[src] - points[dst]
+    change = field[src] - field[dst]
+    squared = _dot(edge, edge)
+    # Small, nearly uniform translations need no redistribution.
+    gradient = 0.05
+    if not np.any(_dot(change, change) > gradient**2 * squared):
+        return
+
+    length = np.sqrt(squared)
+    n = len(points)
+    # For a required gap, carry the lift along the fabric at the same
+    # gradient that triggers diffusion. Keep the first attempt narrower.
+    fade = 0.1 if buried is None else gradient
+    requested = field[buried] if buried is not None and len(buried) else None
+    _extend_lift(src, dst, fade * length, field, fixed)
+    # Blend competing directions. Short edges follow each other more closely.
+    # Use both directions even on boundaries. Recheck all contacts next pass.
+    weight = 1 / length
+    total = np.bincount(src, weight, minlength=n) + np.bincount(dst, weight, minlength=n)
+    total[total == 0] = 1
+    for _ in range(4):
+        for axis in range(3):
+            values = field[:, axis]
+            neighbors = np.bincount(src, weight * values[dst], minlength=n) + np.bincount(dst, weight * values[src], minlength=n)
+            values += 0.75 * (neighbors / total - values)
+        field[fixed] = 0
+
+    # A single buried corner delays all face contacts. Keep at least half
+    # its requested outward component without undoing tangential smoothing.
+    # Face shifts can compete at shared corners, so don't amplify them.
+    if requested is not None:
+        squared = _dot(requested, requested)
+        shortfall = 0.5 * squared - _dot(field[buried], requested)
+        lost = shortfall > 0
+        if lost.any():
+            field[buried[lost]] += (shortfall[lost] / squared[lost])[:, None] * requested[lost]
+
+
+def _extend_lift(src, dst, fade, field, fixed):
+    # Extend the dominant lift with a linear fade along the fabric. Starting
+    # diffusion at zero across a thin fold can invert it before the two sides converge.
+    size = np.linalg.norm(field, axis=1)
+    n = len(field)
+    owner = np.empty(n, dtype=np.int32)
+    for _ in range(12):
+        diff = size[src] - size[dst]
+        forward = (diff > fade) & ~fixed[dst]
+        reverse = (diff < -fade) & ~fixed[src]
+        if not (forward.any() or reverse.any()):
+            break
+        a = np.concatenate((src[forward], dst[reverse]))
+        b = np.concatenate((dst[forward], src[reverse]))
+        reach = size[a] - np.concatenate((fade[forward], fade[reverse]))
+        np.maximum.at(size, b, reach)
+        best = size[b] == reach
+        # Break exact ties by vertex index, independent of face order.
+        owner.fill(n)
+        np.minimum.at(owner, b[best], a[best])
+        rows = np.flatnonzero(owner < n)
+        motion = field[owner[rows]]
+        field[rows] = motion * (size[rows] / np.linalg.norm(motion, axis=1))[:, None]
+
+
+def lift_hidden_tips(points, corners, surface, gap, delta):
+    """Probe crossed faces with clear corners. Keep the peak instead of averaging it away."""
+    triangles = points[corners]
+    centers = triangles.mean(axis=1)
+    midpoints = (triangles + np.roll(triangles, 1, axis=1)) * 0.5
+    # Sample the center, edge midpoints and halfway from the center to
+    # each edge midpoint and corner. A contact can miss all three edges.
+    centers = centers[:, None]
+    probes = np.concatenate((centers, midpoints, (triangles + centers) * 0.5, (midpoints + centers) * 0.5), axis=1)
+    peak = np.zeros(len(points))
+    for ids, tri, normal, samples in zip(corners, triangles, _normals(triangles), probes):
+        largest = 0.0
+        for point in samples:
+            near, outward, _, _ = surface.find_nearest(point)
+            if near is None or (point - np.asarray(near)) @ outward >= 0:
+                continue
+            axis = normal if normal @ outward >= 0 else -normal
+            # Reject grazing hits and remote surfaces, e.g. the opposite arm.
+            radius = np.linalg.norm(tri - point, axis=1).min()
+            _, exit_normal, _, distance = surface.ray_cast(point, axis, float(radius))
+            if exit_normal is not None and axis @ exit_normal >= 0.3 and distance > largest:
+                largest = distance
+                lift = axis * (distance + gap)
+        if largest:
+            rows = ids[peak[ids] < largest]
+            peak[rows] = largest
+            delta[rows] = lift
+
+
+def _face_shift(cloth, cn, obstacle, bn, target):
+    # Prefer a common shift along the cloth normal for a hidden tip.
+    # Use the obstacle plane when it needs less motion (steep cloth).
+    cn = np.where((_dot(cn, bn) < 0)[:, None], -cn, cn)
+    lift = target + _dot(obstacle - cloth[:, :1], cn[:, None]).max(axis=1)
+    push = target - _dot(cloth - obstacle[:, :1], bn[:, None]).min(axis=1)
+    return np.minimum(lift, push), np.where((lift <= push)[:, None], cn, bn)
+
+
+def spread_local_lift(points, faces, body, pairs, movable, gap, delta, *, peak_limit=None):
+    """Supplement inward vertex lifts with contacts through triangle interiors."""
+    patch = faces[movable[faces].any(axis=1)]
+    if not len(patch):
+        return
+    _normals(points[patch])  # Reject degenerate edges before inverse-length diffusion.
+    if pairs:
+        rows, obstacles = np.asarray(pairs, dtype=np.int32).T
+        # An embedded corner already supplies a direction for this triangle.
+        seeded = np.any(delta != 0, axis=1)
+        use = movable[faces[rows]].any(axis=1) & ~seeded[faces[rows]].any(axis=1)
+        if use.any():
+            vertices, indices = body
+            cloth = points[faces[rows[use]]]
+            obstacle = vertices[indices[obstacles[use]]]
+            size, direction = _face_shift(cloth, _normals(cloth), obstacle, _normals(obstacle), gap)
+            # A tip often touches multiple faces. Apply its largest lift once per vertex.
+            corners = faces[rows[use]]
+            peak = np.zeros(len(points))
+            np.maximum.at(peak, corners, size[:, None])
+            pair, corner = np.nonzero(peak[corners] == size[:, None])
+            delta[corners[pair, corner]] = direction[pair] * size[pair, None]
+    delta[~movable] = 0
+    if peak_limit is None:
+        _spread_lift(points, patch, delta, ~movable)
+    elif peak_limit:
+        # Fade along fabric edges without averaging a small dent into its
+        # neighbours. Leave some strain budget for competing lift directions.
+        a, b = patch.ravel(), patch[:, [1, 2, 0]].ravel()
+        fade = 0.7 * peak_limit * np.linalg.norm(points[a] - points[b], axis=1)
+        _extend_lift(a, b, fade, delta, ~movable)
+
+
+def taper_lift(points, patch, delta, limit):
+    """Reduce large lifts toward adjacent smaller ones, never across a pin."""
+    a = patch.ravel()
+    b = patch[:, [1, 2, 0]].ravel()
+    # The change in edge length cannot exceed the difference in endpoint
+    # motions. Aim just inside the limit; Blender still checks the final mesh.
+    length = np.linalg.norm(points[a] - points[b], axis=1)
+    budget = length * (0.95 * limit)
+    threshold = length * limit
+    start = points[patch]
+    reference = _normals(start)
+    field = delta.copy()
+    pull = np.empty(len(points))
+    owner = np.empty(len(points), dtype=np.int32)
+    for _ in range(24):
+        distance = np.linalg.norm(field[a] - field[b], axis=1)
+        q = start + field[patch]
+        flipped = np.repeat(_dot(reference, np.cross(q[:, 1] - q[:, 0], q[:, 2] - q[:, 0])) <= 0, 3)
+        # A skinny face can turn over even when its edges barely stretch.
+        # Bring its corners toward a common translation, then revisit neighbors.
+        bad = (distance > threshold) | flipped
+        if not bad.any():
+            break
+        x, y = a[bad], b[bad]
+        size = _dot(field, field)
+        swap = (size[x] < size[y]) | ((size[x] == size[y]) & (x < y))
+        high, low = np.where(swap, y, x), np.where(swap, x, y)
+        fraction = np.ones(len(high))
+        regular = ~flipped[bad]
+        fraction[regular] -= budget[bad][regular] / distance[bad][regular]
+        # Resolve competing edges deterministically, independent of face order.
+        pull.fill(0)
+        np.maximum.at(pull, high, fraction)
+        strongest = fraction == pull[high]
+        owner.fill(len(points))
+        np.minimum.at(owner, high[strongest], low[strongest])
+        rows = np.flatnonzero(owner < len(points))
+        field[rows] += pull[rows, None] * (field[owner[rows]] - field[rows])
+    return field
+
+
+def interior_steps(start, corrected, patch, delta, limit, *, preserve_peak):
+    """Spend only the remaining edge allowance, including edges to pinned rows.
+
+    The caller can pin a conflicting triangle in delta between trials. Propagate
+    the new constraints along connected edges before proposing the next step.
+    """
+    a, b = patch.ravel(), patch[:, [1, 2, 0]].ravel()
+    length = np.linalg.norm(start[a] - start[b], axis=1)
+    current = np.linalg.norm(corrected[a] - corrected[b], axis=1)
+    if preserve_peak is not None:
+        _extend_lift(a, b, 0.3 * limit * current, delta, ~preserve_peak)
+    used = abs(current - length)
+    slack = np.maximum(0, limit * length - used)
+    scale = np.empty(len(delta))
+    for _ in range(4):
+        # The difference in endpoint motion bounds the change in length.
+        # Scaling one endpoint can tighten an adjacent edge. The final
+        # deformation check is authoritative even if relaxation stops early.
+        for _ in range(16):
+            diff = np.linalg.norm(delta[a] - delta[b], axis=1)
+            over = diff > slack
+            if not over.any():
+                break
+            scale.fill(1)
+            ratio = 0.98 * slack[over] / diff[over]
+            np.minimum.at(scale, a[over], ratio)
+            np.minimum.at(scale, b[over], ratio)
+            delta *= scale[:, None]
+        if not delta.any():
+            return
+        yield delta
+
+
 def _bounds_tree(t):
     # Spatially order leaves once. Each parent contains both child boxes, including
     # the last unpaired leaf of an odd level. No dense cloth-by-body product.
@@ -83,6 +301,14 @@ def _close_pairs(a, b, margin):
     bp = (b - origin) @ axes.transpose(0, 2, 1)
     gap = np.maximum(ap.min(axis=1) - bp.max(axis=1), bp.min(axis=1) - ap.max(axis=1))
     return ~((gap > 0) & (gap >= margin[:, None] * np.linalg.norm(axes, axis=2))).any(axis=1)
+
+
+class RepairRejected(ValueError):
+    """A valid input placement could not meet the geometric limits."""
+
+
+class RepairStalled(RepairRejected):
+    """Movable contacts remain after the bounded correction passes."""
 
 
 class Surface:
@@ -152,7 +378,7 @@ class Surface:
             bad[rows] = True
         return int(bad.sum())
 
-    def repair(self, coords, faces, margin, *, fixed=None, linked=()):
+    def repair(self, coords, faces, margin, *, fixed=None, linked=(), wide=False):
         coords = np.asarray(coords, dtype=np.float64)
         points = coords - self.origin
         faces = np.asarray(faces, dtype=np.int32)
@@ -166,32 +392,23 @@ class Surface:
         for iteration in range(13):
             t = points[faces]
             normals = _normals(t)
-            inside = self._inside(points) & (floor > 0)
+            buried = np.flatnonzero(self._inside(points) & (floor > 0))
             delta = np.zeros_like(points)
-            for vi in np.flatnonzero(inside):
+            for vi in buried:
                 nearest, normal, _, _ = self.nearest.find_nearest(points[vi])
                 delta[vi] = np.asarray(nearest) - points[vi] + np.asarray(normal) * (floor[vi] + self.pad)
-            if not inside.any():
-                # Prefer a common shift along the cloth normal for a hidden tip.
-                # Use the obstacle plane when it needs less motion (steep cloth).
+            if not len(buried):
                 size = np.zeros(len(t))
                 shifts = np.zeros((len(t), 3))
                 for rows, face in self._contacts(t, margins):
-                    bn = self.normals[face]
-                    cn = normals[rows].copy()
-                    cn[_dot(cn, bn) < 0] *= -1
-                    target = margins[rows] + self.pad
-                    lift = target + _dot(self.body[face] - t[rows, :1], cn[:, None]).max(axis=1)
-                    push = target - _dot(t[rows] - self.body[face, :1], bn[:, None]).min(axis=1)
-                    d = np.minimum(lift, push)
-                    direction = np.where((lift <= push)[:, None], cn, bn)
+                    d, direction = _face_shift(t[rows], normals[rows], self.body[face], self.normals[face], margins[rows] + self.pad)
                     np.maximum.at(size, rows, d)
                     best = d == size[rows]
                     shifts[rows[best]] = direction[best] * d[best, None]
                 hit = size > 0
                 if not hit.any():
                     if (_dot(normals, reference) <= 0).any():
-                        raise ValueError('The correction would fold a triangle. Adjust the garment first.')
+                        raise RepairRejected('The correction would fold a triangle. Adjust the garment first.')
                     if not iteration:
                         return coords
                     points += self.origin
@@ -202,14 +419,18 @@ class Surface:
                 for col in faces[hit].T:
                     np.add.at(delta, col, shifts[hit])
                 delta /= np.maximum(weight[:, None], 1)
-            for group in linked:
-                moves = delta[group]
-                delta[group] = moves[np.argmax(_dot(moves, moves))] if not fixed[group].any() else 0
             delta[fixed] = 0
-            if iteration == 12 or not delta.any():
+            # Seed the fabric at every attachment, then restore the common
+            # translation after diffusion. Never infer links from proximity.
+            _link_lift(delta, linked, fixed)
+            if not delta.any() or fixed[buried].any():
                 break
+            if iteration == 12:
+                raise RepairStalled('Cannot clear the body within the movement constraints. Check fixed groups, narrow gaps and the starting pose.')
+            _spread_lift(points, faces, delta, fixed, buried=buried if wide else None)
+            _link_lift(delta, linked, fixed)
             points += delta
-        raise ValueError('Cannot clear the body within the movement constraints. Check fixed groups, narrow gaps and the starting pose.')
+        raise RepairRejected('Cannot clear the body. Check fixed groups, narrow gaps and the starting pose.')
 
 
 def _margins(margin, n, *, allow_zero=False):
@@ -221,9 +442,18 @@ def _margins(margin, n, *, allow_zero=False):
 
 def check_deformation(start, final, limit):
     """Include seam and rigid-group motion as well as clearance repair."""
-    if (_dot(_normals(start), _normals(final)) <= 0).any():
-        raise ValueError('The correction would fold a triangle. Adjust the garment first.')
-    before = np.linalg.norm(start - np.roll(start, 1, axis=1), axis=2)
-    after = np.linalg.norm(final - np.roll(final, 1, axis=1), axis=2)
+    if not 0 <= limit <= 1:
+        raise ValueError('Max Edge Change must be between 0% and 100%.')
+    start = np.asarray(start, dtype=np.float64)
+    final = np.asarray(final, dtype=np.float64)
+    if start.shape != final.shape:
+        raise ValueError('The correction must keep the same triangle corners.')
+    with np.errstate(over='ignore', invalid='ignore'):
+        if (_dot(_normals(start), _normals(final)) <= 0).any():
+            raise RepairRejected('The correction would fold a triangle. Adjust the garment first.')
+        before = np.linalg.norm(start - np.roll(start, 1, axis=1), axis=2)
+        after = np.linalg.norm(final - np.roll(final, 1, axis=1), axis=2)
+    if not np.all((before > 0) & (after > 0) & np.isfinite(before) & np.isfinite(after)):
+        raise RepairRejected('The correction needs finite, nonzero edge lengths.')
     if (np.abs(after - before) > limit * before).any():
-        raise ValueError('The correction would exceed the edge stretch limit. Adjust the starting fit.')
+        raise RepairRejected('The correction would exceed the edge stretch limit. Adjust the starting fit.')

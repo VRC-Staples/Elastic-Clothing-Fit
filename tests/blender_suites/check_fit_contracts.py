@@ -236,8 +236,47 @@ def check_preview_owner(body):
         settings.fit_amount = 0.25
         mesh.name = "Renamed during Preview"
         assert bpy.ops.efit.preview_apply() == {"FINISHED"}
+        old_name = mesh.name
+        mesh.name = "Renamed after Apply"
+        assert bpy.ops.efit.remove.poll()
+        copy = mesh.copy()
+        try:
+            copy.name = old_name
+            clothing.data = copy
+            fitted = read_mesh(clothing)
+            assert not bpy.ops.efit.remove.poll() and not fit_session.remove(clothing)
+            assert read_mesh(clothing) == fitted
+        finally:
+            clothing.data = mesh
+            bpy.data.meshes.remove(copy)
         assert bpy.ops.efit.remove() == {"FINISHED"}
         assert read_mesh(clothing) == original
+
+
+def check_pending_distance(body):
+    # Exercise the sidebar callback in a real UI region, but finish the
+    # operator before yielding to the event loop. A stale Apply must fail.
+    with garment(body) as (clothing, settings):
+        area = next(a for a in bpy.context.screen.areas if a.type == "VIEW_3D")
+        sidebar = next(r for r in area.regions if r.type == "UI")
+        original = read_mesh(clothing)
+        assert bpy.ops.efit.fit() == {"FINISHED"}
+        initial = read_mesh(clothing)
+        with bpy.context.temp_override(area=area, region=sidebar):
+            settings.offset = 0.04
+            settings.offset = 0.06
+        assert read_mesh(clothing) == initial
+        assert bpy.ops.efit.preview_apply() == {"CANCELLED"}
+        assert bpy.ops.efit.preview_cancel() == {"FINISHED"}
+        assert read_mesh(clothing) == original
+        assert bpy.ops.efit.fit() == {"FINISHED"}
+        target = read_mesh(clothing)
+        assert target != initial
+        with bpy.context.temp_override(area=area, region=sidebar):
+            settings.offset = 0.03
+        settings.offset = 0.06
+        assert bpy.ops.efit.preview_apply() == {"FINISHED"}
+        assert read_mesh(clothing) == target
 
 
 def check_preview_blockers(body):
@@ -341,6 +380,7 @@ def check_lifecycle() -> int:
         check_refit_remove(body)
         check_recovery(body)
         check_preview_owner(body)
+        check_pending_distance(body)
         check_preview_blockers(body)
         check_smoothing_order(body)
         check_empty_group(body)

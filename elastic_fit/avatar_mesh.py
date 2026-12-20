@@ -45,7 +45,7 @@ def _require_local(obj):
 def _require_editable(obj):
     _require_local(obj)
     data = obj.data
-    if data.library or data.override_library or data.users - int(data.use_fake_user) > 1:
+    if data.library or data.override_library or saved_fit.data_users(obj) > 1:
         raise ValueError(f"Make the data of '{obj.name}' local and single-user first.")
     if obj.type == "MESH" and saved_fit.can_restore(obj):
         raise ValueError(f"'{obj.name}' has a Saved fit. Use Remove Fit or edit a separate copy.")

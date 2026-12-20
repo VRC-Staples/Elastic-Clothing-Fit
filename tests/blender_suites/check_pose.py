@@ -230,7 +230,13 @@ def wrapped_pose():
         p.use_proximity_falloff = True
         check_gap(3 / 128)
         p.proximity_mode = "POST_SHRINKWRAP"
-        check_gap(9 / 512)
+        # The live wrap is 1/16 from the lid, not the starting 1/32.
+        # At 75% influence the gap is (1/8 - 3/4 * 1/16) / 4.
+        check_gap(5 / 256)
+        p.offset = 1 / 32
+        check_gap(11 / 1024)
+        p.offset = 1 / 16
+        check_gap(5 / 256)
         p.use_proximity_falloff = False
         if hull:
             assert bpy.ops.efit.preview_apply() == {"FINISHED"}

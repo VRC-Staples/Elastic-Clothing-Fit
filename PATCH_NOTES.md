@@ -2,9 +2,11 @@
 
 ## v1.1.0 (release candidate)
 
-Changes since v1.0.6. See the [walkthrough](https://github.com/VRC-Staples/Elastic-Clothing-Fit/wiki) for examples.
+Changes since v1.0.6. This candidate is not a stable release. See the [installation guide](README.md#installation) and the [walkthrough](https://github.com/VRC-Staples/Elastic-Clothing-Fit/wiki) for examples.
 
 **Platform change:** The next release supports Windows x64 and Linux x64 only. If you use macOS, keep a copy of your working version. The new package does not include Mac binaries or wheels.
+
+**Before upgrading:** Finish Preview. Keep the old ZIP, an untouched garment and a separate copy of the applied fit. Remove Fit needs a reference to the original mesh and matching vertex identities. Older files can lack these. A new Preview replaces the preceding Saved fit, even if you later cancel. See [upgrade and recovery](README.md#upgrade-from-v106).
 
 ### Blender sidebar
 
@@ -26,11 +28,17 @@ Changes since v1.0.6. See the [walkthrough](https://github.com/VRC-Staples/Elast
 
 ### Fit and Preview
 
-- Classic remains the default. In Full Mesh Fit, use Add Rigid Detail for each bow or button. Each detail can turn and move as one piece. Detail Gap targets its vertices, not entire faces.
-- Constrained fitting checks body clearance after smoothing and again on Apply. It supports a regional gap, paired seams and one rigid group that moves without rotation.
+- Classic and full mesh fitting remain the defaults. **Adjust Fit** opens in Preview. **Fit Selected Areas** limits fitting to the groups you list.
+- **Start Position** is off by default. Auto estimates a front-to-back shift for an upright garment. Manual uses your signed Shift Y. Inspect the shift with **Show Starting Position**. Turn it off before applying.
+- **Local Adjustments → Add Adjustment** pairs a clothing group with a behavior. You can override suggestions for split edges and separate pieces before confirming.
+- In a full Classic fit, **Keep Shape** lets one bow or button move and turn as a unit. Detail Gap targets its vertices, not entire faces.
+- **Keep Shape & Attachments** moves separate pieces with nearby fabric in either solver. Mark complete pieces without the supporting fabric. Inspect the contacts on both sides.
+- Classic can lift fabric after smoothing. **Reduce Clipping Automatically** leaves opening edges in place. A manual **Reduce Clipping** group takes priority and limits the lift to marked fabric. Neither guarantees a clear garment.
+- **Constrained** checks clearance against a closed body after smoothing and again on Apply Fit. Use **Set Minimum Gap**, **Keep Connected** or **Move Together** for a region, split seam or group that must not turn. A repair can stop rather than fold a triangle or exceed the edge limit.
+- Changing **Distance from Body** in Preview wraps the starting garment again. Post Shrinkwrap falloff follows that change. Group spacing uses the current distance, even if Preview started at zero.
+- Crease smoothing can give narrow folds on a connected panel extra smoothing without increasing it across separate pieces.
 - Fit measures the posed clothing and body together. Exclusive smoothing leaves unselected vertices fixed. Use local, single-user clothing for Fit and Clear Blockers.
-- Offset group influence follows the current offset, including when Preview starts at zero. Check Pose and Constrained fitting now detect buried faces at shared triangle edges.
-- Constrained fitting now checks the posed garment. Max Edge Change includes seam and rigid-group adjustments. Follow Neighbors can reach fitted vertices behind the boundary. Classic refuses to apply rigid details if the body or clothing no longer matches Preview.
+- Check Pose and Constrained fitting detect buried faces at shared triangle edges. Max Edge Change includes seam and rigid-group adjustments. Classic refuses to apply rigid details if the body or clothing no longer matches Preview.
 - Check Pose accounts for Armature masks. Reset Pose clears Bendy Bone adjustments. Pose conversion and Apply Transforms reject unsupported setups before editing the avatar.
 - Check Pose reports possible clipping and missing deform weights. Create Corrective Copy adds a relative shape key on a duplicate instead of changing the original garment.
 - Renaming the clothing object keeps its Preview attached. Switching scenes or replacing the mesh does not transfer the Preview to another object. Loading a file or using Blender Undo or Redo retires the live session.
@@ -40,10 +48,10 @@ Changes since v1.0.6. See the [walkthrough](https://github.com/VRC-Staples/Elast
 - Remove Fit leaves all modifiers intact. Replace Previous recognizes smoothing by name and type. Other non-armature modifiers block Fit even if their names start with `EFit_`.
 - Cancel restores the clothing to the start of the current Preview. After Apply, Remove Fit can restore the recorded original coordinates even after saving and reopening the file. It refuses reordered vertices, changed topology, and older Saved fits that lack vertex identities. Fit also refuses to overwrite another object's Saved fit on a shared mesh, even if that object is in another scene.
 - Proximity Falloff measures both distance modes in clothing-local units. Inside points receive full falloff weight. Outside gaps retain their measured distance.
-- Tune Per Group now updates Preview immediately. After editing group weights in Edit Mode, return to Object Mode and adjust a fit slider. Preview reads the new offset and falloff weights. Start a new fit to change which vertices belong to a seam, rigid detail, Preserve Group or Exclusive selection.
+- Tune Per Group now updates Preview immediately. After editing spacing or falloff weights, return to Object Mode and adjust a fit slider. Start a new fit for other changes to group membership.
 - If a live adjustment fails, Apply stays blocked until Preview updates successfully. You can still cancel the fit if the original mesh and smoothing modifiers are intact.
-
-- Renaming the original clothing mesh no longer blocks recovery. ECF refuses to overwrite another scene’s active fit or silently bake a changed smoothing stack.
+- Saved fits follow the original mesh across renames, even after Apply. Blender can show an extra mesh user for the Saved fit. A replacement with the same name does not qualify.
+- Preview groups rapid sidebar changes to Distance from Body. Apply Fit remains unavailable until Preview updates. Cancel discards the pending change.
 - Small falloff ranges now use the distances you entered. Pose checks handle inverted masks and smoothing more consistently.
 - Split and rig tools protect unrelated objects and weight bindings. Pose and eye tools stop when an active test or pinned expression would interfere.
 - Material edits protect users of shared materials in other scenes. Failed FBX imports clean up partial results.
@@ -51,7 +59,7 @@ Changes since v1.0.6. See the [walkthrough](https://github.com/VRC-Staples/Elast
 ### Performance and compatibility
 
 - Initial Fit and live Preview share the same calculation. Each Preview reuses its own Preserve-follow neighbor lookup until the effective neighbor count or backend changes. Frozen vertices stay fixed, and per-group offset changes do not feed Preserve-follow.
-- The Blender KDTree fallback batches setup and queries. In earlier paired tests on a synthetic 10,242-vertex garment with eight neighbors, caching lowered median warm Preview time from 79.0 to 51.2 ms. A separate test measured cold Preserve-follow at 56.2 ms before batching and 26.8 ms after. Neither result establishes a whole-Fit speedup on real garments.
+- The Blender KDTree fallback batches setup and queries. Constrained uses paths along garment edges and marked seams for Preserve-follow.
 - Fit uses each fitted point’s own movement when the temporary surface keeps the original points in order. This avoids blending in neighboring movements and skips the proxy surface search. Fitted points still win ties with preserved points.
 - Preserve-follow tries the bundled Rust library first. The same library works across Python versions on each platform. The `pykdtree` wheels are deprecated but remain available for Python 3.10 and 3.11 during the transition. Blender's KDTree remains the fallback if neither backend loads. The add-on does not uninstall existing packages.
 
@@ -61,15 +69,14 @@ Changes since v1.0.6. See the [walkthrough](https://github.com/VRC-Staples/Elast
 - The restart handoff copies the verified archive to temporary storage, rechecks its size and SHA-256 checksum, and installs from that copy. It refuses a changed or oversized archive. Update downloads remain disabled in background Blender.
 - Nightly verification uses the ZIP built for that run. Publishing checks the ZIP against its metadata and includes the SHA-256 checksum and minimum Blender version in the release notes.
 - Stable publishing runs separately from the build. The automatic path requires successful CI from a push to `main`. New releases use the full source commit ID. A manual hotfix keeps the existing tag and backs up the replaced asset. Publishing jobs for the same version do not cancel one another mid-update.
-
-- Canceling a requested save stops the restart. If Blender cannot save preferences during installation, the verified download remains available for recovery.
+- The updater respects Blender's online access setting where available. Canceling a requested save stops the restart. If Blender cannot save preferences during installation, the update process keeps the downloaded file.
 - Publishing checks that the tested commit is still current. Nightly uploads the replacement before retiring the previous ZIP.
 
 ### Testing and maintenance
 
-- The offline runner checks 12 bounded TLA+ models and 31 Lean theorems. These cover specific states and mathematical rules, not every Blender scene. See the [verification groups](.agents/skills/elastic-clothing-fit/COVERAGE.md).
-- The verification runner chooses Blender independently of host Python. CI pairs Python 3.11 through 3.14 with four Blender versions. Installation tests run in disposable profiles. The runner rejects a packaged report from another ZIP or Blender version.
-
+- The [verification groups](.agents/skills/elastic-clothing-fit/COVERAGE.md) include bounded models and mathematical proofs. These cover specific states and rules, not every Blender scene.
+- The release matrix targets Blender 3.6.23, 4.2.19, 5.1.0 and 5.2.5 on Windows x64 and Linux x64. Blender 3.2.0 gets narrower checks on both platforms. Type group names in fields without search suggestions on 3.2.
+- Installation checks use disposable profiles. The runner rejects a packaged report from another ZIP, platform, Blender version or suite revision.
 - CI and nightly share the list of seven required Blender suites. The report check rejects missing suites, failed setup, timeouts, and inconsistent totals. Host CI pins NumPy, and host checks cover updater behavior, release metadata, wheel selection, and workflow commands.
 - Expanded regression coverage for Preview and Saved fits, Proximity Falloff, invalid proxy output, mesh and armature tools, and the release ZIP passed between workflow steps.
 - Added the [AI tooling policy](AIPOLICY.MD) and [project glossary](GLOSSARY.md).

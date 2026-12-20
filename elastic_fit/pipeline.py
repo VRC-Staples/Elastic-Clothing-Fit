@@ -10,7 +10,7 @@ import bmesh
 import bpy
 
 from . import deps, geometry
-from .deformation import PreparedFit
+from .deformation import PreparedFit, body_to_clothing, require_mesh_range
 from .state import EFIT_PREFIX, _calc_subdivisions
 from .properties import _resolve_vg_name
 
@@ -22,11 +22,15 @@ class FitPreparation:
     actual_tris: int
     subdiv_levels: int
     warnings: tuple[str, ...]
+    alternate_y: float | None
+    guard_layers: bool
 
 
-def prepare_fit(context, cloth, body, p) -> FitPreparation:
+def prepare_fit(context, cloth, body, p, *, shift_y=None) -> FitPreparation:
     """Prepare a fit without changing the source meshes or publishing a preview."""
+    linear = body_to_clothing(cloth.matrix_world, body.matrix_world)[:3, :3]
     originals = geometry.read_coordinates(cloth.data)
+    require_mesh_range(originals)
     preserve_name = _resolve_vg_name(p.preserve_group)
     has_preserve = bool(preserve_name and cloth.vertex_groups.get(preserve_name))
     warnings = []
@@ -34,12 +38,12 @@ def prepare_fit(context, cloth, body, p) -> FitPreparation:
         warnings.append(f"Preserve group '{preserve_name}' not found, skipping.")
 
     with geometry.wrap_proxy(context, cloth, originals) as (proxy, pose):
+        alignment, alternate_y, guard_layers = geometry.align_proxy(context, proxy, body, p, shift_y)
         actual_tris, subdiv_levels = _prepare_clothing_proxy(context, proxy, cloth.name, p)
         fitted, preserved, has_preserve, preserve_name = _efit_classify_vertices(cloth, p, has_preserve, preserve_name)
 
         # Shrinkwrap measures its offset in target units. Use a baked surface
         # in clothing space if the two objects do not use the same metric.
-        linear = _body_to_clothing(cloth, body)[:3, :3]
         rescale = not np.allclose(linear.T @ linear, np.eye(3), atol=1e-6, rtol=0)
         with ExitStack() as targets:
             target = body
@@ -55,12 +59,21 @@ def prepare_fit(context, cloth, body, p) -> FitPreparation:
                     if p.use_proxy_hull:
                         _build_hull(target)
             proxy_pre, proxy_post = _efit_shrinkwrap_proxy(context, proxy, target, p)
+            evaluated = target.evaluated_get(context.evaluated_depsgraph_get())
+            wrap_target = _WrapTarget(
+                geometry.coordinate_buffer(evaluated.data.vertices),
+                geometry.triangles(evaluated.data),
+                proxy.matrix_world.copy(),
+                evaluated.matrix_world.copy(),
+            )
 
         # Applying a modifier or unlinking the hull invalidates evaluated IDs.
         surface = body.evaluated_get(context.evaluated_depsgraph_get())
-        prepared = _efit_transfer_displacements(cloth, proxy, proxy_pre, proxy_post, surface, originals, fitted, preserved if has_preserve else (), p, pose)
+        prepared = _efit_transfer_displacements(
+            cloth, proxy, proxy_pre, proxy_post, surface, originals, fitted, preserved if has_preserve else (), p, pose, alignment, wrap_target
+        )
 
-    return FitPreparation(prepared, preserve_name if has_preserve else "", actual_tris, subdiv_levels, tuple(warnings))
+    return FitPreparation(prepared, preserve_name if has_preserve else "", actual_tris, subdiv_levels, tuple(warnings), alternate_y, guard_layers)
 
 
 def _prepare_clothing_proxy(context, proxy, cloth_name, p):
@@ -156,24 +169,21 @@ def _apply_proxy_modifier(context, proxy, modifier_name):
         raise RuntimeError(f"Could not apply temporary modifier '{modifier_name}'.")
 
 
-def _efit_shrinkwrap_proxy(context, proxy, body, p):
-    pre = geometry.read_coordinates(proxy.data)
-    if not np.isfinite(pre).all():
-        raise RuntimeError("Proxy contains non-finite coordinates before shrinkwrap. The clothing mesh may have invalid geometry.")
-
+def _shrinkwrap_modifier(proxy, body, offset):
     mod_sw = proxy.modifiers.new(f"{EFIT_PREFIX}Shrinkwrap", "SHRINKWRAP")
     mod_sw.target = body
     mod_sw.wrap_method = "NEAREST_SURFACEPOINT"
     mod_sw.wrap_mode = "OUTSIDE_SURFACE"
-    mod_sw.offset = p.offset
+    mod_sw.offset = offset
+    return mod_sw
 
-    _apply_proxy_modifier(context, proxy, mod_sw.name)
 
-    if len(proxy.data.vertices) != len(pre):
+def _wrapped_points(mesh, count):
+    if len(mesh.vertices) != count:
         raise RuntimeError(
-            f"Proxy vertex count changed after shrinkwrap ({len(pre)} -> {len(proxy.data.vertices)}). The clothing mesh may have invalid geometry."
+            f"Proxy vertex count changed after shrinkwrap ({count} -> {len(mesh.vertices)}). The clothing mesh may have invalid geometry."
         )
-    post = geometry.read_coordinates(proxy.data)
+    post = geometry.read_coordinates(mesh)
     if not np.isfinite(post).all():
         raise RuntimeError(
             "Proxy contains non-finite coordinates after shrinkwrap. "
@@ -181,10 +191,59 @@ def _efit_shrinkwrap_proxy(context, proxy, body, p):
             "on the clothing, or use a newer Blender version."
         )
 
-    return pre, post
+    return post
 
 
-def _pin_preserved_proxy_vertices(proxy_pre, proxy_post, originals, fitted_indices, preserved_indices):
+def _efit_shrinkwrap_proxy(context, proxy, body, p):
+    pre = geometry.read_coordinates(proxy.data)
+    if not np.isfinite(pre).all():
+        raise RuntimeError("Proxy contains non-finite coordinates before shrinkwrap. The clothing mesh may have invalid geometry.")
+    modifier = _shrinkwrap_modifier(proxy, body, p.offset)
+    _apply_proxy_modifier(context, proxy, modifier.name)
+    return pre, _wrapped_points(proxy.data, len(pre))
+
+
+def _scratch_object(context, cleanup, name, coords, matrix, faces=None):
+    mesh = bpy.data.meshes.new(name)
+    cleanup.callback(bpy.data.meshes.remove, mesh)
+    mesh.vertices.add(coords.size // 3)
+    mesh.vertices.foreach_set("co", coords.ravel())
+    if faces is not None:
+        mesh.loops.add(faces.size)
+        mesh.polygons.add(len(faces))
+        mesh.loops.foreach_set("vertex_index", faces.ravel())
+        mesh.polygons.foreach_set("loop_start", np.arange(0, faces.size, 3, dtype=np.int32))
+        if bpy.app.version < (3, 6, 0):
+            mesh.polygons.foreach_set("loop_total", np.full(len(faces), 3, dtype=np.int32))
+    mesh.update(calc_edges=faces is not None)
+    obj = bpy.data.objects.new(name, mesh)
+    cleanup.callback(bpy.data.objects.remove, obj, do_unlink=True)
+    obj.matrix_world = matrix
+    context.scene.collection.objects.link(obj)
+    return obj
+
+
+@dataclass(frozen=True)
+class _WrapTarget:
+    """Detached fit-time triangles. Never borrow a changed body or retain scene IDs."""
+
+    coords: np.ndarray
+    faces: np.ndarray
+    clothing_matrix: mathutils.Matrix
+    body_matrix: mathutils.Matrix
+
+    def wrap(self, context, points, offset):
+        # OUTSIDE_SURFACE follows the nearest-point direction at edges and
+        # blends toward the normal near contact. A normal delta is not equivalent.
+        with ExitStack() as cleanup:
+            body = _scratch_object(context, cleanup, f"{EFIT_PREFIX}Target", self.coords, self.body_matrix, self.faces)
+            proxy = _scratch_object(context, cleanup, f"{EFIT_PREFIX}Samples", points, self.clothing_matrix)
+            _shrinkwrap_modifier(proxy, body, offset)
+            evaluated = proxy.evaluated_get(context.evaluated_depsgraph_get())
+            return _wrapped_points(evaluated.data, len(points))
+
+
+def _preserved_proxy_mask(proxy_pre, originals, fitted_indices, preserved_indices):
     nearest = KDTree(len(fitted_indices) + len(preserved_indices))
     fitted = KDTree(len(fitted_indices))
     for vi in fitted_indices:
@@ -195,26 +254,22 @@ def _pin_preserved_proxy_vertices(proxy_pre, proxy_post, originals, fitted_indic
     nearest.balance()
     fitted.balance()
 
+    pinned = np.zeros(len(proxy_pre), dtype=bool)
     for i, position in enumerate(proxy_pre):
         _, is_preserved, distance = nearest.find(position)
         # The fitted point wins ties, including distances rounded by Blender.
         if is_preserved and distance < fitted.find(position)[2]:
-            proxy_post[i] = position.copy()
-
-
-def _body_to_clothing(cloth, body):
-    try:
-        return np.linalg.solve(np.asarray(cloth.matrix_world, dtype=np.float64), np.asarray(body.matrix_world, dtype=np.float64))
-    except np.linalg.LinAlgError as exc:
-        raise ValueError("The clothing transform cannot be inverted. Set its scale to nonzero values before fitting.") from exc
+            pinned[i] = True
+    return pinned
 
 
 def _build_body_bvh(cloth: bpy.types.Object, body: bpy.types.Object) -> tuple[BVHTree, float]:
     # Measure in clothing space so falloff thresholds and offsets use clothing units.
-    body_to_clothing = _body_to_clothing(cloth, body)
-    linear = body_to_clothing[:3, :3]
+    transform = body_to_clothing(cloth.matrix_world, body.matrix_world)
+    linear = transform[:3, :3]
     body_verts = geometry.read_coordinates(body.data) @ linear.T
-    body_verts += body_to_clothing[:3, 3]
+    body_verts += transform[:3, 3]
+    require_mesh_range(body_verts)
     # A nonplanar polygon has more than one surface normal. Use Blender's
     # evaluated triangles, not a second tessellation and one polygon normal.
     body_faces = geometry.triangles(body.data)
@@ -243,36 +298,53 @@ def _measure_body_surface(bvh: BVHTree, position: mathutils.Vector, normal_sign:
     return distance, outward
 
 
-def _proxy_displacements(proxy, pre, post, originals, fitted_indices, preserved_indices):
-    # Simple subdivision normally appends points. Check rather than assume that layout.
-    # A fitted point at distance zero cannot be closer to a preserved point, even at a seam.
+@dataclass(frozen=True)
+class _ProxySamples:
+    """Gather only the proxy points that contribute to fitted rows."""
+
+    indices: np.ndarray
+    rows: np.ndarray | None = None
+    weights: np.ndarray | None = None
+    totals: np.ndarray | None = None
+
+    def transfer(self, movement):
+        if self.rows is None:
+            return movement
+        result = np.zeros((len(self.totals), 3))
+        np.add.at(result, self.rows, movement * self.weights[:, None])
+        result /= self.totals[:, None]
+        return result
+
+    def displacements(self, pre, post):
+        return self.transfer(post[self.indices] - pre[self.indices])
+
+
+def _proxy_samples(proxy, pre, originals, fitted_indices, preserved_indices):
     mesh = proxy.data
-    if not fitted_indices or not mesh.polygons:
-        return np.zeros((len(fitted_indices), 3), dtype=np.float64)
+    count = len(fitted_indices)
+    if not count or not mesh.polygons:
+        empty = np.empty(0, dtype=np.intp)
+        return _ProxySamples(empty, empty, np.empty(0), np.ones(count))
 
     corners = np.empty(len(mesh.loops), dtype=np.int32)
     mesh.loops.foreach_get("vertex_index", corners)
     if corners.min() < 0 or corners.max() >= len(pre):
         raise RuntimeError("Proxy face references a missing vertex. Check the clothing mesh for invalid geometry.")
 
+    # Simple subdivision normally appends points. Keep exact seam samples
+    # separate even when a loose row needs the nearest-face fallback.
+    indices = np.asarray(fitted_indices, dtype=np.intp)
     if np.array_equal(pre[: len(originals)], originals):
-        # Loose vertices have no surface sample. Keep the nearest-face path for them.
         on_surface = np.zeros(len(pre), dtype=bool)
         on_surface[corners] = True
-        rows = np.asarray(fitted_indices, dtype=np.intp)
-        movement = post[rows]
-        movement -= originals[rows]
-        missing = np.flatnonzero(~on_surface[rows])
-        if not len(missing):
-            return movement
-        movement[missing] = 0.0
+        direct = on_surface[indices]
+        if direct.all():
+            return _ProxySamples(indices)
     else:
-        movement = np.zeros((len(fitted_indices), 3), dtype=np.float64)
-        missing = range(len(fitted_indices))
+        direct = np.zeros(count, dtype=bool)
 
     proxy_pre = [mathutils.Vector(row) for row in pre]
-    if preserved_indices:
-        _pin_preserved_proxy_vertices(proxy_pre, post, originals, fitted_indices, preserved_indices)
+    pinned = _preserved_proxy_mask(proxy_pre, originals, fitted_indices, preserved_indices) if preserved_indices else None
     proxy_faces = [tuple(poly.vertices) for poly in mesh.polygons]
     try:
         bvh = BVHTree.FromPolygons(proxy_pre, proxy_faces)
@@ -284,41 +356,69 @@ def _proxy_displacements(proxy, pre, post, originals, fitted_indices, preserved_
             "or update to a newer Blender version."
         ) from exc
 
-    for row in missing:
-        position = mathutils.Vector(originals[fitted_indices[row]])
+    rows = np.flatnonzero(direct).tolist()
+    samples = indices[direct].tolist()
+    weights = [1.0] * len(rows)
+    totals = np.ones(count)
+    for row in np.flatnonzero(~direct):
+        position = mathutils.Vector(originals[indices[row]])
         _, _, face_idx, _ = bvh.find_nearest(position)
         if face_idx is None:
             continue
-
-        total = 0.0
+        contributions = []
         for corner in proxy_faces[face_idx]:
             distance = (position - proxy_pre[corner]).length
             if distance == 0.0:
-                movement[row] = post[corner] - pre[corner]
+                contributions = [(corner, 1.0)]
                 break
-            weight = 1.0 / max(distance, 0.00001)
-            movement[row] += (post[corner] - pre[corner]) * weight
-            total += weight
-        else:
-            movement[row] /= total
-    return movement
+            contributions.append((corner, 1.0 / max(distance, 0.00001)))
+        # Pinned corners contribute zero motion but still carry their weight.
+        totals[row] = sum(weight for _, weight in contributions)
+        for corner, weight in contributions:
+            if pinned is None or not pinned[corner]:
+                rows.append(row)
+                samples.append(corner)
+                weights.append(weight)
+    return _ProxySamples(np.asarray(samples, dtype=np.intp), np.asarray(rows, dtype=np.intp), np.asarray(weights), totals)
 
 
-def _efit_transfer_displacements(cloth, proxy, proxy_pre, proxy_post, body, originals, fitted_indices, preserved_indices, p, pose):
-    positions = originals if pose is None else pose.positions
-    cloth_displacements = _proxy_displacements(proxy, proxy_pre, proxy_post, positions, fitted_indices, preserved_indices)
+class _OffsetWrap:
+    def __init__(self, target, samples, pre, bvh, sign):
+        self.target = target
+        self.samples = samples
+        self.points = pre[samples.indices].astype(np.float32)
+        self.bvh = bvh
+        self.sign = sign
+
+    def displacements(self, context, offset):
+        if not len(self.points):
+            return self.samples.transfer(np.empty((0, 3)))
+        wrapped = self.target.wrap(context, self.points, offset)
+        wrapped -= self.points
+        return self.samples.transfer(wrapped)
+
+    def distances(self, originals, movement):
+        # Measure against the original body, even when the wrap used a hull.
+        return np.fromiter(
+            (_measure_body_surface(self.bvh, mathutils.Vector(point + delta), self.sign)[0] for point, delta in zip(originals, movement)),
+            dtype=np.float64,
+            count=len(originals),
+        )
+
+
+def _efit_transfer_displacements(cloth, proxy, proxy_pre, proxy_post, body, originals, fitted_indices, preserved_indices, p, pose, alignment, wrap_target):
+    positions = alignment[0] if alignment is not None else originals if pose is None else pose.positions
+    samples = _proxy_samples(proxy, proxy_pre, positions, fitted_indices, preserved_indices)
+    cloth_displacements = samples.displacements(proxy_pre, proxy_post)
     N_fitted = len(fitted_indices)
     bvh_body, normal_sign = _build_body_bvh(cloth, body)
     cloth_body_normals = np.zeros((N_fitted, 3), dtype=np.float64)
     cloth_body_distances = np.zeros(N_fitted, dtype=np.float64)
-    post_wrap_distances = np.zeros(N_fitted, dtype=np.float64)
     for pos_i, vi in enumerate(fitted_indices):
         original = mathutils.Vector(positions[vi])
         cloth_body_distances[pos_i], normal = _measure_body_surface(bvh_body, original, normal_sign)
         if normal is not None:
             cloth_body_normals[pos_i] = normal
-        unattenuated_wrap = mathutils.Vector(positions[vi] + cloth_displacements[pos_i])
-        post_wrap_distances[pos_i], _ = _measure_body_surface(bvh_body, unattenuated_wrap, normal_sign)
 
     n_edges = len(cloth.data.edges)
     edge_buf = np.empty(n_edges * 2, dtype=np.int32)
@@ -334,7 +434,8 @@ def _efit_transfer_displacements(cloth, proxy, proxy_pre, proxy_post, body, orig
         preserved_indices=preserved_indices,
         original_offset=p.offset,
         body_distances=cloth_body_distances,
-        post_wrap_distances=post_wrap_distances,
+        wrap=_OffsetWrap(wrap_target, samples, proxy_pre, bvh_body, normal_sign),
         follow_backend=deps.follow_backend,
         pose=pose,
+        alignment=alignment,
     )

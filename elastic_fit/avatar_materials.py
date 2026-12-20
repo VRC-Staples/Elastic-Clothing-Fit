@@ -48,7 +48,7 @@ def _require_editable(meshes):
             raise ValueError(f"Make {obj.name} and its mesh local before editing materials.")
         if len(bpy.data.scenes) > 1 and len(obj.users_scene) > 1:
             raise ValueError(f"Make a separate copy of {obj.name} in this scene before editing materials.")
-        if obj.data.users - obj.data.use_fake_user > 1:
+        if saved_fit.data_users(obj) > 1:
             raise ValueError(f"Make the mesh on {obj.name} single-user first.")
 
 

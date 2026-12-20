@@ -1,0 +1,35 @@
+# Module (without .lean) | public names relative to its namespace | implementation | assumptions | regression file
+# Paths start at the project root. A .lean regression covers the model only, not a runtime or GPU.
+Application | partition_preserves_faces | elastic_fit/mesh_ops.py | Complementary partitions of the same face list | tests/blender_suites/check_geometry_tools.py
+Application | remove_group_row | elastic_fit/operators.py | Stable group and row identities | tests/blender_suites/check_application.py
+Application | remaining_rejections | elastic_fit/fit_session.py | All corrected keys identify current blockers | tests/blender_suites/check_fit_contracts.py
+Application | archive_bound | elastic_fit/update_handoff.py | Only uncompressed chunk sizes contribute to the cap | tools/_check_release_contracts.py
+Decimation | share_bounds exact_budget reserved_budget account accepted_bound | elastic_fit/avatar_reduce.py | Feasible target and measured capacities. Final excess must not be positive | tests/blender_suites/check_avatar_tools.py
+ProxyTransfer | aligned_transfer neighbor_bias | elastic_fit/pipeline.py | Aligned original prefix and direct face membership | tests/blender_suites/check_geometry_tools.py
+Clearance | triangle_lower_bound contact_transfer joint_contact | tools/contact_repair.py | Fixed support plane and normalized correction direction | tests/blender_suites/check_regions.py
+Clearance | corner_slide | tools/contact_repair.py | Two independent unit normals at fixed supports in exact arithmetic | tests/blender_suites/check_regions.py
+Clearance | carry_vote | tools/material_repair.py | One common adjustment before neighboring votes are averaged | tests/blender_suites/check_regions.py
+Clearance | contact_conflict edge_reach | tools/contact_feasibility.py | Frozen supports and outward-rounded projected edge reach in exact arithmetic | tests/blender_suites/check_regions.py
+Clearance | translated_separator | tools/material_repair.py | One common shift, enough reference space for both pads, before pin constraints | tests/blender_suites/check_regions.py
+Clearance | shared_corner | tools/material_repair.py | Weighted scalar votes with zero weighted residual, before contact projection | tests/blender_suites/check_regions.py
+Clearance | spread_bound | tools/material_repair.py | Scalar lift range and bounded barycentric derivatives on one triangle | tests/blender_suites/check_regions.py
+Clearance | shared_step | tools/material_repair.py | A common step preserves an edge vector and a feasible plane within tolerance when loss is capped by positive slack | tests/blender_suites/check_regions.py
+Clearance | joint_start | tools/material_repair.py | Translating a patch satisfies all frozen planes exactly when the shift satisfies every endpoint-relative bound | tests/blender_suites/check_regions.py
+Clearance | exit_edge | tools/material_repair.py | Projecting two corners onto one unit wall replaces their squared normal separation with the squared difference of their margins | tests/blender_suites/check_regions.py
+Clearance | patch_opposition | tools/material_repair.py | With all incident edges checked and untouched edges unchanged, the reduction equals the resolved edge occurrences if no new opposition is introduced | tests/blender_suites/check_regions.py
+Clearance | patch_backtrack | tools/material_repair.py | Independent fractions between two feasible displacements preserve every frozen plane on the same owner in exact arithmetic | tests/blender_suites/check_regions.py
+Clearance | midpoint_travel | tools/material_repair.py | Two initially tight frozen planes bound the midpoint travel needed to limit an edge, allowing the stated tolerance at each endpoint | tests/blender_suites/check_regions.py
+Clearance | taper_edge | tools/material_repair.py | For translation along one unit direction, the amplitude range bounds the change of each edge vector in exact arithmetic | tests/blender_suites/check_regions.py
+Clearance | correction_noop correction_safe correction_minimal correction_idempotent corridor_infeasible | tools/contact_repair.py | Scalar nonnegative correction on fixed walls, without iterative or padding errors | tests/blender_suites/check_regions.py
+Clearance | nearest_shift balanced_shift | elastic_fit/geometry.py | Known corridor endpoints in the same frame | tests/blender_suites/check_regions.py
+Clearance | axis_pruning recenter_distance | elastic_fit/clearance.py | Enclosing boxes and a common origin before rounding | tests/test_fit_geometry.py
+Clearance | area_path area_floor | tools/material_repair.py | Fixed projection and straight update paths | tests/blender_suites/check_regions.py
+Fitting | normalized_bounds normalized_constant follow_bounds | elastic_fit/deformation.py | Nonempty rows with positive weights and nonnegative follow strength | tools/check_fit_properties.py
+Fitting | mix_bounds smoothing_stable | elastic_fit/deformation.py | Simultaneous passes with unit interval factors | tests/test_deformation.py
+Fitting | falloff_bounds falloff_antitone | elastic_fit/deformation.py | Ordered thresholds and defined nonnegative square root | tests/test_deformation.py
+Fitting | neutral_influence additive_offsets | elastic_fit/deformation.py | Active offsets only, before rounding | tests/test_deformation.py
+Fitting | world_alignment displacement_transform | elastic_fit/deformation.py | Frame composition agrees on the linear map and translation | tests/test_deformation.py
+Fitting | nearest_order | elastic_fit/pipeline.py | Nonnegative distances from the same point | tools/check_fit_properties.py
+Fitting | material_isometry direction_bound material_band prefit_length | tools/torso_prefit.py | Nondegenerate reference face and valid directional norm bounds | tests/test_fit_geometry.py
+Fitting | face_relaxation budget_fraction stage_bound | tools/material_budget.py | In-budget start, convex update and one fraction shared by the corners | tests/test_fit_geometry.py
+Fitting | relative_lift lift_headroom | tools/material_repair.py | Common face center and bounded lift gradient before averaging | tests/blender_suites/check_regions.py

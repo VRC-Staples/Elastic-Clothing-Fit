@@ -8,7 +8,7 @@ from bpy.types import Operator
 from mathutils import Matrix
 import numpy as np
 
-from . import fit_session, geometry
+from . import fit_session, geometry, saved_fit
 from .state import EFIT_PREFIX
 
 
@@ -27,7 +27,7 @@ def _require_local(obj):
     for part in (obj, obj.data):
         if part.library or part.override_library:
             raise ValueError(f"Make '{obj.name}' and its data local first.")
-    if obj.data.users > 1 or len(obj.users_scene) > 1:
+    if saved_fit.data_users(obj) > 1 or len(obj.users_scene) > 1:
         raise ValueError(f"Make '{obj.name}' and its data single-user first.")
 
 

@@ -4,8 +4,12 @@ from contextlib import ExitStack, contextmanager, nullcontext
 
 import bpy
 import numpy as np
+from mathutils import Matrix, Vector
+from mathutils.bvhtree import BVHTree
 
+from . import saved_fit
 from .clearance import Surface, triangles
+from .deformation import body_to_clothing
 from .state import EFIT_PREFIX
 
 
@@ -27,6 +31,8 @@ def stage_mesh(context, source, rollback, *, name=None, copy_data=True, collecti
         rollback.callback(bpy.data.objects.remove, duplicate, do_unlink=True)
         if copy_data:
             duplicate.data = mesh
+            # A corrective copy must not retain a user of the source mesh.
+            saved_fit.discard(duplicate)
         if name is not None:
             duplicate.name = name
         if collections is None:
@@ -50,11 +56,11 @@ def temporary_mesh(context, source, suffix, *, keep_modifiers=True, evaluated_in
                 staged.modifiers.clear()
         else:
             evaluated = source.evaluated_get(context.evaluated_depsgraph_get())
-            transform = evaluated_in.matrix_world.inverted() @ evaluated.matrix_world
+            transform = body_to_clothing(evaluated_in.matrix_world, evaluated.matrix_world, bake=True)
             mesh = bpy.data.meshes.new_from_object(evaluated)
             cleanup.callback(bpy.data.meshes.remove, mesh)
-            mesh.transform(transform)
-            if transform.to_3x3().determinant() < 0:
+            mesh.transform(Matrix(transform))
+            if np.linalg.slogdet(transform[:3, :3])[0] < 0:
                 mesh.flip_normals()
             staged = stage_mesh(context, evaluated_in, cleanup, name=name, copy_data=False)
             staged.data = mesh
@@ -70,7 +76,9 @@ def coordinate_buffer(rows, *, dtype=np.float32):
 
 
 def read_coordinates(mesh):
-    return coordinate_buffer(mesh.vertices, dtype=np.float64).reshape(-1, 3)
+    # Match Blender's native buffer for the bulk read, then widen once for
+    # calculations. Asking RNA for doubles converts every component separately.
+    return coordinate_buffer(mesh.vertices).astype(np.float64).reshape(-1, 3)
 
 
 def world_coordinates(obj, coords):
@@ -206,6 +214,268 @@ class _WrapPose:
         delta[:] = self.originals
         np.add(delta, movement, out=delta, where=movement != 0)
         return delta
+
+
+def _gap_shift(lower, upper):
+    """Smallest Y translation inside the sampled interval, or balance both deficits."""
+    if lower > upper:
+        return (lower + upper) * 0.5
+    return min(max(0.0, lower), upper)
+
+
+def _depth_shifts(proxy, body, gap):
+    """Compare opposing surfaces at matching world X/Z, independent of mesh density."""
+    garment, panels = world_geometry(proxy)
+    target, faces = world_geometry(body)
+    low, high = garment.min(axis=0), garment.max(axis=0)
+    center = (low + high) * 0.5
+    width, depth, height = high - low
+    span = max(depth, np.max(np.abs(target[:, 1] - center[1]))) * 2
+    failure = "No reliable front and back match. Set Start Position to Manual or Off."
+    if min(width, depth, height) <= 0 or not np.isfinite(span):
+        raise ValueError(failure)
+    # Center both trees before Blender converts the points to single precision.
+    fabric = BVHTree.FromPolygons((garment - center).tolist(), panels.tolist(), all_triangles=True)
+    skin = BVHTree.FromPolygons((target - center).tolist(), faces.tolist(), all_triangles=True)
+
+    def interval(tree, x, z):
+        front = tree.ray_cast((x, -span, z), (0, 1, 0))[0]
+        back = tree.ray_cast((x, span, z), (0, -1, 0))[0]
+        if front is not None and back is not None and back.y - front.y > span * 1e-5:
+            return (front.y + back.y) * 0.5, back.y - front.y
+        return None
+
+    heights = height * np.linspace(-0.3, 0.3, 7)
+
+    def sections(columns, *, bilateral=False):
+        shifts, depths = [], []
+        lower, upper = -np.inf, np.inf
+        for z in heights:
+            samples, slack, thicknesses = [], [], []
+            for x in columns:
+                a, b = interval(fabric, x, z), interval(skin, x, z)
+                if a and b and 0.5 * b[1] <= a[1] <= 2 * b[1]:
+                    samples.append(b[0] - a[0])
+                    thicknesses.append(b[1])
+                    if gap is not None:
+                        slack.append((a[1] - b[1]) * 0.5 - gap)
+            if not bilateral:
+                depths.extend(thicknesses)
+            if len(samples) < 2:
+                continue
+            if bilateral:
+                # A central opening is not evidence for moving a single side.
+                if abs(samples[0] - samples[1]) > 0.2 * min(thicknesses):
+                    continue
+                depths.extend(thicknesses)
+            shifts.append(float(np.median(samples)))
+            if gap is not None:
+                # Positive Y buys room at the back and costs as much at the
+                # front. Give each supported height one vote per side.
+                centers = np.asarray(samples)
+                lower = max(lower, float(np.median(centers - slack)))
+                upper = min(upper, float(np.median(centers + slack)))
+        return shifts, depths, lower, upper
+
+    shifts, depths, lower, upper = sections((-0.06 * width, 0, 0.06 * width))
+    bilateral = len(shifts) < 3 and gap is not None
+    if bilateral:
+        shifts, depths, lower, upper = sections((-0.25 * width, 0.25 * width), bilateral=True)
+    if len(shifts) < 3:
+        raise ValueError(failure)
+    shift, thickness = float(np.median(shifts)), np.median(depths)
+    # Reject gross misplacement or inconsistent cross sections, not just missed rays.
+    if abs(shift) > 0.5 * thickness or np.median(np.abs(np.asarray(shifts) - shift)) > 0.2 * thickness:
+        raise ValueError(failure)
+    alternate = None
+    if gap is not None:
+        balanced = _gap_shift(lower, upper)
+        if abs(balanced) <= 0.5 * thickness and abs(balanced - shift) > span * 1e-5:
+            alternate = balanced
+    return shift, alternate, bilateral
+
+
+def align_proxy(context, proxy, body, settings, shift):
+    if settings.start_alignment == "OFF":
+        return None, None, False
+    if settings.fit_mode != "FULL":
+        raise ValueError("Start Position moves the whole garment. Turn it off for Groups to Fit.")
+    alternate = None
+    guard_layers = shift is not None and settings.fit_solver == "CONSTRAINED"
+    if settings.start_alignment == "MANUAL":
+        shift = settings.alignment_y
+    elif shift is None:
+        gap = settings.minimum_clearance if settings.fit_solver == "CONSTRAINED" else None
+        shift, alternate, guard_layers = _depth_shifts(proxy, body.evaluated_get(context.evaluated_depsgraph_get()), gap)
+    delta = local_correction(proxy.matrix_world.to_3x3(), np.zeros(3), np.array([0, shift, 0]))
+    positions = read_coordinates(proxy.data)
+    positions += delta
+    _set_points(proxy.data, positions)
+    return (positions, shift), alternate, guard_layers
+
+
+class FabricSurface:
+    """Indexed triangles in the same frame before and after a correction."""
+
+    def __init__(self, points, faces, *, vertices=None):
+        self.points = points
+        self.faces = faces
+        if vertices is None:
+            vertices = points.tolist()
+        self.tree = BVHTree.FromPolygons(vertices, faces.tolist(), all_triangles=True)
+
+    def new_overlaps(self, before):
+        """Check moved or retessellated triangles against the actual trial mesh."""
+        moved = np.any(self.points != before.points, axis=1)
+        changed = np.any(self.faces != before.faces, axis=1)
+        affected = np.flatnonzero(changed | moved[self.faces].any(axis=1))
+        if not len(affected):
+            return set()
+        added = _patch_overlaps(self.points, self.faces, self.tree, affected)
+        if added:
+            # Only pairs present after the move can be new. The original
+            # surface often needs just a few faces queried, not the full patch.
+            # Reusing an index after a diagonal change does not establish
+            # that the same two triangles already overlapped.
+            suspects = sorted({i for i, j in added if not changed[i] and not changed[j]})
+            if suspects:
+                old = _patch_overlaps(before.points, before.faces, before.tree, np.asarray(suspects))
+                added.difference_update((i, j) for i, j in old if not changed[j])
+        return added
+
+
+class ClippingScreen(FabricSurface):
+    """One evaluated candidate. Body and layer checks share its exact surface."""
+
+    def __init__(self, points, faces, surface, *, patch=None):
+        vertices = points.tolist()
+        super().__init__(points, faces, vertices=vertices)
+        self.hits = self.tree.overlap(surface)
+        self.crossed = {i for i, _ in self.hits}
+        if patch is None:
+            self.lift = None
+            peak = total = 0.0
+            for _, distance, _, _ in _embedded(vertices, surface):
+                peak = max(peak, distance)
+                total += distance
+        else:
+            self.lift, peak, total = patch.measure(points, vertices, surface)
+        self.score = (len(self.crossed), peak, total)
+
+
+def _embedded(points, surface):
+    # A fully embedded patch can have no crossings.
+    for i, point in enumerate(points):
+        position = Vector(point)
+        location, normal, _, distance = surface.find_nearest(position)
+        if location is not None and (position - location).dot(normal) < 0:
+            yield i, distance, location, normal
+
+
+class CorrectionPatch:
+    """Reuse point queries between trials of one correction, never across slider edits."""
+
+    def __init__(self, rows, gap):
+        self.rows = rows
+        self.gap = gap
+        self._points = None
+        self._depth = np.zeros(len(rows))
+
+    def measure(self, points, vertices, surface):
+        selected = points[self.rows]
+        if self._points is None:
+            lift = np.zeros_like(points)
+            changed = None
+            rows = self.rows
+        else:
+            # Compare actual posed positions, not proposed motion. Even a rejected
+            # trial can supply exact point queries, but never a new motion baseline.
+            changed = np.flatnonzero(np.any(selected != self._points, axis=1))
+            if not len(changed):
+                return self._result
+            rows = self.rows[changed]
+            lift = self._result[0].copy()
+            lift[rows] = 0
+            self._depth[changed] = 0
+
+        gap = self.gap
+        for i, distance, location, normal in _embedded((vertices[row] for row in rows), surface):
+            self._depth[i if changed is None else changed[i]] = distance
+            row = rows[i]
+            # Scale the normal at its native precision before the world-space sum.
+            lift[row] = np.asarray(location) - points[row] + np.asarray(normal) * gap
+        self._points = selected
+        # Preserve the original left-to-right order for close score comparisons.
+        self._result = lift, self._depth.max(), self._depth.cumsum()[-1]
+        return self._result
+
+
+def _patch_overlaps(points, faces, tree, rows):
+    # The patch may be small on a large garment. Give it local indices and
+    # map hits back to the original face IDs before excluding adjacent faces.
+    vertices, local = np.unique(faces[rows], return_inverse=True)
+    patch = BVHTree.FromPolygons(points[vertices].tolist(), local.reshape(-1, 3).tolist(), all_triangles=True)
+    pairs = patch.overlap(tree)
+    if not pairs:
+        return set()
+    left, right = np.asarray(pairs, dtype=np.int32).T
+    left = rows[left]
+    adjacent = (faces[left, :, None] == faces[right, None, :]).any(axis=(1, 2))
+    return set(zip(left[~adjacent].tolist(), right[~adjacent].tolist()))
+
+
+@contextmanager
+def correction_trials(context, cloth, faces, pose):
+    """Reuse one scratch mesh within a correction, never between Preview edits."""
+    direct = pose is None and len(cloth.data.loops) == 3 * len(cloth.data.polygons)
+    staged = None
+
+    def evaluate(local, delta):
+        nonlocal staged
+        rows = np.flatnonzero(np.any(delta != 0, axis=1))
+        movement = delta[rows] @ np.asarray(cloth.matrix_world.to_3x3().inverted()).T
+        if pose is not None:
+            movement = np.einsum("ni,nij->nj", movement, pose.inverse[rows])
+        trial = local.copy()
+        trial[rows] += movement
+        if direct:
+            return trial, world_coordinates(cloth, trial), faces
+        if pose is None:
+            # Only the diagonals can change. Tessellate the same float32 local
+            # positions as solve_in_pose without evaluating a second object.
+            if staged is None:
+                staged = cloth.data.copy()
+                cleanup.callback(bpy.data.meshes.remove, staged)
+            _set_points(staged, trial)
+            return trial, world_coordinates(cloth, trial), triangles(staged)
+        if staged is None:
+            staged = cleanup.enter_context(_pose_mesh(context, cloth, "Correction"))
+        # Overwrite every row: a rejected trial must not seed the next one.
+        _set_points(staged.data, trial)
+        points, final_faces = world_geometry(staged.evaluated_get(context.evaluated_depsgraph_get()))
+        return trial, points, final_faces
+
+    with ExitStack() as cleanup:
+        yield evaluate
+
+
+class AlignmentScreen:
+    """Compare Classic candidates on the evaluated body, never its fitting hull."""
+
+    def __init__(self, body):
+        points, faces = body_geometry(body)
+        self.origin = (points.min(axis=0) + points.max(axis=0)) * 0.5
+        points -= self.origin
+        self.surface = BVHTree.FromPolygons(points.tolist(), faces.tolist(), all_triangles=True)
+
+    def measure(self, context, cloth, coordinates):
+        # A shift can change the tessellation of a fitted quad or the posed
+        # location of a skinned point. Measure what Blender will display.
+        with _pose_mesh(context, cloth, "Placement") as staged:
+            _set_points(staged.data, coordinates)
+            points, faces = world_geometry(staged.evaluated_get(context.evaluated_depsgraph_get()))
+        points -= self.origin
+        return ClippingScreen(points, faces, self.surface).score
 
 
 @contextmanager

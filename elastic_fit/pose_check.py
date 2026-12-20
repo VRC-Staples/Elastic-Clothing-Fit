@@ -8,6 +8,7 @@ import numpy as np
 
 from . import fit_session, geometry
 from .state import EFIT_PREFIX
+from .rings import ring_contacts
 
 
 @dataclass(frozen=True)
@@ -82,7 +83,11 @@ def _corrective(context, cloth, body, margin):
         raise ValueError("Cannot map this pose to shape keys. Only Armature modifiers can be active on the clothing.")
     surface = geometry.body_surface(body)
     points, faces = geometry.world_geometry(cloth)
-    target = surface.repair(points, faces, margin)
+    settings = context.scene.efit_props
+    links = []
+    if settings.fit_mode == 'FULL' and settings.ring_group:
+        links = ring_contacts(source, settings.ring_group, points, faces)
+    target = surface.repair(points, faces, margin, linked=links)
     if np.array_equal(points, target):
         raise ValueError("The clothing already meets the minimum clearance in this pose.")
     # Linking the copy can invalidate the evaluated object's transform.

@@ -35,6 +35,7 @@ import bpy
 from bpy.props import PointerProperty
 
 from .properties import EFitDetailGroup, EFitExclusiveGroup, EFitOffsetGroup, EFitProximityGroup, EFitProperties, EFitAddonPreferences
+from .adjustments import EFIT_OT_add_adjustment
 
 
 from .operators import (
@@ -122,6 +123,7 @@ _classes = (
     EFitOffsetGroup,
     EFitDetailGroup,
     EFitProperties,
+    EFIT_OT_add_adjustment,
     EFIT_OT_fit,
     EFIT_OT_preview_apply,
     EFIT_OT_preview_cancel,

@@ -9,14 +9,17 @@
 
 Fit a clothing mesh to a body in Blender. Adjust the fit in Preview before you apply it.
 
-This guide covers **v1.1.0**. Check the version on the **Update** tab before following it. Download the [latest stable release](https://github.com/VRC-Staples/Elastic-Clothing-Fit/releases/latest) for normal work. If it is still v1.0.6, the new tools are only available in [development builds](https://github.com/VRC-Staples/Elastic-Clothing-Fit/releases/tag/nightly) that include those changes.
+This guide covers the **v1.1.0 release candidate**, not the [latest stable release](https://github.com/VRC-Staples/Elastic-Clothing-Fit/releases/latest). Use stable for normal work. The [nightly build](https://github.com/VRC-Staples/Elastic-Clothing-Fit/releases/tag/nightly) changes over time. It can show the same version number without all the controls below. Compare the date and commit on **Update** with the build you installed.
 
 A **video tutorial** is available on the [Jinxxy product page](https://jinxxy.com/Staples3D/uvtcA).
 
 | What do you want to do? | Start here |
 | --- | --- |
 | Fit a garment for the first time | [Install the add-on](#installation), then [try Classic](#fitting-clothing). |
-| Keep bows or buttons from flattening | [Mark each rigid detail](#keep-bows-and-other-small-details-in-shape) in Classic. |
+| Keep bows or buttons from flattening | [Mark each rigid detail](#keep-a-multipart-detail-in-shape) in Classic. |
+| Keep rings attached to straps | [Mark the rings together](#keep-separate-pieces-attached) in Classic or Constrained. |
+| Lift a small patch without changing the rest of the fit | [Mark the clipping area](#check-and-correct-clipping) in Classic. |
+| Recover an earlier shape | [Compare Cancel and Remove Fit](#restore-or-cancel-a-fit) before starting another Preview. |
 | Fix clipping at a seam or joint | [Use Constrained or make a corrective copy](https://github.com/VRC-Staples/Elastic-Clothing-Fit/wiki/Constrained-Fit). |
 | Save a fit as a slider or prepare an avatar for export | [Follow the Tools walkthrough](https://github.com/VRC-Staples/Elastic-Clothing-Fit/wiki/Avatar-Tools). |
 | Find a change or trace it in the code | Read the [patch notes](PATCH_NOTES.md) or the [developer wiki](https://github.com/VRC-Staples/Elastic-Clothing-Fit/wiki). |
@@ -25,35 +28,44 @@ See the [AI tooling policy](AIPOLICY.MD) for this project's use of AI tools.
 
 ## Features
 
-- **Fit workflow.** Select a body and a clothing mesh, then click **Fit Clothing (Preview)**. Use **Advanced Settings** for displacement smoothing, offset fine-tuning, and cleanup.
+- **Fit workflow.** Select a body and clothing, then click **Fit Clothing (Preview)**. Use **Adjust Fit** for the whole garment or **Local Adjustments** for specific areas.
 - **Two fit modes.** Full Mesh Fit fits the entire clothing mesh. Exclusive Vertex Group Fit (EVGF) fits only the vertex groups you specify, leaving the rest of the mesh untouched.
 - **Live Preview.** Adjust the fit before applying it. The Preview stays with the scene, clothing object, and mesh that started it, even if you rename the object.
 - **UV preservation.** With **Preserve UVs** on, **Apply** restores the recorded UVs. If the face-corner order changed, **Apply** refuses rather than restoring UVs to the wrong corners.
-- **Preserve Group.** Exclude vertex groups from fitting (e.g. waistbands, collars) with smooth blending at the border.
+- **Preserve Original Shape.** Skip the direct fit on a group of vertices and let them follow nearby fabric.
 - **Proximity Falloff.** Scale the fit effect by how close each clothing vertex is to the body. Vertices far from the body receive less (or no) displacement. Supports per-vertex-group overrides with independent Mode, Start, End, and Curve settings per group.
-- **Crease smoothing.** Automatically softens sharp pinches in tight areas (like between legs) while leaving smooth regions untouched.
+- **Crease smoothing.** On a continuous panel, ECF gives narrow folds extra smoothing where the fabric can move outward. If the fitted area spans separate pieces, ECF uses the original smoothing to avoid pulling their edges apart. Set **Smooth Passes** to zero to turn off crease smoothing.
 - **Solver choice.** Classic is the default. Constrained checks the gap between the clothing and a closed body after smoothing and again on Apply.
-- **Live smoothing.** Classic uses live modifiers for a full fit without rigid details. Exclusive, rigid detail and Constrained fits smooth a temporary copy.
-- **Offset fine-tuning.** Per-vertex-group offset overrides (0-1000%) for precise local control of the body gap.
+- **Live smoothing.** A full Classic fit can use live modifiers. Start Position, rigid details, attachments, clipping correction, selected areas and Constrained use a temporary copy instead.
+- **Adjust Spacing.** Change the target distance for one area without moving the whole garment.
 - **Hull Fit.** Optional convex-hull proxy of the body fills concave regions (crotch, inner thigh, armpits) so clothing conforms to the body center instead of being pulled toward individual limbs.
 - **Preserve-follow performance.** Live adjustments reuse the neighbor lookup for the current Preview. A change to the effective neighbor count or search backend rebuilds the lookup. The add-on tries Rust first, then `pykdtree`, then Blender's KDTree.
 - **Safe restoration.** **Cancel** restores the coordinates from the start of the current Preview. **Remove Fit** restores a matching Saved fit after Apply, even after reopening the file. See [restore or cancel a fit](#restore-or-cancel-a-fit) for the limits.
-- **Reset Defaults.** One-click reset of all sliders to default values.
-- **Update checker.** The add-on checks for updates when Blender starts with a user interface. It verifies the release's SHA-256 checksum before offering **Restart and Install** and checks the staged copy again before installing. See [update the add-on](#update-the-add-on).
+- **Reset Defaults.** Reset fit settings outside Preview. Review the remaining group rows and their values before fitting again. This does not undo a fit.
+- **Update checker.** With online access, the add-on checks for updates when Blender enables it outside background mode. It compares the download and the installation copy against the release's SHA-256 checksum. See [update the add-on](#update-the-add-on).
 - **Mesh and avatar tools.** Split or join meshes, merge armatures, repair a rig, create expressions, reduce triangles, pack textures or export an FBX.
 
 ## Installation
 
 Use Windows x64 or Linux x64. The full release checks target Blender 3.6.23, 4.2.19, 5.1.0 and 5.2.5 on both platforms. Blender 3.2.0 is the minimum. Its checks cover deployment, controls and the fit lifecycle. Type vertex group names in 3.2. Search suggestions require Blender 3.3 or later. The package no longer supports macOS.
 
-1. Download the `ElasticClothingFit-v…zip` asset from [Nightly](https://github.com/VRC-Staples/Elastic-Clothing-Fit/releases/tag/nightly) or [Stable](https://github.com/VRC-Staples/Elastic-Clothing-Fit/releases/latest). Do not use GitHub’s source ZIP.
-2. In Blender, open **Edit > Preferences > Add-ons**.
-3. Use **Install from Disk** (called **Install** in older versions) and select the ZIP.
-4. Enable **.Staples. Elastic Clothing Fit** in the add-on list.
+If you use v1.0.6, [save a recovery copy before upgrading](#upgrade-from-v106).
 
-The panel appears in **View3D > Sidebar (N) > .Staples. ECF**.
+1. Download the `ElasticClothingFit-v…zip` asset from [Stable](https://github.com/VRC-Staples/Elastic-Clothing-Fit/releases/latest) or use the candidate ZIP supplied for review. Do not extract it or use GitHub's source ZIP.
+2. Compare its SHA-256 with `SHA256:` in the matching release notes or the checksum supplied with the candidate. Use `Get-FileHash .\filename.zip` in PowerShell or `sha256sum filename.zip` on Linux. Substitute the downloaded filename. If the values differ, do not install it.
+3. In Blender, open **Edit → Preferences → Add-ons**. Open the menu at the top right and choose **Install from Disk**. In older versions, click **Install** instead.
+4. Select the ZIP. Enable **.Staples. Elastic Clothing Fit** in the add-on list.
+5. In the 3D Viewport, press `N` and open **.Staples. ECF → Update**. Make sure that the ECF and Blender versions match your intended setup.
 
 The release ZIP includes native Preserve-follow libraries for both platforms. You do not need to install Rust. If the native library cannot load, the add-on can still use `pykdtree` during the transition. The bundled Python wheels are deprecated. Leave existing installations in place because other add-ons can use them.
+
+### Upgrade from v1.0.6
+
+Finish or cancel Preview in the old version. Save the applied result and keep a separate pre-fit file. Keep the working add-on ZIP too. Without a reference to the original mesh, an older Saved fit might not offer **Remove Fit**. Installing the candidate does not rebuild missing mesh or vertex identities.
+
+Use a separate Blender profile for a candidate or nightly. For a manual upgrade, install the replacement ZIP from **Add-ons** and restart Blender before editing. Open a copy of the file first. Review **Body**, **Clothing**, group names and weights, **Adjust Fit** and the modifier stack. Older files can retain their own values.
+
+To go back, use the previous add-on and the untouched file together. Do not rely on an older version to interpret a newer Saved fit. Changing the update channel does not install an older version.
 
 ## Usage
 
@@ -65,44 +77,91 @@ The panel has three tabs in the sidebar:
 - **Tools** - Mesh, armature and avatar utilities
 - **Update** - Update checker
 
-During Preview, the garment name, **Apply** and **Cancel** replace the tabs and object pickers. Finish or cancel the fit to get them back.
+During Preview, the garment name, **Apply Fit** and **Cancel** replace the tabs and object pickers. Finish or cancel the fit to get them back.
 
 ### Fitting Clothing
 
 1. Save a separate working copy. In Object Mode, choose two different visible meshes under **Body** and **Clothing**. Use local, single-user clothing. If you need its shape keys, do not use **Clear Blockers**. It deletes them.
-2. Leave **Classic** selected for your first fit. Click **Fit Clothing (Preview)**. If the button is unavailable, follow the message above it. Preview replaces the tabs with the garment name, **Apply** and **Cancel**. Cancel to change either mesh or the solver.
-3. In Preview Mode, adjust the live controls in **Fit Settings**, **Shape Preservation**, **Preserve Group**, and **Advanced Settings**:
-   - **Fit Amount.** Scale the measured movement. Zero does not undo smoothing, group offsets or gap corrections.
-   - **Offset.** Set the wrap target, not a guaranteed final gap.
-   - **Elastic Strength / Iterations.** Shape correction visible live in the viewport
-   - **Laplacian Smooth.** Toggle and tune extra smoothing visible live in the viewport
-   - **Displacement Smoothing.** Controls for crease softening (under Advanced Settings)
-   - **Proximity Falloff.** Scale the fit by body distance (under Shape Preservation, a top-level section)
-   - **Offset Fine Tuning.** Per-vertex-group offset multipliers (under Advanced Settings)
-4. Click **Apply** to finalize (bakes smoothing) or **Cancel** to revert
+2. Click **Fit Clothing (Preview)**. If the button is unavailable, follow the message above it.
+3. Under **Adjust Fit**, change **Fit Amount** for movement, **Distance from Body** for the wrap target and **Smoothing** for the silhouette. At zero Fit Amount, local spacing, smoothing and gap corrections can still move fabric.
+4. Orbit around the garment. Click **Apply Fit** to keep the result or **Cancel** to restore the starting shape. If only one area needs work, cancel and add a local adjustment before trying again.
 
-> **Note:** To change **Proxy Resolution**, **Preserve UVs**, **Hull Fit**, or the selected groups, end the Preview and fit again.
+**Advanced Settings** contains the solver, proxy resolution, UV preservation, hull fit, extra smoothing and cleanup. Choose the solver and proxy options before Preview.
+
+If the whole garment sits too far forward or back, try **Start Position** before a full mesh fit. **Auto** compares front and back surfaces at matching heights. Use it on upright meshes that already line up in width, height and scale. For open panels or an uneven cut, use **Manual** and enter a signed **Shift Y** along the world Y axis. Neither option rotates or resizes the garment.
+
+With **Classic**, Auto checks the initial fit against the body. If the proposed shift increases the number of intersecting triangles, the deepest inward vertex distance or the sum of inward distances, ECF tries half the shift. If that also fails, Preview shows a zero shift. This can take up to three fits.
+
+With **Constrained**, Auto can use matching sections on both sides of a center opening. If the centered fit fails a geometry check, ECF can try one other shift. It chooses the smallest shift that leaves the requested gap at the sampled sections. If the sections disagree, it balances the largest front and back shortfalls. ECF still checks the fitted mesh against the body and the edge limit. **Manual** always uses your distance.
+
+In Preview, turn on **Show Starting Position** to see only the shift. Turn it off to inspect the fit before applying. Check both sides, especially near openings and after changing sliders. The initial check uses nearby face normals to estimate depth. It does not guarantee a clip-free result. **Cancel** restores the unshifted mesh. Start Position returns to **Off** after Apply or Cancel.
+
+### Local Adjustments
+
+In Edit Mode, select the area on the clothing and assign it to a vertex group. Back in Object Mode, open **Local Adjustments → Add Adjustment** and pick that group. ECF may suggest a behavior for matching vertex pairs or small separate pieces near fabric. It checks geometry, not names. Review the choice, change it if needed, then confirm. No fit runs until you start Preview.
+
+| What you want | Behavior | Availability |
+| --- | --- | --- |
+| More or less room in one area | Adjust Spacing | Full mesh |
+| Lift fabric where the body pokes through | Reduce Clipping | Classic, full mesh |
+| An area that follows its neighbors instead of wrapping directly | Preserve Original Shape | Full mesh |
+| Several parts that keep their shape as a single unit | Keep Shape | Classic, full mesh |
+| Separate pieces that each move with nearby fabric | Keep Shape & Attachments | Full mesh |
+| Less pull on loose fabric | Reduce Fit by Distance | Both solvers |
+| A group that moves without rotating | Move Together | Constrained |
+| Split edges that stay together | Keep Connected | Constrained |
+| A different minimum distance in one area | Set Minimum Gap | Constrained |
+
+For example, a bow with separate loops can look like several fasteners to ECF. If the pieces must move as one bow, change the suggestion to **Keep Shape** before confirming.
+
+Adjust the values during Preview. Cancel to change groups. **Adjust Spacing**, **Keep Shape** and **Reduce Fit by Distance** accept multiple rows. The other behaviors each use one group. To replace one, edit or clear its existing field. Removing a row does not delete the vertices. Switching solvers pauses incompatible adjustments rather than deleting them.
 
 ### Check and correct clipping
 
-**Classic** remains the default. Select **Constrained** before Fit Clothing to correct body clipping after smoothing. Use a single-user garment and a closed body with outward normals. Put both meshes in their fitting pose. Do not use intersecting body shells.
+**Classic** is the default. Before a full fit, open **Local Adjustments** and turn on **Reduce Clipping Automatically**. No vertex group is required. ECF looks for contact after smoothing and spreads the lift along connected fabric. This correction keeps the edges of openings in place. It cannot close a cutout or fix a misaligned sleeve.
 
-- **Minimum Gap** sets a world-space floor, even at zero Fit Amount. **Offset** still sets the wrap target.
-- **Gap Group** assigns a different minimum to one vertex group. Boundary triangles use the larger minimum.
-- **Seam Pairs** keeps split seams together. Select both coincident vertices of each pair in one group. Preserve-follow travels along edges and these stitches, not across nearby disconnected layers.
-- **Rigid Group** moves one attachment by translation. **Max Edge Change** limits the combined effect of seam alignment, rigid motion and gap repair relative to the smoothed garment in its current pose.
+For manual control, mark the spot and some surrounding fabric in one clothing vertex group. Choose **Local Adjustments → Add Adjustment → Reduce Clipping**. Leave **Fit Selected Areas** off. The whole garment still fits, but only marked fabric gets the extra lift. This group takes priority over automatic correction. Clear it to see the automatic toggle again.
 
-Preview uses the body at the start of Fit. On rigged clothing, ECF corrects the posed mesh and checks that the rig can reproduce the change. If a seam opens in that pose, match the weights on both sides. Apply checks the evaluated triangles again. If a repair fails, adjust the gap or cancel and change the starting fit. The test can reject close triangles conservatively. It does not check cloth against itself, other garments or motion between poses.
+In Preview, adjust **Target Gap** and **Max Edge Change**. These values also control **Minimum Gap** and **Max Edge Change** in Constrained. If ECF reports no safe improvement, cancel and try a wider group. Compare the result with the same fit without correction.
 
-Open **Seams, Rigid Parts and Gaps** to choose groups before Fit. During Preview, adjust **Minimum Gap** for the garment or **Region Gap** for the selected group.
+Both corrections skip preserved areas, rigid details and their attachment points. The manual correction also skips unmarked vertices. If a short edge stretches too far or a triangle flips, ECF reduces the lift. If no safe step improves the fit, ECF keeps the uncorrected result.
 
-Outside Preview, **Check Pose** reports body contact, insufficient gaps and missing deform weights in the current pose. **Create Corrective Copy** adds a relative shape key to a duplicate. It uses the global minimum gap, not group rules. Only Armature modifiers can be active on the clothing. Set the new key to zero to see the original shape. Do not clear existing keys for this operation.
+ECF checks each lift for new overlaps between fabric triangles that share no vertices. It also checks whether a clear corner moves inside the body. If either happens on the first lift, ECF holds the affected corners still and retries elsewhere in the group. Existing overlaps can remain.
+
+If you mark an opening manually, ECF also tries to restore the original edge length and bends around the rim. Only marked fabric can move. ECF keeps the previous correction if this step detects new crossings with the body or another layer.
+
+If the body still pokes through, ECF checks inside the fabric faces, even when their corners are clear. It tries to lift nearby fabric along connected edges without moving the rim again. If a lift creates a new crossing, ECF holds those faces still and retries within the same edge limit.
+
+Inspect both sides on the original body before you apply. Nearby face normals can give misleading results on open bodies. The target gap is not a guarantee. If a sleeve misses the arm, align the sleeve before you adjust the gap.
+
+For a required minimum gap, choose **Advanced Settings → Constrained** before fitting. Use a single-user garment and a closed body with outward normals. Put both meshes in their fitting pose. Do not use intersecting body shells.
+
+- **Minimum Gap** sets a world-space floor, even at zero Fit Amount. **Distance from Body** still sets the wrap target.
+- **Set Minimum Gap** assigns a different minimum to one vertex group. Boundary triangles use the larger minimum.
+- **Keep Connected** keeps split seams together. Include both vertices at each matching position. Preserved areas follow along edges and these stitches, not across nearby disconnected layers.
+- **Move Together** translates one group. **Max Edge Change** limits the combined effect of edge alignment, rigid motion and gap repair relative to the smoothed garment in its current pose.
+
+To keep a fold from flattening, Constrained spreads sharp corrections along the fabric. This can lift nearby fabric above the minimum gap. Separate layers do not follow one another just because they touch. Mark connections with **Keep Connected** or **Keep Shape & Attachments** before fitting.
+
+If the first repair stalls, Constrained tries to spread the correction farther along the fabric. It keeps the same gap and edge limits. For a wider repair, a two-sided opening match or an alternate Auto shift, ECF rejects new crossings between triangles that share no vertices. Inspect folds and layers in Preview. This extra test does not cover all fits, existing crossings, other garments or motion between poses.
+
+Preview uses the body at the start of Fit. On rigged clothing, ECF corrects the posed mesh and checks that the rig can reproduce the change. If a seam opens in that pose, match the weights on both sides. Apply checks the evaluated triangles again. If a repair fails, adjust the gap or cancel and change the starting fit. The test can reject close triangles conservatively.
+
+During Preview, change **Minimum Gap** under **Adjust Fit** or **Region Gap** under **Local Adjustments → Constrained Adjustments**.
+
+Outside Preview, choose **Advanced Settings → Constrained** in Object or Pose Mode. **Check Pose** reports possible body contact, insufficient gaps and, where applicable, missing deform weights in the current pose. Both pose tools use the global **Minimum Gap**, not **Region Gap**.
+
+**Create Corrective Copy** adds a relative shape key to a duplicate. It can preserve **Keep Shape & Attachments** contacts on a full mesh fit. Only Armature modifiers can be active on the clothing. Keep existing relative keys and turn off **Show Only Shape Key**. Compare the duplicate at zero and one. Choose the duplicate as **Clothing** to check it. Test other poses separately.
 
 ### Restore or cancel a fit
 
-**Cancel** returns the clothing to its coordinates at the start of that Preview. If you fit a garment again after Apply, Cancel restores the previously applied shape, not the shape from before the first Fit.
+Save a copy before starting another fit. A new Preview replaces the earlier Saved fit. **Cancel** restores the coordinates from the start of this Preview and discards its Saved fit. For example, if you apply a loose fit, try a tighter fit and cancel, you get the loose fit back. **Remove Fit** can no longer take you back to the untouched garment.
 
-After Apply, use **Remove Fit** in Object Mode to restore the saved original coordinates. It requires the same mesh data, topology, and vertex order. Renaming the original mesh is fine. A replacement with the old name is not the same mesh. Older Saved fits that lack vertex identities cannot be restored with Remove Fit. Use a copy saved before fitting if one is available.
+After **Apply Fit**, use **Remove Fit** in Object Mode to return to the saved starting coordinates. Do this before another Preview if you want to start over. Removal also overwrites later edits to vertex positions. It needs the original local mesh without shape keys, with matching topology and vertex order.
+
+You can rename the clothing object or its mesh, even after Apply. A replacement with the old name is not the original. A Saved fit keeps a reference to the mesh, so Blender can show one extra mesh user. Do not make a new mesh copy just to lower that count. If recovery data is missing, use your pre-fit file.
+
+Loading a file, Undo and Redo end the live Preview. They do not run **Cancel**. After reopening, select the original garment under **Clothing** to look for **Remove Fit**. The old Preview sliders cannot resume.
 
 **Remove Fit** leaves all modifiers in place. If you saved during Preview, inspect the smoothing modifiers after reopening the file. **Replace Previous** removes only smoothing modifiers with a matching Elastic Fit name and type when a new Preview starts. Other non-armature modifiers block Fit, even if their names start with `EFit_`. Review them before using **Clear Blockers**, which deletes them and all shape keys.
 
@@ -112,11 +171,20 @@ Use local, single-user clothing. If you create a linked duplicate during Preview
 
 Fit uses the current pose of the clothing and body. It uses existing bone weights on rigged clothing. It does not create weights or copy them from the body. Use fixed bone weights and single-segment deform bones. Disable bone envelopes and envelope multiplication. Exclusive smoothing keeps unselected vertices in place.
 
+### If Preview stops
+
+- After dragging **Distance from Body**, wait for the new distance to appear in Preview. ECF can combine rapid sidebar changes. **Apply Fit** waits for the result. **Cancel** discards pending changes.
+- **Apply Fit** unavailable: turn off **Show Starting Position**. Return to the original scene and view layer. In Object Mode, correct the rejected setting. The garment can still show the last valid fit, not the requested change.
+- A repair fails: restore the fitting pose. If a frozen panel already clips, cancel and adjust the starting placement or the selected groups. Do not assume that a larger gap will help.
+- Both exits unavailable: do not replace the mesh or create a lookalike modifier. If the original layout or modifier cannot be restored, undo back to before Fit or reopen the backup.
+
+See [troubleshooting](https://github.com/VRC-Staples/Elastic-Clothing-Fit/wiki/Troubleshooting) for more recovery examples.
+
 ### Fit Mode
 
-On the **Fit** tab, use **Fit only listed groups** to switch between two modes:
+On the **Fit** tab, open **Local Adjustments** to choose the scope:
 
-- **Full Mesh Fit** (default) - the entire clothing mesh is fitted to the body. Use the Preserve Group to lock specific areas such as waistbands or collars.
+- **Full Mesh Fit** (default) fits the entire clothing mesh. Use **Preserve Original Shape** to skip direct fitting on one area.
 - **Exclusive Vertex Group Fit** - only the vertex groups you list are fitted. Everything else on the mesh stays exactly where it is, with no follow blending needed.
 
 The mode resets to Full Mesh Fit after Apply or Cancel.
@@ -125,7 +193,7 @@ The mode resets to Full Mesh Fit after Apply or Cancel.
 
 EVGF is useful when you want to fit specific panels or regions of a garment without touching the rest of the mesh at all.
 
-1. On the **Fit** tab, enable **Fit only listed groups**.
+1. Turn **Start Position** off. In **Local Adjustments**, enable **Fit Selected Areas**. The group list appears above the Preview button.
 2. Click **Add Group** in the **Groups to Fit** list
 3. Select a vertex group from the clothing mesh
 4. Set **Influence** for each group. At full vertex weight, 0% subtracts the current offset, 100% leaves it unchanged and 200% adds it. This [adjustment](#offset-fine-tuning) does not set the final distance.
@@ -133,40 +201,32 @@ EVGF is useful when you want to fit specific panels or regions of a garment with
 
 Vertices outside the listed groups are completely frozen and are never touched by the fit.
 
-### Keep bows and other small details in shape
+### Keep separate pieces attached
 
-Use **Classic** with **Fit only listed groups** off. Each rigid detail follows the nearest fitted fabric vertex.
-It can turn and move away from the body without flattening. This option is off until you add a detail.
+For example, to keep fasteners on a jacket or rings on straps:
 
-1. In Edit Mode, select one whole bow on the clothing. Include its knot, loops and tails. Leave the strap out.
-2. Assign the selection to a new vertex group. Use a separate group for each bow. Any positive weight includes the vertex.
-3. In Object Mode, open **Shape Preservation**. Click **Add Rigid Detail** and choose the group. Repeat for other accessories.
-4. Click **Fit Clothing**. Orbit around each attachment. If a bow clips, increase **Detail Gap** in small steps.
-5. If the bow floats, reduce its gap. To change the selection, cancel Preview first.
+1. Align the fabric with the pieces first. In Edit Mode, deselect everything. Hover over each piece and press `L` to select its linked vertices. If this also selects the fabric, the piece is not separate.
+2. Assign the pieces to **one** group. Leave out the fabric and other protected areas.
+3. Return to Object Mode. With **Fit Selected Areas** off, use **Add Adjustment → Keep Shape & Attachments**.
+4. Preview and check each contact from multiple angles. Nearby vertices move with the piece and the effect fades along the fabric. ECF cannot tell whether a nearby layer was meant to touch the piece.
 
-Detail Gap targets the distance from the body at the selected vertices, even at zero Fit Amount.
-Keep the body and clothing in the same pose until you apply. If either mesh changes, restore it or cancel and fit again.
-It does not test whole faces, collisions with other clothing, or animated poses. Inspect those separately.
-Keep each detail separate from the Preserve Group and other details. Leave fitted fabric near each attachment.
-Offset Fine Tuning can move the supporting strap. It does not reshape the bow.
-Remove a detail row to return to normal fitting. The mesh keeps its vertex group.
-Constrained and Exclusive fits ignore these rows.
+Both solvers preserve existing contacts, not missing connections. This does not weld loose ends. In Constrained, **Max Edge Change** limits subsequent repairs.
 
-### Preserve Group
+### Keep a multipart detail in shape
 
-To keep parts of the clothing in place (e.g. a waistband):
+Use **Classic** and a full mesh fit. Select all parts that should move as one unit, such as the knot, loops and tails of one bow. Leave out the supporting fabric. Assign one group per unit and choose **Keep Shape** for each. Do not reuse vertices from other protected areas.
 
-1. Create a vertex group on the clothing with weight on the vertices to preserve
-2. Select that group in the **Preserve Group** dropdown
-3. Preserved vertices will follow the fitted mesh smoothly based on **Follow Strength**
+The group follows the nearest fitted fabric vertex and can turn without flattening. In Preview, raise **Detail Gap** if the piece clips or lower it if it floats. The gap targets vertices even at zero Fit Amount. Check faces, surrounding garments and other poses separately.
 
-Preserved vertices are not fitted directly. Instead, they follow the movement of nearby fitted vertices with weighted blending, so the border between preserved and fitted areas stays smooth. Preserved vertices are never directly affected by Offset Fine Tuning — they follow the base shrinkwrap displacement only.
+### Preserve Original Shape
+
+Choose this behavior for an area such as a waistband. The group skips direct wrapping. Adjust **Follow Strength** to blend in motion from nearby fitted vertices. At zero the area stays in place. Local spacing changes do not directly move preserved vertices.
 
 ### Proximity Falloff
 
 Proximity Falloff scales the fit effect based on how far each clothing vertex is from the body surface. Vertices close to the body receive the full displacement. Vertices already far away receive less (or none at all). This is useful for loose garments where only the parts near the body need to conform.
 
-1. Expand **Shape Preservation** (a top-level collapsible section)
+1. Open **Local Adjustments → Proximity Falloff**.
 2. Enable **Proximity Falloff**
 3. Set **Start** and **End** distances in clothing-local units. With End above Start, vertices at or below Start get full effect and vertices at or above End get no effect. The selected curve controls the transition.
 4. Choose a **Curve** shape: Linear, Smooth, Sharp, or Root
@@ -174,25 +234,25 @@ Proximity Falloff scales the fit effect based on how far each clothing vertex is
    - **Pre-Fit** - distances are measured before the fit runs (based on the original clothing position)
    - **Post Shrinkwrap** (default). Measure from the positions after the shrinkwrap step.
 
-**Mode**, **Start**, **End**, and **Curve** update during Preview. Fit records both distance measurements, so changing the mode does not require another fit.
+**Mode**, **Start Distance**, **End Distance** and **Curve** update during Preview. Changing **Distance from Body** wraps the garment again from its starting placement against the original target. **Post Shrinkwrap** uses the new distance. **Pre-Fit** keeps the starting distance. Cancel and fit again if you change the body or pose.
 
 #### Tune Per Group
 
 Enable **Tune Per Group** to assign each vertex group its own independent proximity settings:
 
-1. Enable **Proximity Falloff**, then enable **Tune Per Group**
-2. Click **Add Group** and select a vertex group from the clothing mesh
+1. Before Preview, choose **Add Adjustment** and select the clothing group.
+2. Choose **Reduce Fit by Distance**. This turns on **Proximity Falloff** and **Tune Per Group**, replacing global falloff.
 3. Set the **Mode**, **Start**, **End**, and **Curve** for that group independently
 4. Add groups as needed. If a vertex belongs to more than one listed group, the last matching entry wins.
 5. Vertices outside the listed groups receive full proximity weight (1.0).
 
-Finish Preview before changing the group list. After editing offset or falloff weights, return to Object Mode and adjust a fit slider. Start a new fit to change a Preserve Group, Exclusive selection, seam, gap region or rigid detail.
+Finish Preview before changing the group list. After editing spacing or falloff weights, return to Object Mode and adjust a fit slider. Start a new fit for changes to other group assignments.
 
 ### Post-Fit Options
 
 These options can be set before fitting or adjusted during preview, and are finalized when you click **Apply**:
 
-- **Shape Preservation.** Keeps the clothing closer to its original silhouette after fitting. Strength and iteration count can be adjusted live during preview.
+- **Smoothing.** Keeps the clothing closer to its original silhouette. Change the strength and passes under **Adjust Fit**.
 - **Laplacian Smooth.** An extra smoothing pass to clean up small surface irregularities. Can be toggled on/off and tuned live during preview.
 
 ### Tools Tab
@@ -207,7 +267,7 @@ The active object appears below the import and export buttons. Expand a task und
 
 #### Save a fit as a slider
 
-1. Fit the garment and click **Apply**.
+1. Fit the garment and click **Apply Fit**.
 2. Select the fitted clothing in Object Mode.
 3. Choose **Tools → Saved Fit to Shape Key** and enter a name.
 4. Open **Object Data Properties → Shape Keys**. Set the new key to 0 for the original or 1 for the applied fit.
@@ -270,11 +330,11 @@ Select the face mesh in Object Mode. Keep the original keys and choose unused ou
 
 ### Offset Fine Tuning
 
-In a full fit, use **Advanced Settings** to change the wrap offset for part of the garment. In Exclusive mode, use **Influence** in **Groups to Fit** instead.
+In a full fit, change the wrap distance for part of the garment. In Exclusive mode, use **Influence** in **Groups to Fit** instead.
 
-1. Expand **Advanced Settings** and scroll to **Offset Fine Tuning**
-2. Click **Add Group** to add an entry
-3. Select a vertex group from the clothing mesh
+1. Open **Local Adjustments**.
+2. Click **Add Adjustment** and select a clothing vertex group.
+3. Choose **Adjust Spacing** and confirm.
 4. Set the **Influence** slider (0-1000%):
    - **100%** - No change from the base offset (neutral)
    - **0%** - Subtract the current offset at full group weight
@@ -284,24 +344,31 @@ In a full fit, use **Advanced Settings** to change the wrap offset for part of t
 
 Influence sliders update during Preview. End the Preview before adding or removing entries or changing which vertex group an entry uses.
 
-**Interaction with Preserve Group.** Offset fine-tuning only affects the fitted vertices it is assigned to. Preserved vertices always follow the base fit displacement and are never moved by offset fine-tuning, even if the two groups are near each other.
+**Preserve Original Shape** follows the base displacement, not the local spacing adjustment.
 
 ## Slider Reference
 
 | Slider | Default | Description |
 |--------|---------|-------------|
+| Solver | Classic | Choose Constrained for gap checks on a closed body |
+| Fit Selected Areas | Off | Fit the whole garment |
+| Start Position | Off | Optional front-to-back shift for a full fit |
+| Shift Y | 0 | Signed shift along world Y in Manual mode |
+| Reduce Clipping Automatically | Off | Try to lift interior fabric after smoothing in a full Classic fit |
 | Fit Amount | 0.67 | How far clothing moves toward the body |
-| Offset | 0.005 | Wrap target before smoothing and corrections |
+| Distance from Body | 0.005 | Wrap target before smoothing and corrections |
 | Detail Gap | 0.0005 | Target at the vertices of one Classic rigid detail |
-| Minimum Gap | 0.001 | World-space minimum for Constrained and the pose tools |
-| Region Gap | 0.003 | Minimum for the selected Gap Group in Constrained |
-| Max Edge Change | 20% | Limit on edge length changes during Constrained repair |
+| Minimum Gap / Target Gap | 0.001 | World-space minimum for Constrained and the pose tools, or a target for Classic clipping correction |
+| Region Gap | 0.003 | Local minimum for Set Minimum Gap in Constrained |
+| Max Edge Change | 20% | Edge length change limit for clipping correction and Constrained repair, not for the initial wrap |
 | Proxy Resolution | 300,000 | Resolution of the internal fitting mesh |
 | Preserve UVs | On | Keep UVs unchanged after fitting |
 | Hull Fit | Off | Build a convex-hull proxy to fill concave body regions |
-| Elastic Strength | 0.75 | Shape correction strength |
-| Elastic Iterations | 10 | How many shape correction passes to apply |
+| Smoothing | 0.75 | Shape correction strength |
+| Smoothing Passes | 10 | How many shape correction passes to apply |
 | Follow Strength | 1.0 | How closely preserved vertices follow the fitted mesh |
+| Laplacian Smooth | Off | Enable extra smoothing |
+| Replace Previous | On | Remove recognized previous smoothing when Preview starts |
 | Laplacian Factor | 0.25 | Extra smoothing strength |
 | Laplacian Iterations | 1 | How many extra smoothing passes to apply |
 
@@ -316,14 +383,14 @@ Influence sliders update during Preview. End the Preview before adding or removi
 | Follow Neighbors | 8 | How many fitted vertices preserved verts sample when following (max 64) |
 | Influence (per group) | 100% | Per-vertex-group offset multiplier (0-1000%) |
 
-### Proximity Falloff (under Shape Preservation)
+### Proximity Falloff (under Local Adjustments)
 
 | Control | Default | Description |
 |---------|---------|-------------|
 | Proximity Falloff | Off | Enable falloff scaling by body distance |
 | Mode | Post Shrinkwrap | Whether distances are measured before or after the shrinkwrap step |
-| Start | 0.0 | Clothing-local distance at or below which vertices receive full effect |
-| End | 0.05 | Clothing-local distance at or above which vertices receive no effect when End exceeds Start |
+| Start Distance | 0.0 | Clothing-local distance at or below which vertices receive full effect |
+| End Distance | 0.05 | Clothing-local distance at or above which vertices receive no effect when End exceeds Start |
 | Curve | Smooth | Falloff curve shape: Linear, Smooth, Sharp, or Root |
 | Tune Per Group | Off | Override Mode/Start/End/Curve independently per vertex group |
 
@@ -334,16 +401,17 @@ When a fit is active, the panel enters **Preview Mode**. The following controls 
 | Control | Live in Preview |
 |---------|----------------|
 | Fit Amount | Yes |
-| Offset | Yes |
+| Distance from Body | Yes |
 | Detail Gap | Yes, for each Classic rigid detail |
-| Minimum Gap, Region Gap and Max Edge Change | Yes, in Constrained. Region Gap needs a Gap Group. |
-| Solver, seam pairs and rigid group selection | No (re-fit required) |
-| Elastic Strength | Yes |
-| Elastic Iterations | Yes |
+| Start Position and Shift Y | No. Use Show Starting Position to inspect the chosen shift. |
+| Target Gap and Max Edge Change | Yes, with Classic clipping correction enabled before Preview |
+| Minimum Gap, Region Gap and Max Edge Change | Yes, in Constrained. Region Gap needs Set Minimum Gap. |
+| Solver | No (re-fit required) |
+| Smoothing and Smoothing Passes | Yes |
 | Laplacian Smooth (toggle + sliders) | Yes |
 | Displacement Smoothing (Advanced Settings) | Yes |
 | Follow Strength / Neighbors | Yes |
-| Offset Fine Tuning Influence | Yes |
+| Adjust Spacing Influence | Yes |
 | Proximity Falloff (toggle, Mode, Start, End, and Curve) | Yes |
 | Group list or group selection | No (re-fit required) |
 | Proxy Resolution | No (re-fit required) |
@@ -352,9 +420,15 @@ When a fit is active, the panel enters **Preview Mode**. The following controls 
 
 ## Update the add-on
 
-Open the **Update** tab and download the offered release. Wait for **Restart and Install**. If the file has a name, you can choose to save changes before restart and reopen the file after the update. Save an untitled file manually before restarting.
+1. Finish Preview and save your file. Save an untitled file manually. Restarting can discard unsaved edits.
+2. Open **Update**. If Blender is offline, you can keep fitting without checking for updates. For a manual installation, use a [verified release ZIP](#installation).
+3. Download the offered release. Compare the **downloaded** version with the one you want. A new search does not replace a verified download.
+4. Review **Save current file before restarting** and **Reopen file after update**. Reopening alone loads the last save. Choose **Restart and Install**. In v1.1.0, canceling a requested save stops the restart.
+5. After restart, read the ECF version on **Update**. Reopening the file does not prove that installation succeeded.
 
-To switch channels, enable Developer Mode in Blender Preferences and toggle **Use nightly builds** in the **Update** tab. Turn it off to return to stable.
+If a checksum is missing or differs, do not install that ZIP. Try a fresh check against the matching release. For a failed restart, see [update recovery](https://github.com/VRC-Staples/Elastic-Clothing-Fit/wiki/Updater#when-the-update-stops).
+
+For development builds, enable **Developer Mode** in the add-on preferences. Change **Use nightly builds** on **Update** and check again. Turn it off for stable searches. This does not downgrade a newer nightly.
 
 ## Requirements
 

@@ -140,6 +140,35 @@ def test_installed_receipt_cannot_be_reused_for_different_bytes_or_blender(runne
         checks._packaged_report(report, row, archive, (4, 1, 1))
 
 
+def test_regions_require_one_completed_case_per_clearance_claim(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "tools"))
+    import check_project_contracts as checks
+
+    counts = '@@ECF_CONTRACTS@@ {"regional_cases":18,"surface_checks":13}\n'
+    marker = "@@ECF_CLEARANCE_CASES@@ "
+    passed = list(checks.CLEARANCE_CASES.items())
+    first, second, *others = passed
+    swapped = [(first[0], second[1]), (second[0], first[1]), *others]
+
+    def receipt(cases):
+        return marker + json.dumps({"passed": cases}) + "\n"
+
+    complete = receipt(passed[::-1])
+    cases = checks._clearance_cases(counts + complete)
+    assert cases["Clearance.edge_reach"] == "check_projected_edge_reach"
+    for invalid in (
+        "", complete + complete, receipt(passed[1:]), receipt([second, second, *others]),
+        receipt([*passed, first]), receipt(swapped), receipt([(None, first[1]), *passed[1:]]),
+        receipt([("Clearance.unknown", first[1]), *passed[1:]]),
+        receipt([(first[0], "skipped"), *passed[1:]]),
+        marker + json.dumps({"passed": passed, "skipped": [first]}),
+        marker + '{"passed":[],"passed":' + json.dumps(passed) + '}',
+        complete + "  [SKIP] missing fixture\n", "[FAIL] assertion failed\n" + complete,
+    ):
+        with pytest.raises((ValueError, RuntimeError)):
+            checks._clearance_cases(counts + invalid)
+
+
 def test_missing_supplied_archive_does_not_uninstall(runner, monkeypatch, tmp_path):
     archive = tmp_path / "missing.zip"
     monkeypatch.setattr(run_all.deploy, "_run_install", lambda *_args: pytest.fail("Started install without the supplied ZIP"))
