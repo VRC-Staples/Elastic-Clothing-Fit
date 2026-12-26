@@ -1,194 +1,252 @@
-# armature_ops.py
-# Armature utility operators for Elastic Clothing Fit.
-# Provides display-mode batch setting and source-into-target armature merging.
+from contextlib import ExitStack
 
 import bpy
 from bpy.types import Operator
 
+from .avatar_bones import _edit, _masks, _require_static
+from .avatar_mesh import _AvatarOperation, _require_editable, _require_local
 
-def _align_armature(source, target):
-    """Translate source armature to align root bones with target.
 
-    Finds the root bone (no parent) of each armature and translates
-    the source so root bones overlap -- like pressing G to grab and move.
-    Also translates unparented meshes that use this armature via modifier.
+def _bone_names(rig):
+    names = {bone.name.lower(): bone.name for bone in rig.data.bones}
+    if len(names) != len(rig.data.bones):
+        raise ValueError(f"Rename bones that differ only in capitalization on '{rig.name}'.")
+    return names
 
-    Returns (success: bool, message: str).
-    """
-    src_bones = source.data.bones
-    tgt_bones = target.data.bones
 
-    # Find root bones (bones with no parent).
-    src_roots = [b for b in src_bones if b.parent is None]
-    tgt_roots = [b for b in tgt_bones if b.parent is None]
+def _ancestors(obj):
+    while obj.parent:
+        obj = obj.parent
+        yield obj
 
-    if not src_roots or not tgt_roots:
-        return False, "Could not find root bones"
 
-    # World-space root bone head positions.
-    src_root_pos = source.matrix_world @ src_roots[0].head_local
-    tgt_root_pos = target.matrix_world @ tgt_roots[0].head_local
-
-    delta = tgt_root_pos - src_root_pos
-
-    # Translate the armature object (parented children follow automatically).
-    source.location = source.location + delta
-    bpy.context.view_layer.update()
-
-    # Translate unparented meshes that reference this armature via modifier.
-    for obj in bpy.data.objects:
-        if obj.type != 'MESH' or obj.parent == source:
+def _align(context, donor, base, bound, rollback):
+    roots = {b.name.lower(): b for b in base.data.bones if not b.parent}
+    source = next((b for b in donor.data.bones if not b.parent and b.name.lower() in roots), None)
+    if source is None:
+        return False
+    target = roots[source.name.lower()]
+    delta = base.matrix_world @ target.head_local - donor.matrix_world @ source.head_local
+    # Translate the topmost owners only. A nested skin follows its parent,
+    # and object.location is in the frame *after* the parent inverse.
+    moving = {donor, *bound}
+    if any(parent in moving for parent in _ancestors(base)):
+        raise ValueError("Unparent the base armature from the objects being aligned first.")
+    for obj in moving:
+        if any(parent in moving for parent in _ancestors(obj)):
             continue
-        if any(m.type == 'ARMATURE' and m.object == source for m in obj.modifiers):
-            obj.location = obj.location + delta
-    bpy.context.view_layer.update()
+        shift = delta
+        if obj.parent:
+            if obj.parent_type not in {"OBJECT", "ARMATURE"}:
+                raise ValueError(f"Use object parenting on '{obj.name}' before aligning.")
+            frame = obj.parent.matrix_world @ obj.matrix_parent_inverse
+            shift = frame.to_3x3().inverted() @ delta
+        rollback.callback(setattr, obj, "location", obj.location.copy())
+        obj.location += shift
+    context.view_layer.update()
+    return True
 
-    return True, ""
+
+def _add_bones(context, base, donor, names, rollback):
+    transform = base.matrix_world.inverted() @ donor.matrix_world
+    linear = transform.to_3x3()
+    new = {}
+    for bone in donor.data.bones:
+        if names[bone.name] in base.data.bones:
+            continue
+        head, tail = transform @ bone.head_local, transform @ bone.tail_local
+        if not (tail - head).length > 1e-6:
+            raise ValueError(f"Lengthen '{bone.name}' in the base armature's frame before merging.")
+        new[bone.name] = head, tail, linear @ bone.matrix_local.to_3x3().col[2]
+    if not new:
+        return
+    # Never edit the donor or reparent an existing base bone. The only
+    # changes to the base are additions, which can be removed on failure.
+    added = []
+
+    @rollback.callback
+    def remove_added():
+        if added:
+            with _edit(context, base) as bones:
+                for name in reversed(added):
+                    if name in bones:
+                        bones.remove(bones[name])
+
+    with _edit(context, base) as bones:
+        for name, (head, tail, axis) in new.items():
+            source = donor.data.bones[name]
+            bone = bones.new(name)
+            added.append(bone.name)
+            bone.head, bone.tail = head, tail
+            bone.align_roll(axis)
+            for prop in ("use_deform", "use_inherit_rotation", "inherit_scale", "use_local_location",
+                         "use_relative_parent", "use_envelope_multiply", "envelope_distance", "envelope_weight",
+                         "head_radius", "tail_radius"):
+                setattr(bone, prop, getattr(source, prop))
+        for name in new:
+            source = donor.data.bones[name]
+            if source.parent:
+                bone = bones[name]
+                bone.parent = bones[names[source.parent.name]]
+                # A shared base parent may end elsewhere. Connecting would
+                # silently snap the new head to the base parent's tail.
+                bone.use_connect = source.use_connect and bone.parent.tail == bone.head
+    if any(name not in base.data.bones for name in new):
+        raise ValueError("Blender could not preserve all donor bones.")
+
+
+def _require_supported_users(donor):
+    # Removing an armature clears these pointers even on unrelated objects.
+    for owner in bpy.data.user_map(subset={donor})[donor]:
+        animation = getattr(owner, "animation_data", None)
+        if animation and any(target.id == donor for curve in animation.drivers
+                             for var in curve.driver.variables for target in var.targets):
+            raise ValueError(f"Remove drivers that read '{donor.name}' on '{owner.name}' first.")
+        if not isinstance(owner, bpy.types.Object):
+            continue
+        for part in (owner, *owner.pose.bones) if owner.pose else (owner,):
+            for constraint in part.constraints:
+                if (any(getattr(constraint, field, None) == donor for field in ("target", "pole_target", "space_object"))
+                        or any(t.target == donor for t in getattr(constraint, "targets", ()))):
+                    raise ValueError(f"Retarget constraints on '{owner.name}' before merging.")
+        if any(mod.type != "ARMATURE" and getattr(mod, "object", None) == donor for mod in owner.modifiers):
+            raise ValueError(f"Retarget modifiers on '{owner.name}' before merging.")
+
+
+def _rename_weights(obj, names, rollback):
+    groups = obj.vertex_groups
+    changes = [(name, names[name]) for name in groups.keys() if name in names and name != names[name]]
+    if not changes:
+        return
+    _require_editable(obj)
+    masks = set(_masks(obj))
+    for old, new in changes:
+        if new in groups or old in masks or new in masks or sum(m.type == "ARMATURE" for m in obj.modifiers) > 1:
+            raise ValueError(f"Resolve the group or mask conflict between '{old}' and '{new}' on '{obj.name}' first.")
+        group = groups[old]
+        rollback.callback(setattr, group, "name", old)
+        group.name = new
+        if group.name != new:
+            raise ValueError(f"Blender could not rename '{old}' on '{obj.name}'.")
+
+
+def _reparent(obj, base, donor_to_base, rollback):
+    if obj.parent_type not in {"ARMATURE", "OBJECT"}:
+        raise ValueError(f"Use object parenting and keep the transform on '{obj.name}' before merging.")
+    # Preserve the entire parent frame, including shear and reflection.
+    # Assigning matrix_world would decompose it and change the local channels.
+    inverse = obj.matrix_parent_inverse.copy()
+    rollback.callback(setattr, obj, "matrix_parent_inverse", inverse)
+    rollback.callback(setattr, obj, "parent_type", obj.parent_type)
+    rollback.callback(setattr, obj, "parent", obj.parent)
+    obj.parent = base
+    obj.matrix_parent_inverse = donor_to_base @ inverse
 
 
 class EFIT_OT_armature_display(Operator):
-    bl_idname      = "efit.armature_display"
-    bl_label       = "Apply Display Settings"
+    bl_idname = "efit.armature_display"
+    bl_label = "Apply Display Settings"
     bl_description = "Apply the chosen display style and In Front setting to the selected armature"
-    bl_options     = {'REGISTER', 'UNDO'}
+    bl_options = {"REGISTER", "UNDO"}
 
     @classmethod
     def poll(cls, context):
         obj = context.active_object
-        return obj is not None and obj.type == 'ARMATURE'
+        return obj is not None and obj.type == "ARMATURE"
 
     def execute(self, context):
-        p   = context.scene.efit_props
+        p = context.scene.efit_props
         obj = context.active_object
+        try:
+            _require_editable(obj)
+        except ValueError as exc:
+            self.report({"WARNING"}, str(exc))
+            return {"CANCELLED"}
         obj.data.display_type = p.armature_display_type
-        obj.show_in_front     = p.armature_show_in_front
-        self.report({'INFO'}, f"Updated {obj.name}")
-        return {'FINISHED'}
+        obj.show_in_front = p.armature_show_in_front
+        self.report({"INFO"}, f"Updated {obj.name}")
+        return {"FINISHED"}
 
 
-class EFIT_OT_merge_armatures(Operator):
+class EFIT_OT_merge_armatures(_AvatarOperation, Operator):
     bl_idname = "efit.merge_armatures"
-    bl_label  = "Merge Armatures"
-    bl_options = {'REGISTER', 'UNDO'}
+    bl_label = "Merge Armatures"
+    bl_options = {"REGISTER", "UNDO"}
 
     @classmethod
     def poll(cls, context):
-        p     = context.scene.efit_props
-        base  = p.merge_source_armature
+        if not super().poll(context):
+            return False
+        p = context.scene.efit_props
+        base = p.merge_source_armature
         donor = p.merge_target_armature
-        return (
-            base is not None
-            and donor is not None
-            and base != donor
-            and base.type == 'ARMATURE'
-            and donor.type == 'ARMATURE'
-            and context.mode == 'OBJECT'
-        )
+        return base is not None and donor is not None and base != donor and base.type == "ARMATURE" and donor.type == "ARMATURE"
 
-    def execute(self, context):
-        p     = context.scene.efit_props
-        donor = p.merge_target_armature   # "To Merge" -- gets aligned and removed
-        base  = p.merge_source_armature   # "Base" -- stays
-
-        if p.merge_align_first:
-            # Skip alignment when there are fewer than 2 shared bone names --
-            # not enough correspondence to compute a meaningful alignment.
-            base_bone_names  = {b.name.lower() for b in base.data.bones}
-            donor_bone_names = {b.name.lower() for b in donor.data.bones}
-            shared_count = len(base_bone_names & donor_bone_names)
-            if shared_count < 2:
-                self.report({'WARNING'}, f"Align skipped: fewer than 2 shared bones ({shared_count})")
-            else:
-                ok, msg = _align_armature(donor, base)
-                if not ok:
-                    self.report({'WARNING'}, f"Align skipped: {msg}")
-
+    def run(self, context):
+        p = context.scene.efit_props
+        donor = p.merge_target_armature
+        base = p.merge_source_armature
+        context.view_layer.update()
+        for rig in (base, donor):
+            _require_editable(rig)
+            if rig.name not in context.view_layer.objects or not rig.matrix_world.to_3x3().determinant():
+                raise ValueError(f"Include '{rig.name}' in the active view layer and use a nonzero scale.")
+        if donor in _ancestors(base):
+            raise ValueError("Unparent the base armature from the donor first.")
+        base_names, donor_names = _bone_names(base), _bone_names(donor)
+        names = {name: base_names.get(lower, name) for lower, name in donor_names.items()}
         if p.merge_bones:
-            # bpy.ops.object.join() does not commit reliably when called from within
-            # another operator's execute. Implement the merge manually instead:
-            # read donor edit_bones (including roll), write to base, then remove donor.
-            win  = context.window_manager.windows[0]
-            area = next((a for a in win.screen.areas if a.type == 'VIEW_3D'), None)
-            if area is None:
-                self.report({'ERROR'}, "Merge requires an open 3D Viewport")
-                return {'CANCELLED'}
-            region = next((r for r in area.regions if r.type == 'WINDOW'), None)
+            if not base.visible_get(view_layer=context.view_layer) or base.hide_select:
+                raise ValueError("Show the base armature and make it selectable first.")
+            _require_static(base)
+            _require_static(donor)
+            if donor.constraints or any(b.constraints or b.custom_shape or b.keys() or b.bone.keys() or b.bone.bbone_segments > 1
+                                        for b in donor.pose.bones):
+                raise ValueError("Use a donor without constraints, custom bone controls or segmented bones.")
+            _require_supported_users(donor)
 
-            # Pass 1: read all bone data from donor edit_bones (roll only exists there).
-            # active_object= must be passed directly to temp_override so that
-            # mode_set.poll() can resolve it inside the overridden context.
-            for obj in context.view_layer.objects:
-                obj.select_set(False)
-            donor.select_set(True)
-            context.view_layer.objects.active = donor
-            with bpy.context.temp_override(window=win, area=area, region=region, active_object=donor):
-                bpy.ops.object.mode_set(mode='EDIT')
-            bone_data = {
-                eb.name: {
-                    'head':        eb.head.copy(),
-                    'tail':        eb.tail.copy(),
-                    'roll':        eb.roll,
-                    'parent':      eb.parent.name if eb.parent else None,
-                    'use_connect': eb.use_connect,
-                }
-                for eb in donor.data.edit_bones
-            }
-            with bpy.context.temp_override(window=win, area=area, region=region, active_object=donor):
-                bpy.ops.object.mode_set(mode='OBJECT')
+        active_donor = context.active_object == donor
+        children = set()
+        bound = {}
+        added = {b.name for b in donor.data.bones if b.use_deform and b.name.lower() not in base_names} if p.merge_bones else set()
+        for obj in bpy.data.objects:
+            child = obj.parent == donor and (p.merge_bones or obj.type == "MESH")
+            skins = [m for m in obj.modifiers if m.type == "ARMATURE" and m.object == donor]
+            if added and obj.type == "MESH" and any(m.type == "ARMATURE" and m.object == base and m.use_vertex_groups for m in obj.modifiers):
+                conflict = added.intersection(obj.vertex_groups.keys())
+                if conflict:
+                    raise ValueError(f"Rename '{min(conflict)}' on '{obj.name}' before it binds to a new bone.")
+            if not child and not (skins and (p.merge_bones or p.merge_align_first)):
+                continue
+            _require_local(obj)
+            if obj.name not in context.scene.objects or (skins and obj.type != "MESH"):
+                raise ValueError(f"'{obj.name}' uses the donor. Use only mesh bindings in this scene.")
+            if child:
+                children.add(obj)
+            if skins:
+                bound[obj] = skins
 
-            # Pass 2: write bones into base edit_bones.
+        with ExitStack() as rollback:
+            rollback.callback(context.view_layer.update)
+            if p.merge_align_first:
+                if len(base_names.keys() & donor_names.keys()) < 2 or not _align(context, donor, base, bound, rollback):
+                    self.report({"WARNING"}, "Align skipped: use two shared bone names including a shared root.")
             donor_to_base = base.matrix_world.inverted() @ donor.matrix_world
-            for obj in context.view_layer.objects:
-                obj.select_set(False)
-            base.select_set(True)
-            context.view_layer.objects.active = base
-            with bpy.context.temp_override(window=win, area=area, region=region, active_object=base):
-                bpy.ops.object.mode_set(mode='EDIT')
-
-            base_edit  = base.data.edit_bones
-            base_lower = {eb.name.lower(): eb.name for eb in base_edit}
-            bone_map   = {}
-            for name, bd in bone_data.items():
-                base_name = base_lower.get(name.lower())
-                if base_name is not None:
-                    bone_map[name] = base_edit[base_name]
+            for obj in children:
+                _reparent(obj, base, donor_to_base, rollback)
+            for obj, skins in bound.items():
+                if not p.merge_bones and obj not in children:
                     continue
-                eb             = base_edit.new(name)
-                eb.head        = donor_to_base @ bd['head']
-                eb.tail        = donor_to_base @ bd['tail']
-                eb.roll        = bd['roll']
-                bone_map[name] = eb
-            for name, bd in bone_data.items():
-                if bd['parent'] and bd['parent'] in bone_map:
-                    eb = bone_map[name]
-                    if eb.parent is None:
-                        eb.parent      = bone_map[bd['parent']]
-                        eb.use_connect = bd['use_connect']
-
-            with bpy.context.temp_override(window=win, area=area, region=region, active_object=base):
-                bpy.ops.object.mode_set(mode='OBJECT')
-
-            # Reparent donor's child meshes to base, then remove donor.
-            for obj in list(bpy.data.objects):
-                if obj.parent == donor and obj.type == 'MESH':
-                    mat = obj.matrix_world.copy()
-                    obj.parent = base
-                    obj.matrix_world = mat
-                    for mod in obj.modifiers:
-                        if mod.type == 'ARMATURE' and mod.object == donor:
-                            mod.object = base
-
-            bpy.data.objects.remove(donor, do_unlink=True)
-            self.report({'INFO'}, "Armatures merged")
-        else:
-            for obj in list(bpy.data.objects):
-                if obj.parent == donor and obj.type == 'MESH':
-                    mat = obj.matrix_world.copy()
-                    obj.parent = base
-                    obj.matrix_world = mat
-                    for mod in obj.modifiers:
-                        if mod.type == 'ARMATURE' and mod.object == donor:
-                            mod.object = base
-            self.report({'INFO'}, "Child meshes reparented to base armature")
-
-        return {'FINISHED'}
+                _rename_weights(obj, names, rollback)
+                for mod in skins:
+                    rollback.callback(setattr, mod, "object", donor)
+                    mod.object = base
+            if p.merge_bones:
+                _add_bones(context, base, donor, names, rollback)
+                # Donor deletion is the only irreversible step. Do it last.
+                bpy.data.objects.remove(donor, do_unlink=True)
+            rollback.pop_all()
+        if p.merge_bones and active_donor:
+            context.view_layer.objects.active = base
+            base.select_set(True)
+        return "Armatures merged" if p.merge_bones else "Child meshes reparented to base armature"

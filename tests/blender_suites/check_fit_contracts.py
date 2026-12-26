@@ -1,0 +1,429 @@
+"""Exhaust finite Prepared fit inputs and Blender fit-operation traces."""
+
+from contextlib import contextmanager
+from itertools import permutations, product
+import json
+from types import SimpleNamespace
+
+import bmesh
+import bpy
+import numpy as np
+
+from _programmatic_geometry import make_icosphere
+from elastic_fit import fit_session
+from elastic_fit.deformation import PreparedFit
+
+
+OPERATIONS = ("fit", "preview_apply", "preview_cancel", "remove", "tick")
+TRACE_LENGTH = 4
+ALLOWED = {
+    "original": {"fit"},
+    "preview": {"preview_apply", "preview_cancel", "tick"},
+    "applied": {"fit", "remove"},
+}
+
+
+def check_deformation() -> int:
+    cases = 0
+    for order in permutations(range(4)):
+        fitted = (order[0], order[1])
+        preserved, frozen = order[2:]
+        originals = np.zeros((4, 3))
+        originals[list(order), 0] = [0, 4, 1, 8]
+        before = originals.copy()
+        prepared = PreparedFit(
+            originals,
+            np.array([[0.0, 0.0, 2.0], [0.0, 0.0, 4.0]]),
+            fitted,
+            np.array([[*fitted], [fitted[1], frozen]]),
+            np.array([[0.0, 0.0, 1.0], [0.0, 0.0, 1.0]]),
+            preserved_indices=[preserved],
+            original_offset=0.25,
+            offset_group_weights={"Offset": {row: 1.0 for row in (fitted[0], preserved, frozen)}},
+        )
+        check = product((0.0, 0.5, 1.0), (False, True), (0, 1), (100, 200), (1, 2), (False, True))
+        for amount, proximity, smooth, influence, neighbors, initial in check:
+            case = (order, amount, proximity, smooth, influence, neighbors, initial)
+            settings = SimpleNamespace(
+                offset=0.25,
+                fit_amount=amount,
+                fit_mode="FULL",
+                offset_groups=[SimpleNamespace(group_name="Offset", influence=influence)],
+                disp_smooth_passes=smooth,
+                disp_smooth_min=0.5,
+                disp_smooth_max=0.5,
+                disp_smooth_threshold=1.0,
+                follow_strength=1.0,
+                follow_neighbors=neighbors,
+            )
+            weights = np.array([1.0, 0.25]) if proximity else None
+            got = prepared.evaluate(settings, proximity_weights=weights, initial_fit=initial)
+            # One half-blend across the only fitted edge produces the mean of 2 and 4.
+            left, right = (3.0, 3.0) if smooth else (2.0, 4.0)
+            left *= amount
+            right *= amount * (0.25 if proximity else 1.0)
+            # The preserved vertex is 1 unit from the left and 3 from the right.
+            follow = left if neighbors == 1 else (3 * left + right) / 4
+            expected = before.copy()
+            expected[list(order), 2] = [left + (0.25 if influence == 200 else 0.0), right, follow, 0]
+            assert np.array_equal(got, expected), f"Prepared fit result {case}: got {got.tolist()}, expected {expected.tolist()}"
+            assert np.array_equal(originals, before) and not np.shares_memory(got, originals), f"Prepared fit overwrote inputs {case}"
+            cases += 1
+    return cases
+
+
+def read_mesh(clothing):
+    mesh = clothing.data
+    coords = np.empty(len(mesh.vertices) * 3, dtype=np.float32)
+    uvs = np.empty(len(mesh.loops) * 2, dtype=np.float32)
+    mesh.vertices.foreach_get("co", coords)
+    mesh.uv_layers["Contract UV"].data.foreach_get("uv", uvs)
+    assert len(coords) and len(uvs), "The fixture must contain vertices and UVs"
+    return coords.tobytes(), uvs.tobytes()
+
+
+def add_loose_points(edit):
+    for y in (0, 1, 2):
+        edit.verts.new((0, y, 2))
+
+
+@contextmanager
+def garment(body, *, loose_points=False):
+    clothing = make_icosphere("ECF_ContractGarment", radius=1.25, subdivisions=1)
+    mesh = clothing.data
+    try:
+        if loose_points:
+            edit_mesh(mesh, add_loose_points)
+        layer = mesh.uv_layers.new(name="Contract UV")
+        layer.data.foreach_set("uv", np.linspace(0, 1, len(mesh.loops) * 2, dtype=np.float32))
+        settings = bpy.context.scene.efit_props
+        settings.body_obj = body
+        settings.clothing_obj = clothing
+        settings.offset = 0.02
+        settings.proxy_triangles = 10000
+        settings.smooth_iterations = 0
+        settings.post_laplacian = False
+        settings.preserve_uvs = True
+        settings.use_proximity_falloff = False
+        settings.fit_amount = 0.5
+        yield clothing, settings
+    finally:
+        fit_session.retire()
+        bpy.data.objects.remove(clothing, do_unlink=True)
+        bpy.data.meshes.remove(mesh)
+
+
+def check_trace(body, trace):
+    with garment(body) as (clothing, settings):
+        state = "original"
+        active_settings = read_mesh(clothing)
+        original_uvs = active_settings[1]
+        operators = {name: getattr(bpy.ops.efit, name) for name in OPERATIONS if name != "tick"}
+        for step, name in enumerate((*trace, "end")):
+            prefix = trace[:step]
+            assert all(op.poll() == (key in ALLOWED[state]) for key, op in operators.items()), f"Fit polls after {prefix}: expected {state}"
+            if name not in ALLOWED[state]:
+                # Blender does not execute an operator when its poll fails.
+                continue
+            before = read_mesh(clothing)
+            if name == "tick":
+                settings.fit_amount = 0.75 if settings.fit_amount == 0.5 else 0.5
+                after = read_mesh(clothing)
+                assert before[0] != after[0], f"Preview tick had no effect after {prefix}"
+            else:
+                result = operators[name]()
+                assert result == {"FINISHED"}, f"{name} after {prefix}: {result}"
+                after = read_mesh(clothing)
+                if name == "fit":
+                    assert after[0] != before[0], f"Fit had no effect after {prefix}"
+                    active_settings = before
+                    state = "preview"
+                elif name == "preview_apply":
+                    assert after == before, f"Apply altered the unsmoothed Preview after {prefix}"
+                    state = "applied"
+                else:
+                    assert after == active_settings, f"{name} did not restore exact pre-Fit coordinates and UVs after {prefix}"
+                    state = "original"
+            assert after[1] == original_uvs, f"{name} changed UVs after {prefix}"
+
+
+def check_refit_remove(body):
+    # FitLifecycle.SavedFitBound and OriginalsRestored: the second Publish
+    # replaces the restoration point. This five-command path exceeds TRACE_LENGTH.
+    # UV buffers are a Blender-only observation, not modeled coordinate tokens.
+    states = []
+
+    def execute(operation):
+        assert operation() == {"FINISHED"}
+        states.append("preview" if bpy.ops.efit.preview_apply.poll() else "applied" if bpy.ops.efit.remove.poll() else "original")
+
+    with garment(body) as (clothing, _):
+        original = read_mesh(clothing)
+        execute(bpy.ops.efit.fit)
+        execute(bpy.ops.efit.preview_apply)
+        applied = read_mesh(clothing)
+        assert applied[0] != original[0] and applied[1] == original[1]
+
+        # A distinct UV map at the second Fit exposes reuse of the first snapshot.
+        mesh = clothing.data
+        mesh.uv_layers["Contract UV"].data.foreach_set("uv", np.linspace(1, 0, len(mesh.loops) * 2, dtype=np.float32))
+        before_refit = read_mesh(clothing)
+        assert before_refit[0] == applied[0] and before_refit[1] != original[1]
+        execute(bpy.ops.efit.fit)
+        preview = read_mesh(clothing)
+        assert preview[0] not in (original[0], applied[0]) and preview[1] == before_refit[1]
+
+        # Make Preserve UVs observable: Apply must recover the second Fit's UVs,
+        # not keep this edit or restore the first Fit's map.
+        mesh.uv_layers["Contract UV"].data.foreach_set("uv", np.zeros(len(mesh.loops) * 2, dtype=np.float32))
+        assert read_mesh(clothing)[1] not in (original[1], before_refit[1])
+        execute(bpy.ops.efit.preview_apply)
+        assert read_mesh(clothing) == preview, "Re-fit Apply must keep Preview coordinates and recover the second Fit's UVs"
+        execute(bpy.ops.efit.remove)
+        print("@@ECF_TRACE@@ " + json.dumps({"states": states}))
+        assert read_mesh(clothing) == before_refit, "Remove Fit must return to the exact shape and UVs immediately before re-fitting"
+        assert not bpy.ops.efit.remove.poll() and not bpy.ops.efit.preview_cancel.poll() and bpy.ops.efit.fit.poll()
+
+
+def check_recovery(body):
+    with garment(body) as (clothing, settings):
+        assert bpy.ops.efit.fit() == {"FINISHED"}
+        _, session = fit_session.current(bpy.context)
+        session.reject_control(None, "fit_amount")
+        session.reject_control(None, "offset")
+        settings.fit_amount = 0.75
+        session.accept_controls(None, ("fit_amount",))
+        last_good = read_mesh(clothing)
+        assert bpy.ops.efit.preview_apply() == {"CANCELLED"}
+        assert read_mesh(clothing) == last_good and fit_session.has_live_preview()
+        settings.offset = 0.01
+        session.accept_controls(None, ("offset",))
+        assert bpy.ops.efit.preview_apply() == {"FINISHED"}
+        assert read_mesh(clothing) != last_good
+
+
+def check_preview_owner(body):
+    with garment(body) as (clothing, settings):
+        mesh = clothing.data
+        original = read_mesh(clothing)
+        assert bpy.ops.efit.fit() == {"FINISHED"}
+        other = bpy.data.scenes.new("Other settings")
+        try:
+            # A property in another scene must not even refresh this Preview.
+            mesh.vertices[0].co.x += 1
+            edited = read_mesh(clothing)
+            other.efit_props.fit_amount = 0.25
+            assert read_mesh(clothing) == edited
+        finally:
+            bpy.data.scenes.remove(other)
+
+        linked = clothing.copy()
+        bpy.context.collection.objects.link(linked)
+        replacement = mesh.copy()
+        try:
+            clothing.data = replacement
+            assert not bpy.ops.efit.fit.poll() and not bpy.ops.efit.clear_blockers.poll()
+            assert not bpy.ops.efit.preview_apply.poll() and not bpy.ops.efit.preview_cancel.poll()
+            assert not fit_session.remove(linked), "Remove Fit wrote to the detached Preview mesh"
+            settings.fit_amount = 0.75
+            assert read_mesh(clothing) == read_mesh(linked) == edited
+        finally:
+            clothing.data = mesh
+            bpy.data.meshes.remove(replacement)
+            bpy.data.objects.remove(linked, do_unlink=True)
+
+        assert bpy.ops.efit.preview_apply() == {"CANCELLED"}, "An edit made while detached was not evaluated"
+        settings.fit_amount = 0.25
+        mesh.name = "Renamed during Preview"
+        assert bpy.ops.efit.preview_apply() == {"FINISHED"}
+        assert bpy.ops.efit.remove() == {"FINISHED"}
+        assert read_mesh(clothing) == original
+
+
+def check_preview_blockers(body):
+    with garment(body) as (clothing, settings):
+        original = read_mesh(clothing)
+        assert bpy.ops.efit.fit() == {"FINISHED"}
+        linked = clothing.copy()
+        bpy.context.collection.objects.link(linked)
+        try:
+            settings.smooth_iterations = 3
+            assert not clothing.modifiers
+        finally:
+            bpy.data.objects.remove(linked, do_unlink=True)
+        settings.fit_amount = 0.75
+        assert any(m.type == "CORRECTIVE_SMOOTH" and m.iterations == 3 for m in clothing.modifiers)
+        clothing.shape_key_add(name="Basis")
+        before = read_mesh(clothing)
+        assert bpy.ops.efit.preview_cancel() == {"CANCELLED"}
+        assert read_mesh(clothing) == before and clothing.data.shape_keys and clothing.modifiers
+        clothing.shape_key_clear()
+        clothing.data.name = "Renamed before Cancel"
+        assert bpy.ops.efit.preview_cancel() == {"FINISHED"}
+        assert read_mesh(clothing) == original and not any(a.name.startswith(".efit_rows_") for a in clothing.data.attributes)
+
+
+def check_smoothing_order(body):
+    with garment(body) as (clothing, settings):
+        clothing.data.vertices[0].co *= 1.35
+        settings.post_laplacian = True
+        assert bpy.ops.efit.fit() == {"FINISHED"}
+        # Adding corrective smoothing second reverses the original setup order.
+        settings.smooth_iterations = 3
+        corrective = next(m for m in clothing.modifiers if m.type == "CORRECTIVE_SMOOTH")
+        corrective.use_only_smooth = True
+
+        def preview():
+            evaluated = clothing.evaluated_get(bpy.context.evaluated_depsgraph_get())
+            return [v.co[:] for v in evaluated.data.vertices]
+
+        expected = preview()
+        for key, value in (("smooth_factor", 0.2), ("smooth_iterations", 1), ("laplacian_iterations", 3), ("laplacian_factor", 0.1)):
+            previous = getattr(settings, key)
+            setattr(settings, key, value)
+            assert not np.allclose(preview(), expected, atol=1e-6), f"{key} had no effect on the evaluated shape"
+            setattr(settings, key, previous)
+            assert preview() == expected, f"{key} accumulated deformation"
+        assert bpy.ops.efit.preview_apply() == {"FINISHED"}
+        assert [v.co[:] for v in clothing.data.vertices] == expected, "Apply baked a different smoothing order from Preview"
+
+
+def check_empty_group(body):
+    with garment(body) as (clothing, settings):
+        original = read_mesh(clothing)
+        assert bpy.ops.efit.fit() == {"FINISHED"}
+        assert bpy.ops.efit.preview_apply() == {"FINISHED"}
+        applied = read_mesh(clothing)
+        empty = clothing.vertex_groups.new(name="Empty")
+        settings.exclusive_groups.add().group_name = empty.name
+        settings.use_exclusive_mode = True
+        try:
+            try:
+                result = bpy.ops.efit.fit()
+            except RuntimeError as exc:
+                assert "Groups to Fit" in str(exc), exc
+            else:
+                assert result == {"CANCELLED"}
+            assert read_mesh(clothing) == applied
+            assert bpy.ops.efit.remove() == {"FINISHED"} and read_mesh(clothing) == original
+        finally:
+            settings.use_exclusive_mode = False
+            settings.exclusive_groups.clear()
+
+
+def check_invalid_saved_fit(body):
+    with garment(body) as (clothing, _):
+        original = read_mesh(clothing)
+        assert bpy.ops.efit.fit() == {"FINISHED"}
+        assert bpy.ops.efit.preview_apply() == {"FINISHED"}
+        applied = read_mesh(clothing)
+        clothing.shape_key_add(name="Basis")
+        for reason in ("shape keys", "valid coordinates"):
+            try:
+                fit_session.remove(clothing)
+            except ValueError as exc:
+                assert reason in str(exc), exc
+            else:
+                raise AssertionError(f"Remove Fit ignored a problem with {reason}")
+            assert read_mesh(clothing) == applied and bpy.ops.efit.remove.poll()
+            if reason == "shape keys":
+                clothing.shape_key_clear()
+                first = clothing["_efit_originals"][0]
+                clothing["_efit_originals"][0] = float("nan")
+        clothing["_efit_originals"][0] = first
+        assert bpy.ops.efit.remove() == {"FINISHED"} and read_mesh(clothing) == original
+
+
+def check_lifecycle() -> int:
+    body = make_icosphere("ECF_ContractBody", subdivisions=1)
+    try:
+        cases = 0
+        check_refit_remove(body)
+        check_recovery(body)
+        check_preview_owner(body)
+        check_preview_blockers(body)
+        check_smoothing_order(body)
+        check_empty_group(body)
+        check_invalid_saved_fit(body)
+        for trace in product(OPERATIONS, repeat=TRACE_LENGTH):
+            check_trace(body, trace)
+            cases += 1
+        return cases
+    finally:
+        mesh = body.data
+        bpy.data.objects.remove(body, do_unlink=True)
+        bpy.data.meshes.remove(mesh)
+
+
+def edit_mesh(mesh, operation):
+    edit = bmesh.new()
+    try:
+        edit.from_mesh(mesh)
+        operation(edit)
+        edit.to_mesh(mesh)
+        mesh.update()
+    finally:
+        edit.free()
+
+
+def permute_loose_rows(clothing, order):
+    def sort(edit):
+        size = len(edit.verts) - 3
+        rank = {old: new for new, old in enumerate(order, size)}
+        edit.verts.index_update()
+        edit.verts.sort(key=lambda vertex: vertex.index if vertex.index < size else rank[vertex.index - size])
+        edit.verts.index_update()
+
+    before, _ = read_mesh(clothing)
+    edit_mesh(clothing.data, sort)
+    after, _ = read_mesh(clothing)
+    rows = np.frombuffer(before, dtype=np.float32).reshape(-1, 3)
+    expected = np.concatenate((rows[:-3], rows[-3:][list(order)]))
+    assert np.array_equal(np.frombuffer(after, dtype=np.float32).reshape(-1, 3), expected), f"Fixture did not apply row permutation {order}"
+
+
+def check_row_case(body, name, order):
+    with garment(body, loose_points=True) as (clothing, _):
+        original = read_mesh(clothing)
+        assert bpy.ops.efit.fit() == {"FINISHED"}
+        if name == "remove":
+            assert bpy.ops.efit.preview_apply() == {"FINISHED"}
+        permute_loose_rows(clothing, order)
+        before = read_mesh(clothing)
+        operation = getattr(bpy.ops.efit, name)
+        assert operation.poll(), f"Fixture could not offer {name} with rows {order}"
+        if order == (0, 1, 2):
+            assert operation() == {"FINISHED"}
+            want = before if name == "preview_apply" else original
+            assert read_mesh(clothing) == want, f"{name} changed the wrong mesh rows"
+            return
+        try:
+            result = operation()
+        except RuntimeError as exc:
+            if name != "remove" or "vertex order no longer matches" not in str(exc):
+                raise
+            result = {"CANCELLED"}
+        assert result == {"CANCELLED"}, f"{name} accepted changed vertex order {order}"
+        assert read_mesh(clothing) == before, f"{name} changed coordinates or UVs after refusing rows {order}"
+        assert operation.poll(), f"{name} retired fit state after refusing rows {order}"
+
+
+def check_saved_rows() -> int:
+    body = make_icosphere("ECF_ContractBody", subdivisions=1)
+    try:
+        cases = 0
+        for name, order in product(("preview_apply", "preview_cancel", "remove"), permutations(range(3))):
+            check_row_case(body, name, order)
+            cases += 1
+        return cases
+    finally:
+        mesh = body.data
+        bpy.data.objects.remove(body, do_unlink=True)
+        bpy.data.meshes.remove(mesh)
+
+
+if __name__ == "__main__":
+    if not __debug__:
+        raise RuntimeError("Run without Python optimization.")
+    results = {"prepared_fit": check_deformation(), "fit_lifecycle": check_lifecycle(), "saved_rows": check_saved_rows()}
+    print("@@ECF_CONTRACTS@@ " + json.dumps(results, sort_keys=True))

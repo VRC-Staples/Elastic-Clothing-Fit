@@ -1,12 +1,61 @@
-# tests/test_deploy_tool.py
+import json
 import pathlib
+import subprocess
 import sys
 import textwrap
+import zipfile
 
 import pytest
 
 sys.path.insert(0, str(pathlib.Path(__file__).parent.parent / "tools"))
 import deploy
+from tools import build_native
+
+
+def test_blender_selection_never_substitutes_a_different_install(monkeypatch, tmp_path):
+    requested = tmp_path / "requested.exe"
+    configured = tmp_path / "configured.exe"
+    requested.touch()
+    configured.touch()
+    monkeypatch.setattr(deploy.shutil, "which", lambda _: "other-blender")
+    monkeypatch.setenv("BLENDER_PATH", str(configured))
+    assert deploy._find_blender(requested) == str(requested.resolve())
+    assert deploy._find_blender() == str(configured.resolve())
+    requested.unlink()
+    assert deploy._find_blender(requested) is None
+    configured.unlink()
+    assert deploy._find_blender() is None
+
+
+@pytest.mark.parametrize("choice", ["0", "-1"])
+def test_out_of_range_choice_does_not_select_an_archive(monkeypatch, tmp_path, choice):
+    for name in ("1.0.0", "1.0.1"):
+        (tmp_path / f"ElasticClothingFit-v{name}.zip").touch()
+    monkeypatch.setattr(deploy, "_ROOT", tmp_path)
+    monkeypatch.setattr("builtins.input", lambda _: choice)
+    monkeypatch.setattr(sys, "argv", ["deploy.py", "select", "--skip-test"])
+    with pytest.raises(SystemExit) as result:
+        deploy.main()
+    assert result.value.code == 1
+
+
+def test_failed_packaging_keeps_last_complete_archive(monkeypatch, tmp_path):
+    previous = tmp_path / "ElasticClothingFit-v9.0.0.zip"
+    previous.write_bytes(b"complete release")
+    addon = tmp_path / "elastic_fit"
+    addon.mkdir()
+    (addon / "__init__.py").touch()
+
+    def full_disk(*args, **kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(zipfile.ZipFile, "write", full_disk)
+    monkeypatch.setattr(deploy, "_ROOT", tmp_path)
+    monkeypatch.setattr(deploy, "_ADDON_DIR", addon)
+    with pytest.raises(OSError, match="disk full"):
+        deploy._build_zip("9.0.0")
+    assert previous.read_bytes() == b"complete release"
+    assert set(tmp_path.iterdir()) == {addon, previous}
 
 
 class TestParseZipVersion:
@@ -23,37 +72,16 @@ class TestParseZipVersion:
         assert deploy._parse_zip_version(r"C:\builds\ElasticClothingFit-v2.1.0.zip") == (2, 1, 0)
 
 
-class TestParseResults:
-    def test_pass_and_fail(self):
-        stdout = "  [PASS] addon installed\n  [FAIL] scene property missing\n  [PASS] cleanup ok"
-        r = deploy._parse_results(stdout)
-        assert len(r["passed"]) == 2
-        assert len(r["failed"]) == 1
-
-    def test_empty_output(self):
-        r = deploy._parse_results("")
-        assert r == {"passed": [], "failed": []}
-
-    def test_only_passes(self):
-        r = deploy._parse_results("[PASS] step 1\n[PASS] step 2")
-        assert len(r["passed"]) == 2
-        assert len(r["failed"]) == 0
-
-    def test_fail_line_content_preserved(self):
-        r = deploy._parse_results("  [FAIL] efit_props not found")
-        assert "efit_props not found" in r["failed"][0]
-
-
 class TestReadVersion:
     def test_reads_version(self, tmp_path):
         init_py = tmp_path / "__init__.py"
         init_py.write_text(
-            textwrap.dedent('''
+            textwrap.dedent("""
                 bl_info = {
                     "name": "Test Addon",
                     "version": (1, 2, 3),
                 }
-            '''),
+            """),
             encoding="utf-8",
         )
         assert deploy._read_version(init_py) == "1.2.3"
@@ -66,7 +94,7 @@ class TestReadVersion:
 
     def test_version_with_spaces(self, tmp_path):
         init_py = tmp_path / "__init__.py"
-        init_py.write_text('"version"  :  ( 2 , 0 , 1 ),', encoding="utf-8")
+        init_py.write_text('bl_info = {"version"  :  ( 2 , 0 , 1 ),}', encoding="utf-8")
         assert deploy._read_version(init_py) == "2.0.1"
 
 
@@ -74,11 +102,11 @@ class TestReadBlenderMin:
     def test_reads_blender_min(self, tmp_path):
         init_py = tmp_path / "__init__.py"
         init_py.write_text(
-            textwrap.dedent('''
+            textwrap.dedent("""
                 bl_info = {
                     "blender": (3, 6, 23),
                 }
-            '''),
+            """),
             encoding="utf-8",
         )
         assert deploy._read_blender_min(init_py) == "3.6.23"
@@ -104,10 +132,6 @@ class TestValidateReleaseTag:
             encoding="utf-8",
         )
         return init_py
-
-    def test_expected_tag_from_version(self, tmp_path):
-        init_py = self._init_with_version(tmp_path, "(1, 0, 6)")
-        assert deploy._expected_release_tag(init_py) == "v1.0.6"
 
     def test_accepts_matching_semver_tag(self, tmp_path):
         init_py = self._init_with_version(tmp_path, "(1, 2, 3)")
@@ -136,3 +160,238 @@ class TestValidateReleaseTag:
         assert ok is False
         assert expected == "v1.2.3"
         assert "malformed" in message
+
+
+def test_nightly_filename_and_marker_share_one_clock_read(monkeypatch, tmp_path):
+    addon = tmp_path / "elastic_fit"
+    addon.mkdir()
+    (addon / "_nightly.txt").write_text("202601010000 stale", encoding="utf-8")
+    moments = iter((deploy.datetime.datetime(2026, 11, 30, 23, 59), deploy.datetime.datetime(2026, 12, 1)))
+
+    class Clock:
+        @staticmethod
+        def now():
+            return next(moments)
+
+    monkeypatch.setattr(deploy, "datetime", type("FakeDatetime", (), {"datetime": Clock}))
+    monkeypatch.setattr(deploy, "_ROOT", tmp_path)
+    monkeypatch.setattr(deploy, "_ADDON_DIR", addon)
+    monkeypatch.setattr(deploy.subprocess, "run", lambda *args, **kwargs: subprocess.CompletedProcess(args, 0, "abc1234\n"))
+    archive_path = deploy._build_zip("9.0.0", nightly=True)
+
+    assert archive_path.name == "ElasticClothingFit-v9.0.0-nightly-202611302359.zip"
+    marker = "elastic_fit/_nightly.txt"
+    with zipfile.ZipFile(archive_path) as archive:
+        assert archive.namelist().count(marker) == 1
+        assert archive.read(marker) == b"202611302359 abc1234"
+    with zipfile.ZipFile(deploy._build_zip("9.0.0")) as archive:
+        assert marker not in archive.namelist()
+
+
+def test_native_build_uses_cargos_current_artifact_not_a_stale_release_directory(monkeypatch, tmp_path):
+    target = "windows-x64"
+    name = "ecf_tree.dll"
+    stale = tmp_path / "release" / name
+    fresh = tmp_path / "x86_64-pc-windows-msvc" / "release" / name
+    for library in (stale, fresh):
+        library.parent.mkdir(parents=True)
+        library.write_bytes(b"old binary" if library == stale else b"current binary")
+
+    def cargo(command, **kwargs):
+        if "metadata" in command:
+            result = {"target_directory": str(tmp_path), "resolve": {"root": "tree"}, "packages": []}
+        else:
+            result = {"reason": "compiler-artifact", "package_id": "tree", "filenames": [str(fresh)]}
+        return json.dumps(result).encode()
+
+    monkeypatch.setattr(build_native.native, "host_target", lambda: target)
+    monkeypatch.setattr(build_native.subprocess, "check_output", cargo)
+    output = build_native.build(tmp_path / "distribution")
+    assert output.read_bytes() == b"current binary"
+    binary, _ = build_native.native.verified_binary(output.parent, target)
+    assert binary == b"current binary"
+
+
+@pytest.mark.parametrize("damage", ["missing", "changed", "wrong-platform", "no-license"])
+def test_incomplete_release_cannot_replace_archive(monkeypatch, tmp_path, native_artifacts, damage):
+    monkeypatch.setattr(deploy, "_ROOT", tmp_path)
+    monkeypatch.setattr(deploy, "_ADDON_DIR", tmp_path / "elastic_fit")
+    archive = tmp_path / f"ElasticClothingFit-v{deploy._read_version()}.zip"
+    archive.write_bytes(b"previous release")
+    directory = native_artifacts / "linux-x64"
+    library = directory / "libecf_tree.so"
+    if damage == "missing":
+        library.unlink()
+    elif damage == "changed":
+        library.write_bytes(b"wrong data")
+    elif damage == "wrong-platform":
+        manifest = directory / "manifest.json"
+        info = json.loads(manifest.read_bytes())
+        info["target"] = "windows-x64"
+        manifest.write_text(json.dumps(info), encoding="utf-8")
+    else:
+        (directory / "licenses.txt").unlink()
+    monkeypatch.setattr(sys, "argv", ["deploy.py", "build", "--skip-test", "--native-dir", str(native_artifacts)])
+    with pytest.raises(SystemExit) as result:
+        deploy.main()
+    assert result.value.code != 0
+    assert archive.read_bytes() == b"previous release"
+
+
+def test_universal_zip_contains_only_verified_native_members(monkeypatch, tmp_path, native_artifacts):
+    addon = tmp_path / "elastic_fit"
+    (addon / "native").mkdir(parents=True)
+    (addon / "native" / "stale.dll").touch()
+    (native_artifacts / "linux-x64" / "private.npz").touch()
+    monkeypatch.setattr(deploy, "_ROOT", tmp_path)
+    monkeypatch.setattr(deploy, "_ADDON_DIR", addon)
+    monkeypatch.setattr(sys, "argv", ["deploy.py", "build", "--skip-test", "--native-dir", str(native_artifacts)])
+    with pytest.raises(SystemExit) as result:
+        deploy.main()
+    assert result.value.code == 0
+    with zipfile.ZipFile(next(tmp_path.glob("*.zip"))) as archive:
+        expected = {
+            f"elastic_fit/native/{entry.relative_to(native_artifacts).as_posix()}": entry
+            for entry in native_artifacts.glob("*/*")
+            if entry.suffix != ".npz"
+        }
+        assert sorted(archive.namelist()) == sorted(expected)
+        for name, entry in expected.items():
+            if entry.suffix == ".json":
+                assert json.loads(archive.read(name)) == json.loads(entry.read_bytes())
+            else:
+                assert archive.read(name) == entry.read_bytes()
+
+
+def test_archive_metadata_requires_a_blender_minimum_in_bl_info(tmp_path):
+    archive_path = tmp_path / "release.zip"
+    with zipfile.ZipFile(archive_path, "w") as archive:
+        archive.writestr("elastic_fit/__init__.py", 'bl_info = {"version": (9, 0, 0)}\n# "blender": (4, 2, 0)\n')
+
+    with pytest.raises(ValueError, match=r"bl_info\['blender'\]"):
+        deploy._archive_release_metadata(archive_path)
+
+
+@pytest.mark.parametrize(
+    "phases",
+    [
+        [(1, "[PASS] before abnormal exit"), (0, "[PASS] next phase")],
+        [(0, "[PASS] first phase"), (2, "[PASS] before abnormal exit")],
+        [(0, ""), (0, "[PASS] next phase")],
+        [(0, "[PASS] early"), (0, "[PASS] next phase")],
+        [(0, "[PASS] first phase\n[SKIP] optional\n[SKIP]"), (0, "[PASS] next phase")],
+    ],
+    ids=["first-phase-nonzero", "second-phase-nonzero", "empty-phase", "early-success", "blank-skip"],
+)
+def test_deployment_rejects_incomplete_phases(monkeypatch, phases):
+    results = iter(phases)
+
+    def run_phase(_blender, script, *_args):
+        code, output = next(results)
+        if output != "[PASS] early":
+            output += f"\n@@ECF_COMPLETE@@ {script.name}"
+        return code, output
+
+    monkeypatch.setattr(deploy, "_run_phase", run_phase)
+    assert deploy._run_tests("test-blender", pathlib.Path("test.zip")) == 1
+
+
+def test_deployment_accepts_two_completed_phases(monkeypatch):
+    monkeypatch.setattr(deploy, "_run_phase", lambda _, script, *_args: (0, f"[PASS] completed check\n[SKIP] optional\n@@ECF_COMPLETE@@ {script.name}"))
+    assert deploy._run_tests("test-blender", pathlib.Path("test.zip")) == 0
+
+
+def test_deployment_reports_failed_checks_even_with_successful_exit(monkeypatch, capsys):
+    phases = iter(
+        [
+            (0, "  [PASS] addon installed\n  [FAIL] efit_props not found\n  [PASS] cleanup ok"),
+            (0, "[PASS] next phase"),
+        ]
+    )
+    def run_phase(_blender, script, *_args):
+        code, output = next(phases)
+        return code, output + f"\n@@ECF_COMPLETE@@ {script.name}"
+
+    monkeypatch.setattr(deploy, "_run_phase", run_phase)
+    assert deploy._run_tests("test-blender", pathlib.Path("test.zip")) == 1
+    output = capsys.readouterr().out
+    assert "  [PHASE_1] [FAIL] efit_props not found\n" in output
+    assert "[ERROR] PHASE_1 did not pass: returncode=0, passed=2, failed=1\n" in output
+
+
+@pytest.mark.parametrize("functional", [False, True])
+def test_test_installations_share_a_disposable_profile_and_never_clean_the_live_profile(monkeypatch, tmp_path, functional):
+    cache = tmp_path / "AppData" / "Roaming" / "Blender Foundation" / "Blender" / "5.2" / "scripts" / "addons" / "elastic_fit" / "__pycache__"
+    cache.mkdir(parents=True)
+    monkeypatch.setattr(pathlib.Path, "home", lambda: tmp_path)
+    monkeypatch.setenv("BLENDER_USER_SCRIPTS", str(tmp_path))
+    monkeypatch.setenv("BLENDER_SYSTEM_SCRIPTS", str(tmp_path))
+    monkeypatch.setattr(deploy, "offline_flags", lambda _: ("--offline-mode",))
+    profiles = []
+
+    def execute(command, *, env, **kwargs):
+        assert "--offline-mode" in command and "--disable-autoexec" in command
+        assert "BLENDER_SYSTEM_SCRIPTS" not in env
+        config = pathlib.Path(env["BLENDER_USER_CONFIG"])
+        scripts = pathlib.Path(env["BLENDER_USER_SCRIPTS"])
+        assert scripts != tmp_path and config != scripts and config.is_dir() and scripts.is_dir()
+        marker = scripts / "first-phase"
+        if profiles:
+            assert marker.read_bytes() == b"first phase"
+        else:
+            marker.write_bytes(b"first phase")
+        profiles.append((config, scripts))
+        script = pathlib.Path(command[command.index("--python") + 1]).name
+        return subprocess.CompletedProcess(command, 0, f"[PASS] tested\n@@ECF_COMPLETE@@ {script}", "")
+
+    monkeypatch.setattr(deploy.subprocess, "run", execute)
+    if functional:
+        with deploy.isolated_profile() as env:
+            assert deploy._run_install("test-blender", pathlib.Path("test.zip"), env=env) == 0
+    else:
+        assert deploy._run_tests("test-blender", pathlib.Path("test.zip")) == 0
+    assert len(profiles) == 2 and profiles[0] == profiles[1]
+    assert all(not path.exists() for path in profiles[0])
+    assert cache.is_dir()
+
+
+def test_install_reports_uninstall_check_failure_and_still_clears_cache(monkeypatch, capsys, tmp_path):
+    cache = tmp_path / "AppData" / "Roaming" / "Blender Foundation" / "Blender" / "5.2" / "scripts" / "addons" / "elastic_fit" / "__pycache__"
+    cache.mkdir(parents=True)
+    monkeypatch.setattr(pathlib.Path, "home", lambda: tmp_path)
+
+    def execute(command, **_kwargs):
+        script = pathlib.Path(command[command.index("--python") + 1]).name
+        stdout = {
+            "test_deployment_uninstall.py": "[PASS] checked preferences\n[FAIL] could not disable old addon",
+            "test_deployment_install.py": "[PASS] installed new addon",
+        }[script]
+        return subprocess.CompletedProcess(command, 0, stdout + f"\n@@ECF_COMPLETE@@ {script}", "")
+
+    monkeypatch.setattr(deploy.subprocess, "run", execute)
+    assert deploy._run_install("test-blender", pathlib.Path("test.zip")) == 1
+    output = capsys.readouterr().out
+    assert "  [UNINSTALL] [FAIL] could not disable old addon\n" in output
+    assert "[PASS] installed new addon\n" in output
+    assert not cache.exists()
+
+
+@pytest.mark.parametrize(
+    "problem",
+    [
+        subprocess.TimeoutExpired("test-blender", 180, output=b"[PASS] partial before timeout\n"),
+        OSError("executable could not start"),
+    ],
+    ids=["timeout", "could-not-start"],
+)
+def test_deployment_transport_failure_returns_failure_without_losing_partial_output(monkeypatch, capsys, problem):
+    def execute(*_args, **_kwargs):
+        raise problem
+
+    monkeypatch.setattr(deploy.subprocess, "run", execute)
+    monkeypatch.setattr(deploy, "offline_flags", lambda _: ())
+    assert deploy._run_tests("test-blender", pathlib.Path("test.zip")) == 1
+    output = capsys.readouterr().out
+    assert "[ERROR]" in output
+    if isinstance(problem, subprocess.TimeoutExpired):
+        assert "[PASS] partial before timeout" in output
