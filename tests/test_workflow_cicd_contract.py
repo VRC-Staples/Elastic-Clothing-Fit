@@ -1,5 +1,10 @@
+import os
 import pathlib
-import re
+import shutil
+import subprocess
+
+import pytest
+import yaml
 
 
 _WORKFLOWS_DIR = pathlib.Path(__file__).parent.parent / ".github" / "workflows"
@@ -16,35 +21,45 @@ def _text(path: pathlib.Path) -> str:
 # Nightly workflow contract
 # ---------------------------------------------------------------------------
 
-def test_has_dedicated_publish_nightly_job_after_matrix():
-    text = _text(_NIGHTLY)
-    assert re.search(r"(?m)^\s{2}publish-nightly:\s*$", text)
-    assert "needs: [nightly]" in text
+@pytest.fixture(scope="module")
+def nightly():
+    return yaml.safe_load(_text(_NIGHTLY))
 
 
-def test_publish_is_not_in_nightly_matrix_primary_leg_anymore():
-    text = _text(_NIGHTLY)
-    assert "if: success() && matrix.primary" not in text
-    assert "Publish rolling nightly release" in text
+def test_main_schedules_nightly_without_release_permissions(nightly):
+    triggers = nightly.get("on", nightly.get(True))
+    assert triggers["schedule"] and "workflow_dispatch" in triggers
+    assert "push" not in triggers
+    assert nightly["permissions"] == {}
+    job, = nightly["jobs"].values()
+    assert job["if"] == "github.ref == 'refs/heads/main'"
+    assert job["permissions"] == {"actions": "write"}
 
 
-def test_nightly_artifact_handoff_is_explicit_and_fail_closed():
-    text = _text(_NIGHTLY)
-    assert "Upload nightly zip artifact" in text
-    assert "actions/upload-artifact@v4" in text
-    assert "name: nightly-zip" in text
-    assert "if-no-files-found: error" in text
+@pytest.mark.parametrize("exit_code", [0, 9], ids=["accepted", "rejected"])
+def test_main_dispatches_once_to_dev_and_propagates_failure(nightly, tmp_path, exit_code):
+    job, = nightly["jobs"].values()
+    step, = job["steps"]
+    assert step["env"]["GH_TOKEN"] == "${{ github.token }}"
+    assert not step.get("continue-on-error") and not job.get("continue-on-error")
+    git = shutil.which("git")
+    bash = str(pathlib.Path(git).parents[1] / "bin/bash.exe") if os.name == "nt" and git else shutil.which("bash")
+    if not bash or not pathlib.Path(bash).is_file():
+        pytest.skip("Bash is required to exercise the workflow command")
 
-    assert "Download nightly zip artifact" in text
-    assert "actions/download-artifact@v4" in text
-    assert "Expected nightly zip artifact was not downloaded" in text
-
-
-def test_nightly_release_notes_source_blender_min_from_metadata_helper():
-    text = _text(_NIGHTLY)
-    assert "python tools/deploy.py meta --field blender-min" in text
-    assert "BLENDER_MIN=3.2.0" not in text
-    assert "BLENDER_MIN=%s" in text
+    # No real CLI, credentials, or network. Record each argument separately.
+    prelude = r'''
+    PATH=
+    gh() { printf '%s\n' "$@" >> calls; return "$RESULT"; }
+    '''
+    result = subprocess.run(
+        [bash, "--noprofile", "--norc", "-e", "-c", prelude + step["run"]],
+        cwd=tmp_path,
+        env={"GITHUB_REPOSITORY": "example/fixture", "RESULT": str(exit_code), "SYSTEMROOT": os.environ.get("SYSTEMROOT", "")},
+        check=False,
+    )
+    assert (tmp_path / "calls").read_text().splitlines() == ["workflow", "run", "nightly.yml", "--repo", "example/fixture", "--ref", "dev"]
+    assert result.returncode == exit_code
 
 
 # ---------------------------------------------------------------------------
