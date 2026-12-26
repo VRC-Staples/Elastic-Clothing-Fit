@@ -301,7 +301,6 @@ jobs:
             -r .github/requirements-ci-numpy.txt -r .github/requirements-ci-workflows.txt \
             -r .github/requirements-verification.txt
           cd "$RUNNER_TEMP"
-          curl -fsSL --retry 3 https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar -o tla2tools.jar
           curl -fsSL --retry 3 https://github.com/leanprover/lean4/releases/download/v4.24.0/lean-4.24.0-linux.tar.zst -o lean.tar.zst
           echo 'b14f5e5159219dd1a1956c3b806813319f5e94ccd5bdfd56f54520609a5bb5ec  lean.tar.zst' | sha256sum --check
           tar --zstd -xf lean.tar.zst lean-4.24.0-linux/bin lean-4.24.0-linux/lib
@@ -309,7 +308,6 @@ jobs:
         if: ${{ !cancelled() && matrix.bounded }}
         env:
           ECF_LEAN: ${{ runner.temp }}/lean-4.24.0-linux/bin/lean
-          TLA2TOOLS_JAR: ${{ runner.temp }}/tla2tools.jar
         run: |
           export PATH="$JAVA_HOME_17_X64/bin:$PATH"
           xvfb-run -a python -B tools/check_project_contracts.py \

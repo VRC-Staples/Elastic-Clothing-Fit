@@ -147,7 +147,7 @@ def _model(name, scratch, logs, row):
         unmatched = files.symmetric_difference(MODELS.values())
         if unmatched:
             raise ValueError(f"Model registry and {suffix} files disagree: {sorted(unmatched)}")
-    jar = Path(os.environ.get("TLA2TOOLS_JAR", TOOLS / "tla2tools.jar")).resolve()
+    jar = Path(os.environ.get("TLA2TOOLS_JAR", Path(__file__).with_name("tla2tools.jar"))).resolve()
     if sha256(jar.read_bytes()).hexdigest() != TLC_SHA256:
         raise ValueError("Expected the official TLA+ tools v1.8.0 JAR. See TLA2TOOLS_JAR in the verification skill.")
     module = MODELS[name]
