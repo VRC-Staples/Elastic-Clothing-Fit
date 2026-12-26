@@ -1,6 +1,12 @@
 name: CI
 
 on:
+  workflow_dispatch:
+    inputs:
+      expected_sha:
+        description: Full reviewed commit ID for a clean-history validation
+        type: string
+        required: true
   push:
     branches:
       - main
@@ -25,11 +31,16 @@ jobs:
       - name: Check source identities without printing commit metadata
         shell: bash
         env:
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
           BASE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
           HEAD_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
         run: |
           set -euo pipefail
-          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            [[ "$GITHUB_REF" =~ ^refs/heads/(main|dev)$ ]]
+            [[ "$EXPECTED_SHA" == "$HEAD_SHA" && "$(git rev-parse --verify HEAD)" == "$HEAD_SHA" ]]
+            bash .github/verify-commit-identity.sh '' "$HEAD_SHA" --tags
+          elif [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
             git show "$BASE_SHA:.github/verify-commit-identity.sh" 2>/dev/null | bash -s -- "$BASE_SHA" "$HEAD_SHA"
           else
             bash .github/verify-commit-identity.sh "$BASE_SHA" "$HEAD_SHA" --tags
