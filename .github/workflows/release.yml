@@ -20,13 +20,17 @@ jobs:
     permissions:
       contents: read
     if: >
-      github.event_name == 'workflow_dispatch' ||
-      github.event.workflow_run.conclusion == 'success'
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_run' &&
+       github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_repository.full_name == github.repository &&
+       github.event.workflow_run.head_branch == 'main' &&
+       github.event.workflow_run.conclusion == 'success')
     outputs:
       version: ${{ steps.resolve.outputs.version }}
       should_release: ${{ steps.decide.outputs.should_release }}
       create_tag: ${{ steps.decide.outputs.create_tag }}
       head_sha: ${{ steps.resolve.outputs.head_sha }}
+      tools_sha: ${{ steps.tooling.outputs.sha }}
 
     steps:
       - name: Checkout
@@ -34,11 +38,26 @@ jobs:
         with:
           ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
           fetch-depth: 0
+          persist-credentials: false
 
-      - name: Restore dev tooling from dev
+      - name: Verify publication history and annotated tags
+        shell: bash
+        env:
+          EXPECTED: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
         run: |
-          git fetch origin dev
-          git checkout origin/dev -- tools/ tests/
+          set -euo pipefail
+          source_sha=$(git rev-parse --verify HEAD)
+          test "$source_sha" = "$EXPECTED"
+          bash .github/verify-commit-identity.sh '' "$source_sha" --tags
+
+      - name: Pin and validate dev tooling
+        id: tooling
+        run: |
+          set -euo pipefail
+          tools_sha=$(git rev-parse --verify refs/remotes/origin/dev)
+          bash .github/verify-commit-identity.sh '' "$tools_sha"
+          git checkout "$tools_sha" -- tools/ tests/
+          echo "sha=$tools_sha" >> "$GITHUB_OUTPUT"
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -162,10 +181,13 @@ jobs:
           ref: ${{ needs.setup.outputs.head_sha }}
           fetch-depth: 0
 
-      - name: Restore dev tooling from dev
+      - name: Restore the verified tooling revision
+        env:
+          TOOLS_SHA: ${{ needs.setup.outputs.tools_sha }}
         run: |
-          git fetch origin dev
-          git checkout origin/dev -- tools/ tests/
+          set -euo pipefail
+          test -n "$TOOLS_SHA"
+          git checkout "$TOOLS_SHA" -- tools/ tests/
 
       - name: Set up Python
         uses: actions/setup-python@v5
