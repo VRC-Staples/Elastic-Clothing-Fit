@@ -17,6 +17,11 @@ __pycache__*/
 ElasticClothingFit-v*
 wiki/
 docs/
+!/docs/
+/docs/*
+!/docs/adr/
+/docs/adr/*
+!/docs/adr/[0-9][0-9][0-9][0-9]-*.md
 *.blend*
 elastic_fit/_dev_mode
 /elastic_fit/native/

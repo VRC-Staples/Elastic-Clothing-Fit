@@ -6,15 +6,34 @@ EXTENDS Naturals, Sequences
 Builds == {"A", "B"}
 Files == {<<a, b>> : a, b \in Builds} \cup {<<"A", "A", "A">>}
 VARIABLES request, source, staged, phase, installed, enabled, saved, removed
-vars == <<request, source, staged, phase, installed, enabled, saved, removed>>
+VARIABLES slot, claimant, claims, successor, workspace, reopened
+ownership == <<slot, claimant, claims, successor>>
+project == <<workspace, reopened>>
+archive == <<request, source, staged, installed, enabled, saved, removed>>
+vars == <<phase, archive, ownership, project>>
 
 Init ==
     /\ request \in Builds /\ source = <<request, request>>
-    /\ staged = <<>> /\ phase = "copy" /\ installed = <<>>
+    /\ staged = <<>> /\ phase = "pending" /\ installed = <<>>
     /\ enabled = FALSE /\ saved = FALSE /\ removed = FALSE
+    /\ slot = "pending" /\ claimant = "none" /\ claims = 0 /\ successor = FALSE
+    /\ workspace = "untouched" /\ reopened = FALSE
+
+\* The child has the private request. The rename consumes only its own
+\* script. Both a replay and an unrelated process can try at any time.
+Claim(who) ==
+    /\ who = "child" /\ slot = "pending"
+    /\ slot' = "claimed" /\ claimant' = who /\ claims' = claims + 1
+    /\ phase' = "copy"
+    /\ UNCHANGED <<archive, successor, project>>
+
+PublishSuccessor ==
+    /\ slot = "free" /\ ~successor
+    /\ slot' = "next" /\ successor' = TRUE
+    /\ UNCHANGED <<phase, archive, claimant, claims, project>>
 
 Replace ==
-    /\ phase \notin {"cleanup", "done"}
+    /\ phase \notin {"cleanup", "reopen", "done"}
     /\ source' \in Files \ {source}
     /\ UNCHANGED <<request, staged, phase, installed, enabled, saved, removed>>
 
@@ -45,15 +64,33 @@ Fail ==
     /\ UNCHANGED <<request, source, staged, installed, enabled, saved, removed>>
 
 Cleanup ==
-    /\ phase = "cleanup" /\ staged' = <<>> /\ phase' = "done"
+    /\ phase \in {"cleanup", "reopen", "done"} /\ slot = "claimed"
+    /\ slot' = "free" /\ staged' = <<>> /\ phase' = "reopen"
     /\ removed' \in IF saved THEN BOOLEAN ELSE {FALSE}
-    /\ UNCHANGED <<request, source, installed, enabled, saved>>
+    /\ UNCHANGED <<request, source, installed, enabled, saved, claimant, claims, successor, project>>
 
-Next == Replace \/ CopyChunk \/ Validate \/ Install \/ Enable \/ Save \/ Fail \/ Cleanup
+ChangeProject ==
+    /\ phase # "done" /\ workspace = "untouched"
+    /\ workspace' \in {"dirty", "loaded", "target changed"}
+    /\ UNCHANGED <<phase, archive, ownership, reopened>>
+
+Reopen ==
+    /\ phase = "reopen" /\ phase' = "done"
+    /\ reopened' = (workspace = "untouched")
+    /\ UNCHANGED <<workspace, ownership, archive>>
+
+Next == (\E who \in {"child", "other"} : Claim(who))
+        \/ PublishSuccessor \/ ChangeProject \/ Cleanup \/ Reopen
+        \/ ((Replace \/ CopyChunk \/ Validate \/ Install \/ Enable \/ Save \/ Fail)
+            /\ UNCHANGED <<ownership, project>>)
         \/ (phase = "done" /\ UNCHANGED vars)
 
 OnlyVerifiedCopy == installed = <<>> \/ installed = <<request, request>>
 NoEarlyDeletion == removed => saved /\ enabled /\ installed # <<>>
 NoPartialActivation == (saved => enabled) /\ (enabled => installed # <<>>)
 NoStagingLeak == phase = "done" => staged = <<>>
+ChildOnlyClaim == phase # "pending" => claimant = "child"
+ClaimOnce == claims <= 1
+PreserveSuccessor == successor => slot = "next"
+SafeReopen == reopened => workspace = "untouched"
 =============================================================================

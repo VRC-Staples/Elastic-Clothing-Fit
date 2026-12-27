@@ -77,15 +77,12 @@ def _check_normals():
     _select(obj)
     for operator, direction in ((bpy.ops.efit.recalculate_normals, 1), (bpy.ops.efit.flip_normals, -1)):
         assert operator() == {"FINISHED"}
-        if hasattr(mesh, "calc_normals_split"):
-            mesh.calc_normals_split()
         for face in mesh.polygons:
             assert direction * face.normal.dot(face.center - Vector((0.25, 0.5, 0.75))) > 0
             for i in face.loop_indices:
                 loop = mesh.loops[i]
                 assert tuple(mesh.uv_layers[0].data[i].uv) == (loop.vertex_index / 4, face.index / 4)
-                if hasattr(mesh, "corner_normals"):
-                    assert mesh.corner_normals[i].vector.dot(face.normal) > 0.999
+                assert mesh.corner_normals[i].vector.dot(face.normal) > 0.999
         assert tuple(key.data[1].co) == (1, 0.25, 0)
         assert [tuple(face.vertices) for face in other.data.polygons] == untouched
 
@@ -156,11 +153,10 @@ def _check_transforms():
     assert bpy.ops.efit.apply_transforms(scope="RIG") == {"CANCELLED"}
     assert tuple(rig.data.bones["Root"].tail_local) == (0, 0, 1)
     rig.scale.z = 4
-    if hasattr(key, "lock_shape"):
-        key.lock_shape = True
-        assert bpy.ops.efit.apply_transforms(scope="RIG") == {"CANCELLED"}
-        assert tuple(key.data[1].co) == (1, 0.25, 0)
-        key.lock_shape = False
+    key.lock_shape = True
+    assert bpy.ops.efit.apply_transforms(scope="RIG") == {"CANCELLED"}
+    assert tuple(key.data[1].co) == (1, 0.25, 0)
+    key.lock_shape = False
 
     # The driver lives on Key, not the mesh object. Resetting the rig would
     # turn off the expression despite baking the correct key coordinates.
@@ -393,7 +389,7 @@ def _check_fbx(folder):
     render.fps, render.fps_base = 24, 1.001
     rate = render.fps, render.fps_base
 
-    def legacy_import(*, use_anim):
+    def changing_rate_import(*, use_anim):
         render.fps, render.fps_base = 30, 1.0
         if outcome != "FINISHED":
             partial = _mesh("Interrupted import")
@@ -407,7 +403,7 @@ def _check_fbx(folder):
 
     for outcome, animated in (("CANCELLED", True), ("ERROR", True), ("FINISHED", False), ("FINISHED", True)):
         try:
-            avatar_fbx._import_fbx(bpy.context, legacy_import, folder / "embedded.fbx", {"use_anim": animated})
+            avatar_fbx._import_fbx(bpy.context, changing_rate_import, folder / "embedded.fbx", {"use_anim": animated})
         except ValueError as exc:
             assert outcome == "CANCELLED" and "could not import" in str(exc), exc
         except RuntimeError as exc:

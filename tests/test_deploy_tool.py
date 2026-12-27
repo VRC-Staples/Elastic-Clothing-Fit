@@ -1,8 +1,11 @@
+import importlib.util
 import json
 import pathlib
+import runpy
 import subprocess
 import sys
 import textwrap
+from types import SimpleNamespace
 import zipfile
 
 import pytest
@@ -39,6 +42,58 @@ def test_out_of_range_choice_does_not_select_an_archive(monkeypatch, tmp_path, c
     assert result.value.code == 1
 
 
+@pytest.mark.parametrize("interactive", [False, True])
+def test_select_redirects_legacy_zip_to_manual_install_before_probing_blender(monkeypatch, tmp_path, capsys, interactive):
+    path = tmp_path / ("ElasticClothingFit-v1.0.6.zip" if interactive else "renamed.zip")
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("elastic_fit/__init__.py", 'bl_info = {"version": (1, 0, 6), "blender": (3, 2, 0)}\n')
+    monkeypatch.setattr(deploy, "_ROOT", tmp_path)
+    monkeypatch.setattr("builtins.input", lambda _: "1")
+    monkeypatch.setattr(subprocess, "check_output", lambda *a, **kw: pytest.fail("Probed Blender for a legacy ZIP"))
+    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: pytest.fail("Started a deployment phase"))
+    blender = tmp_path / "blender"
+    blender.touch()
+    argv = ["deploy.py", "select", "--blender", str(blender)]
+    if not interactive:
+        argv.extend(["--zip", str(path)])
+    monkeypatch.setattr(sys, "argv", argv)
+    with pytest.raises(SystemExit) as result:
+        deploy.main()
+    assert result.value.code == 1
+    output = capsys.readouterr().out
+    assert "legacy ZIP" in output and "5.2" in output
+    assert "manually install ElasticClothingFit-v1.0.6.zip" in output and "releases/tag/v1.0.6" in output
+
+
+def test_select_only_does_not_require_valid_metadata_or_blender(monkeypatch, tmp_path, capsys):
+    path = tmp_path / "unverified.zip"
+    path.touch()
+    monkeypatch.setattr(deploy, "_find_blender", lambda _: pytest.fail("Looked for Blender"))
+    monkeypatch.setattr(sys, "argv", ["deploy.py", "select", "--zip", str(path), "--skip-test"])
+    with pytest.raises(SystemExit) as result:
+        deploy.main()
+    assert result.value.code == 0
+    assert f"Selected: {path}" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("minimum,version", [((5, 2, 0), "5.1.99"), ((5, 2, 6), "5.2.5")])
+def test_select_requires_both_source_and_archive_compatibility_before_testing(monkeypatch, tmp_path, capsys, minimum, version):
+    path = tmp_path / "candidate.zip"
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("elastic_fit/__init__.py", f'bl_info = {{"blender": {minimum}}}\n')
+    blender = tmp_path / "blender"
+    blender.touch()
+    monkeypatch.setattr(subprocess, "check_output", lambda *a, **kw: f"Blender {version}\n".encode())
+    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: pytest.fail("Started an incompatible deployment phase"))
+    monkeypatch.setattr(sys, "argv", ["deploy.py", "select", "--zip", str(path), "--blender", str(blender)])
+    with pytest.raises(SystemExit) as result:
+        deploy.main()
+    assert result.value.code == 1
+    output = capsys.readouterr().out
+    assert version in output and ".".join(map(str, minimum)) in output
+    assert "PHASE 1" not in output
+
+
 def test_failed_packaging_keeps_last_complete_archive(monkeypatch, tmp_path):
     previous = tmp_path / "ElasticClothingFit-v9.0.0.zip"
     previous.write_bytes(b"complete release")
@@ -49,7 +104,7 @@ def test_failed_packaging_keeps_last_complete_archive(monkeypatch, tmp_path):
     def full_disk(*args, **kwargs):
         raise OSError("disk full")
 
-    monkeypatch.setattr(zipfile.ZipFile, "write", full_disk)
+    monkeypatch.setattr(zipfile.ZipFile, "open", full_disk)
     monkeypatch.setattr(deploy, "_ROOT", tmp_path)
     monkeypatch.setattr(deploy, "_ADDON_DIR", addon)
     with pytest.raises(OSError, match="disk full"):
@@ -327,6 +382,7 @@ def test_test_installations_share_a_disposable_profile_and_never_clean_the_live_
     monkeypatch.setenv("BLENDER_USER_SCRIPTS", str(tmp_path))
     monkeypatch.setenv("BLENDER_SYSTEM_SCRIPTS", str(tmp_path))
     monkeypatch.setattr(deploy, "offline_flags", lambda _: ("--offline-mode",))
+    monkeypatch.setattr(deploy, "blender_version", lambda _: (5, 2, 5))
     profiles = []
 
     def execute(command, *, env, **kwargs):
@@ -349,15 +405,35 @@ def test_test_installations_share_a_disposable_profile_and_never_clean_the_live_
         with deploy.isolated_profile() as env:
             assert deploy._run_install("test-blender", pathlib.Path("test.zip"), env=env) == 0
     else:
-        assert deploy._run_tests("test-blender", pathlib.Path("test.zip")) == 0
+        path = tmp_path / "candidate.zip"
+        with zipfile.ZipFile(path, "w") as archive:
+            archive.writestr("elastic_fit/__init__.py", 'bl_info = {"blender": (5, 2, 0)}\nraise RuntimeError("Do not import")\n')
+        blender = tmp_path / "blender"
+        blender.touch()
+        monkeypatch.setattr(sys, "argv", ["deploy.py", "select", "--zip", str(path), "--blender", str(blender)])
+        with pytest.raises(SystemExit) as result:
+            deploy.main()
+        assert result.value.code == 0
     assert len(profiles) == 2 and profiles[0] == profiles[1]
     assert all(not path.exists() for path in profiles[0])
     assert cache.is_dir()
 
 
-def test_install_reports_uninstall_check_failure_and_still_clears_cache(monkeypatch, capsys, tmp_path):
+@pytest.mark.parametrize("version", ["3.2.0", "3.6.23", "4.2.19", "5.1.99"])
+def test_legacy_install_is_refused_before_uninstall(monkeypatch, capsys, tmp_path, version):
+    monkeypatch.setattr(subprocess, "check_output", lambda *args, **kwargs: f"Blender {version}\n".encode())
+    monkeypatch.setattr(subprocess, "run", lambda *args, **kwargs: pytest.fail("Touched the legacy profile"))
+    assert deploy._run_install(str(tmp_path / "blender"), tmp_path / "candidate.zip") == 1
+    output = capsys.readouterr().out
+    assert version in output and "5.2.0" in output and "releases/tag/v1.0.6" in output
+
+
+def test_failed_uninstall_stops_install_and_preserves_unrelated_caches(monkeypatch, capsys, tmp_path):
     cache = tmp_path / "AppData" / "Roaming" / "Blender Foundation" / "Blender" / "5.2" / "scripts" / "addons" / "elastic_fit" / "__pycache__"
     cache.mkdir(parents=True)
+    monkeypatch.setattr(deploy, "blender_version", lambda _: (5, 2, 5))
+    legacy = tmp_path / "AppData" / "Roaming" / "Blender Foundation" / "Blender" / "5.1" / "scripts" / "addons" / "elastic_fit" / "__pycache__"
+    legacy.mkdir(parents=True)
     monkeypatch.setattr(pathlib.Path, "home", lambda: tmp_path)
 
     def execute(command, **_kwargs):
@@ -372,8 +448,180 @@ def test_install_reports_uninstall_check_failure_and_still_clears_cache(monkeypa
     assert deploy._run_install("test-blender", pathlib.Path("test.zip")) == 1
     output = capsys.readouterr().out
     assert "  [UNINSTALL] [FAIL] could not disable old addon\n" in output
-    assert "[PASS] installed new addon\n" in output
-    assert not cache.exists()
+    assert "[PASS] installed new addon\n" not in output
+    assert cache.is_dir()
+    assert legacy.is_dir()
+
+
+@pytest.fixture
+def deployment(monkeypatch, tmp_path):
+    """Run the actual Blender entry points against independent on-disk packages."""
+    with deploy.isolated_profile() as env:
+        for key, value in env.items():
+            if key.startswith("BLENDER_USER_") or key == "TEMP":
+                monkeypatch.setenv(key, value)
+        scripts = pathlib.Path(env["BLENDER_USER_SCRIPTS"])
+        addons = scripts / "addons"
+        addons.mkdir(exist_ok=True)
+        package = addons / "elastic_fit"
+        foreign = tmp_path / "other" / "elastic_fit"
+        foreign.mkdir(parents=True)
+        sentinel = foreign / "__init__.py"
+        sentinel.write_bytes(b"# user's add-on\n")
+        resources = {"SCRIPTS": scripts, "CONFIG": pathlib.Path(env["BLENDER_USER_CONFIG"])}
+        preferences = SimpleNamespace(addons={})
+        scene = SimpleNamespace()
+        types = SimpleNamespace()
+        calls = []
+
+        def install(*, filepath, overwrite):
+            calls.append("install")
+            package.mkdir()
+            (package / "__init__.py").write_bytes(b"# candidate\n")
+            return {"FINISHED"}
+
+        def enable(*, module):
+            calls.append("enable")
+            spec = importlib.util.spec_from_file_location(module, package / "__init__.py")
+            monkeypatch.setitem(sys.modules, module, importlib.util.module_from_spec(spec))
+            preferences.addons[module] = object()
+            scene.efit_props = SimpleNamespace(ui_tab="FULL", fit_mode="FULL")
+            types.SVRC_PT_elastic_fit = object()
+            return {"FINISHED"}
+
+        def disable(*, module):
+            calls.append("disable")
+            del preferences.addons[module]
+            del scene.efit_props
+            return {"FINISHED"}
+
+        ops = SimpleNamespace(addon_install=install, addon_enable=enable, addon_disable=disable)
+        bpy = SimpleNamespace(
+            context=SimpleNamespace(preferences=preferences, scene=scene),
+            types=types,
+            utils=SimpleNamespace(user_resource=lambda key, path="": str(resources[key] / path)),
+            ops=SimpleNamespace(preferences=ops, wm=SimpleNamespace(save_userpref=lambda: {"FINISHED"})),
+        )
+        monkeypatch.setitem(sys.modules, "bpy", bpy)
+        monkeypatch.setitem(sys.modules, "addon_utils", SimpleNamespace(paths=lambda: [str(foreign.parent), str(addons)]))
+        monkeypatch.delitem(sys.modules, "elastic_fit", raising=False)
+        monkeypatch.syspath_prepend(str(addons))
+
+        def run(script, *args):
+            monkeypatch.setattr(sys, "argv", ["blender", "--", *args])
+            runpy.run_path(str(script), run_name="__main__")
+
+        yield SimpleNamespace(
+            env=env, package=package, foreign=foreign, resources=resources, calls=calls, ops=ops,
+            run=run, profile=("--profile", env["TEMP"]), archive=("--zip", "test.zip"),
+        )
+        assert sentinel.read_bytes() == b"# user's add-on\n"
+
+
+@pytest.mark.parametrize("script", [deploy._PHASE1_SCRIPT, deploy._PHASE2_SCRIPT])
+def test_phase_removes_only_its_new_package_even_if_foreign_addon_is_listed_first(deployment, script):
+    deployment.run(script, *deployment.profile, *deployment.archive)
+    assert deployment.calls == ["install", "enable", "disable"]
+    assert not deployment.package.exists()
+    assert (deployment.foreign / "__init__.py").read_bytes() == b"# user's add-on\n"
+
+
+@pytest.mark.parametrize("script", [deploy._PHASE1_SCRIPT, deploy._PHASE2_SCRIPT, deploy._INSTALL_SCRIPT, deploy._UNINSTALL_SCRIPT])
+def test_disposable_scripts_refuse_existing_installation_before_any_changes(deployment, script):
+    deployment.package.mkdir()
+    marker = deployment.package / "local.txt"
+    marker.write_bytes(b"keep me")
+    args = () if script == deploy._UNINSTALL_SCRIPT else deployment.archive
+    with pytest.raises(RuntimeError, match="already exists"):
+        deployment.run(script, *deployment.profile, *args)
+    assert deployment.calls == []
+    assert marker.read_bytes() == b"keep me"
+
+
+@pytest.mark.parametrize("resource", ["SCRIPTS", "CONFIG"])
+def test_deployment_refuses_blender_using_a_different_profile(deployment, resource):
+    deployment.resources[resource] = deployment.foreign.parent
+    with pytest.raises(RuntimeError, match="profile"):
+        deployment.run(deploy._PHASE1_SCRIPT, *deployment.profile, *deployment.archive)
+    assert deployment.calls == []
+
+
+def test_deployment_rejects_linked_addons_parent(deployment):
+    addons = deployment.package.parent
+    addons.rmdir()
+    if sys.platform == "win32":
+        import _winapi
+
+        _winapi.CreateJunction(str(deployment.foreign.parent), str(addons))
+    else:
+        addons.symlink_to(deployment.foreign.parent, target_is_directory=True)
+    with pytest.raises(RuntimeError, match="link"):
+        deployment.run(deploy._PHASE2_SCRIPT, *deployment.profile, *deployment.archive)
+    assert deployment.calls == []
+
+
+def test_shadowed_import_cannot_enable_or_remove_either_package(monkeypatch, deployment):
+    monkeypatch.syspath_prepend(str(deployment.foreign.parent))
+    with pytest.raises(RuntimeError, match="origin"):
+        deployment.run(deploy._PHASE1_SCRIPT, *deployment.profile, *deployment.archive)
+    assert deployment.calls == ["install"]
+    assert (deployment.package / "__init__.py").read_bytes() == b"# candidate\n"
+
+
+def test_foreign_loaded_module_blocks_disable_and_removal(deployment):
+    enable = deployment.ops.addon_enable
+
+    def load_other(*, module):
+        result = enable(module=module)
+        sys.modules[module].__file__ = str(deployment.foreign / "__init__.py")
+        return result
+
+    deployment.ops.addon_enable = load_other
+    with pytest.raises(RuntimeError, match="origin"):
+        deployment.run(deploy._PHASE2_SCRIPT, *deployment.profile, *deployment.archive)
+    assert deployment.calls == ["install", "enable"]
+    assert (deployment.package / "__init__.py").read_bytes() == b"# candidate\n"
+
+
+@pytest.mark.parametrize("identified", [False, True])
+def test_explicit_user_install_only_replaces_recognized_addon(deployment, monkeypatch, identified):
+    deployment.package.mkdir()
+    source = deployment.package / "__init__.py"
+    source.write_bytes(b"# previous installation\n")
+    metadata = SimpleNamespace(
+        __file__=str(source), bl_info={"name": ".Staples. Elastic Clothing Fit" if identified else "Someone else's package"},
+    )
+    monkeypatch.setattr(sys.modules["addon_utils"], "modules", lambda: [metadata], raising=False)
+    with pytest.raises(SystemExit) as refused:
+        deployment.run(deploy._UNINSTALL_SCRIPT)
+    assert refused.value.code != 0
+    assert source.read_bytes() == b"# previous installation\n"
+    if not identified:
+        with pytest.raises(RuntimeError, match="Cannot identify"):
+            deployment.run(deploy._UNINSTALL_SCRIPT, "--user-install")
+        assert source.read_bytes() == b"# previous installation\n"
+    else:
+        deployment.run(deploy._UNINSTALL_SCRIPT, "--user-install")
+        assert not deployment.package.exists()
+        deployment.run(deploy._INSTALL_SCRIPT, "--user-install", *deployment.archive)
+        assert source.read_bytes() == b"# candidate\n"
+        assert deployment.calls == ["install", "enable"]
+
+
+def test_disable_cannot_redirect_cleanup_to_a_replacement_directory(deployment):
+    disable = deployment.ops.addon_disable
+
+    def replace(*, module):
+        result = disable(module=module)
+        deployment.package.rename(deployment.package.with_name("moved"))
+        deployment.package.mkdir()
+        (deployment.package / "__init__.py").write_bytes(b"# replacement\n")
+        return result
+
+    deployment.ops.addon_disable = replace
+    with pytest.raises(RuntimeError, match="changed"):
+        deployment.run(deploy._PHASE2_SCRIPT, *deployment.profile, *deployment.archive)
+    assert (deployment.package / "__init__.py").read_bytes() == b"# replacement\n"
 
 
 @pytest.mark.parametrize(

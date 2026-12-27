@@ -9,7 +9,7 @@ from bpy.types import Operator
 from bpy_extras.io_utils import ImportHelper
 
 from . import _avatar_files, _avatar_mmd, fit_session
-from .avatar_mesh import _AvatarOperation
+from .avatar_mesh import InputConflict, _AvatarOperation
 
 
 EXTENSIONS = ('.pmx', '.pmd', '.glb', '.gltf', '.vrm', '.obj', '.smd')
@@ -17,8 +17,6 @@ EXTENSIONS = ('.pmx', '.pmd', '.glb', '.gltf', '.vrm', '.obj', '.smd')
 
 def _native(path):
     if path.suffix.lower() == '.obj':
-        if 'obj_import' not in dir(bpy.ops.wm):
-            raise ValueError('Use a version of Blender with the built-in OBJ importer.')
         _avatar_files.check_obj(path)
         importer = bpy.ops.wm.obj_import
         options = dict(import_vertex_groups=True, mtl_name_collision_mode='MAKE_UNIQUE')
@@ -45,9 +43,9 @@ def _destination(context):
     # The master layer reports is_visible=False even in an unrestricted scene.
     if (not collection or collection.library or collection.override_library or collection.hide_select
             or (collection != context.scene.collection and not context.view_layer.active_layer_collection.is_visible)):
-        raise ValueError('Choose a visible, selectable local collection for the avatar.')
+        raise InputConflict('Choose a visible, selectable local collection for the avatar.', collection=collection.name if collection else None)
     if any(collection in scene.collection.children_recursive for scene in bpy.data.scenes if scene != context.scene):
-        raise ValueError('Choose an import collection that belongs only to this scene.')
+        raise InputConflict('Choose an import collection that belongs only to this scene.', collection=collection.name)
     return collection
 
 

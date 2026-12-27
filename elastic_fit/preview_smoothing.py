@@ -5,7 +5,7 @@ from uuid import uuid4
 
 import bpy
 
-from . import geometry
+from . import geometry, saved_fit
 from .state import EFIT_PREFIX
 
 _RESERVED_PREFIX = f"{EFIT_PREFIX}Preview_"
@@ -44,6 +44,41 @@ def is_previous_smoothing(modifier: bpy.types.Modifier) -> bool:
         return True
     prefix = f"{_RESERVED_PREFIX}{label}_"
     return name.startswith(prefix) and _PREVIEW_ID.fullmatch(name, len(prefix)) is not None
+
+
+def _recovery_identity(modifier):
+    # Blender may reuse a deleted modifier's UID. Do not claim a newly
+    # created effect with the same reserved name but different settings.
+    return {
+        "name": modifier.name,
+        "uid": modifier.persistent_uid,
+        "iterations": modifier.iterations,
+        "factor": modifier.factor if modifier.type == "CORRECTIVE_SMOOTH" else modifier.lambda_factor,
+        "group": modifier.vertex_group,
+    }
+
+
+def recovery_modifiers(cloth, record):
+    """Validate the entire recorded set before changing the mesh or removing any effect."""
+    effects = record.get("smoothing")
+    if not hasattr(effects, "items"):
+        raise ValueError("Preview smoothing ownership is missing. Reopen the pre-fit copy.")
+    modifiers = []
+    for kind, effect in effects.items():
+        if kind not in _LABELS or not hasattr(effect, "get"):
+            raise ValueError("Preview smoothing ownership is invalid. Reopen the pre-fit copy.")
+        name = effect.get("name")
+        prefix = f"{_RESERVED_PREFIX}{_LABELS[kind]}_"
+        if not isinstance(name, str) or not name.startswith(prefix) or not _PREVIEW_ID.fullmatch(name, len(prefix)):
+            raise ValueError("Preview smoothing ownership is invalid. Reopen the pre-fit copy.")
+        modifier = cloth.modifiers.get(name)
+        if modifier is None or modifier.type != kind or any(effect.get(key) != value for key, value in _recovery_identity(modifier).items()):
+            raise ValueError(
+                f"Cannot identify Preview smoothing '{name}'. Restore the original modifier, name and settings, "
+                "then retry recovery, or reopen your pre-fit copy."
+            )
+        modifiers.append(modifier)
+    return modifiers
 
 
 def startup_cleanup(cloth, *, cleanup: bool) -> list[bpy.types.Modifier]:
@@ -116,6 +151,8 @@ class PreviewSmoothing:
         return owned, obsolete
 
     def finish(self, cloth, owned: dict[str, _OwnedModifier], obsolete: list[bpy.types.Modifier]) -> None:
+        if (owned or self._owned) and (record := saved_fit.preview_record(cloth)) is not None:
+            record["smoothing"] = {kind: _recovery_identity(cloth.modifiers[effect.name]) for kind, effect in owned.items()}
         for modifier in obsolete:
             cloth.modifiers.remove(modifier)
         self._owned = owned

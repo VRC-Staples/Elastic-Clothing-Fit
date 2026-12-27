@@ -6,7 +6,8 @@ VARIABLES phase, target, preview, file, before, action, terminal, confirmed
 vars == <<phase, target, preview, file, before, action, terminal, confirmed>>
 Idle == [target |-> "A", preview |-> FALSE]
 State == [target |-> target, preview |-> preview]
-Actions == {"switch", "adjust", "start", "finish", "tool", "save"}
+\* Inspection can report another mesh, but target tracks only the persistent pickers.
+Actions == {"switch", "adjust", "start", "finish", "tool", "save", "inspect"}
 Init ==
     /\ phase = "ready" /\ target = "A" /\ preview = FALSE /\ file = "empty"
     /\ before = Idle /\ action = "none" /\ terminal = FALSE /\ confirmed = FALSE
@@ -15,7 +16,7 @@ Begin ==
     /\ phase = "ready" /\ phase' = "running" /\ before' = State
     /\ action' \in Actions /\ confirmed' \in BOOLEAN
     /\ action' = "tool" => confirmed'
-    /\ preview => action' \in {"finish", "adjust"}
+    /\ preview => action' \in {"finish", "adjust", "inspect"}
     /\ action' = "finish" => preview
     /\ action' = "save" => file = "empty"
     /\ target' = IF action' \in {"tool", "switch", "start"} THEN IF target = "A" THEN "B" ELSE "A" ELSE target
@@ -52,7 +53,8 @@ Next == Begin \/ Execute \/ Race \/ Commit \/ Fail \/ Recover \/ (phase = "stopp
 
 RequestScope == phase \in {"running", "executed"} =>
     /\ action = "tool" => confirmed
-    /\ before.preview => target = before.target /\ action \in {"adjust", "finish"}
+    /\ before.preview => target = before.target /\ action \in {"adjust", "finish", "inspect"}
+InspectionReadOnly == action = "inspect" => State = before
 Recoverable == phase = "error" /\ ~terminal => State = before
 StopOnPartial == [][(phase = "executed" /\ action \in {"tool", "finish"} /\ phase' = "error") => terminal']_vars
 NoOverwrite == [][file # "empty" => file' = file]_vars

@@ -1,6 +1,5 @@
 """Generated shader, face assignment and external PNG cases."""
 
-from contextlib import ExitStack
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -105,8 +104,8 @@ def _repair(original):
     assert custom.active_material != original and custom.data.has_custom_normals
 
     coordinates = np.array([v.co[:] for v in outside.data.vertices], dtype=np.float64)
-    with ExitStack() as rollback, saved_fit.stage_preview(outside, coordinates, rollback):
-        rollback.pop_all()
+    with saved_fit.stage_preview(outside, coordinates) as layout:
+        layout.finish_apply(outside, coordinates)
     _select(outside)
     _reject(bpy.ops.efit.repair_materials, "Saved fit", recalculate_normals=True)
     assert outside.active_material == original and outside.data.polygons[0].normal.z > 0.99
@@ -207,8 +206,6 @@ def check():
         image.colorspace_settings.name = "Non-Color"
         image.pixels[:] = [0.2, 0.4, 0.6, 1, 0.8, 0.2, 0.6, 0.5]
         material = bpy.data.materials.new("Fabric")
-        if bpy.app.version < (5, 0, 0):
-            material.use_nodes = True
         texture = material.node_tree.nodes.new("ShaderNodeTexImage")
         texture.image = image
         repaired = _repair(material)

@@ -242,10 +242,7 @@ def _selection(cleanup, rig):
     bpy.ops.pose.select_all(action="DESELECT")
     bone = rig.data.bones["Hair3.R"]
     rig.data.bones.active = bone
-    if hasattr(bone, "select"):
-        bone.select = True
-    else:
-        rig.pose.bones[bone.name].select = True
+    rig.pose.bones[bone.name].select = True
     assert bpy.ops.efit.merge_weights_to_parents() == {"FINISHED"}
     assert bpy.context.mode == "POSE"
     assert "Hair3.R" not in rig.data.bones and "Hair2.R" in rig.data.bones

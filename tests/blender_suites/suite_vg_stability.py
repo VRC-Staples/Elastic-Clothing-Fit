@@ -179,13 +179,27 @@ deleted_group = cloth_obj.vertex_groups.new(name="ECF_SelectedGroupToDelete")
 surviving_group = cloth_obj.vertex_groups.new(name="ECF_GroupAfterDeleted")
 deleted_name = deleted_group.name
 surviving_name = surviving_group.name
-og_stale = p.offset_groups.add()
-og_stale.group_name = deleted_name
+# A stale index would select the trailing group after the deletion.
+trailing_group = cloth_obj.vertex_groups.new(name="ECF_AfterSurvivor")
+old_index = surviving_group.index
+p.offset_groups.add().group_name = deleted_name
+p.offset_groups.add().group_name = surviving_name
+p.exclusive_groups.add().group_name = surviving_name
+p.proximity_groups.add().group_name = surviving_name
+p.preserve_group = surviving_name
 cloth_obj.vertex_groups.remove(deleted_group)
-_assert_true(cloth_obj.vertex_groups.get(surviving_name) is not None, "STEP 7: another vertex group remains selectable")
-_assert_equal(_resolve_vg_name(og_stale.group_name), deleted_name, "STEP 7: the reference retains the deleted group's name")
+_assert_equal(cloth_obj.vertex_groups[old_index].name, trailing_group.name, "STEP 7: the old index now points to a different group")
+_assert_equal(_resolve_vg_name(p.offset_groups[0].group_name), deleted_name, "STEP 7: the reference retains the deleted group's name")
+_assert_equal(p.offset_groups[1].group_name, surviving_name, "STEP 7: Offset keeps the selected group after an earlier deletion")
+_assert_equal(p.exclusive_groups[0].group_name, surviving_name, "STEP 7: Exclusive keeps the selected group after an earlier deletion")
+_assert_equal(p.proximity_groups[0].group_name, surviving_name, "STEP 7: Proximity keeps the selected group after an earlier deletion")
+_assert_equal(p.preserve_group, surviving_name, "STEP 7: Preserve keeps the selected group after an earlier deletion")
 p.offset_groups.clear()
+p.exclusive_groups.clear()
+p.proximity_groups.clear()
+p.preserve_group = ""
 cloth_obj.vertex_groups.remove(surviving_group)
+cloth_obj.vertex_groups.remove(trailing_group)
 
 if _programmatic:
     print("\n=== STEP 8: The selected name includes its leading space ===")

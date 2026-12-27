@@ -89,7 +89,7 @@ jobs:
           merge-multiple: true
           path: dist/native
 
-      - name: Build one universal ZIP for all Blender versions
+      - name: Build one add-on ZIP for Linux and Windows
         id: build
         env:
           NIGHTLY: ${{ inputs.nightly }}
@@ -153,64 +153,13 @@ jobs:
             platform: linux
             extension: tar.xz
             python: '3.11'  # Hash-pinned Linux host wheels for the full proof and property job.
-            bounded: true
             sha256: 6a93f1316ea794dec3027129fbc05f48b368184be25a8f993dd0301a6020a204
-          - blender_version: '5.1.0'
-            runner: ubuntu-24.04
-            platform: linux
-            extension: tar.xz
-            python: '3.12'
-            sha256: 7f2475990613c8d4c7ac5697803fcf40d09541c1fd8c23936f4b07a169a920c7
-          - blender_version: '4.2.19'
-            runner: ubuntu-24.04
-            platform: linux
-            extension: tar.xz
-            python: '3.13'
-            sha256: 7a6f60b6ded2e11519ccb6a56961511fe45d9170444ea8afe013984a2ec1af2b
-          - blender_version: '3.6.23'
-            runner: ubuntu-24.04
-            platform: linux
-            extension: tar.xz
-            python: '3.14'
-            sha256: 0e9a18af4d0060b825e9617e24a775f759e0f9f67271c062f3d53a539030af00
           - blender_version: '5.2.5'
             runner: windows-2022
             platform: windows
             extension: zip
             python: '3.14'
             sha256: 1fad54a676c3bb08fdcb5a2ae1eaaf02f8c492af02bd5ca292bcdbb28b6bb29a
-          - blender_version: '5.1.0'
-            runner: windows-2022
-            platform: windows
-            extension: zip
-            python: '3.13'
-            sha256: bc184226962904e3f26c5809ba7ec86bbeb670060825b046930b0c02a30a4eee
-          - blender_version: '4.2.19'
-            runner: windows-2022
-            platform: windows
-            extension: zip
-            python: '3.12'
-            sha256: f704314807eeac658e585d44d5ee5473294eec627cd55f5460d2d3f83b9e158a
-          - blender_version: '3.6.23'
-            runner: windows-2022
-            platform: windows
-            extension: zip
-            python: '3.11'
-            sha256: e3296eba7eab32c2e5182459ec7614af32224eee2bd32c9d0a08ffd751c54f3b
-          - blender_version: '3.2.0'
-            runner: ubuntu-24.04
-            platform: linux
-            extension: tar.xz
-            python: '3.11'
-            minimum: true
-            sha256: 07c9380518ee1ee1ee3d5353e47bf105569cb2860f8bf45a35743b4f8cd6b742
-          - blender_version: '3.2.0'
-            runner: windows-2022
-            platform: windows
-            extension: zip
-            python: '3.14'
-            minimum: true
-            sha256: 396b6905914041697de590ab07c1ed92d790b9d155902465932d49f04e339038
     env:
       BLENDER_VERSION: ${{ matrix.blender_version }}
       PYTHONUTF8: '1'
@@ -256,16 +205,12 @@ jobs:
 
       # Source geometry checks load the library separately from the installed ZIP.
       - name: Fetch the tested host library
-        if: ${{ !matrix.minimum }}
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: native-${{ inputs.source_sha }}-${{ matrix.platform }}-x64
           path: dist/native
 
-      - name: Check deployment, core lifecycle and release contracts
-        env:
-          MINIMUM: ${{ matrix.minimum }}
-          BOUNDED: ${{ matrix.bounded }}
+      - name: Check deployment of the packaged add-on
         run: |
           blender="$HOME/blender-cache/$BLENDER_DIR/blender"
           display=()
@@ -275,45 +220,56 @@ jobs:
             display=(xvfb-run -a)
           fi
           "${display[@]}" python tools/deploy.py --blender "$blender" select --zip "$ADDON_ARCHIVE"
-          if [[ "$BOUNDED" != true ]]; then
-            groups=(--check controls --check fit)
-            if [[ "$MINIMUM" != true ]]; then
-              groups+=(--check installation --check avatar --check pose --check regions --check decimation
-                       --check geometry --check quality --check clearance --check trials --check release --check updater)
-            fi
-            "${display[@]}" python -B tools/check_project_contracts.py --blender "$blender" \
-              --archive "$ADDON_ARCHIVE" --log-dir "$RUNNER_TEMP/verification" "${groups[@]}"
-          fi
       - name: Functional regression gate
-        if: ${{ !matrix.minimum }}
         uses: ./.github/actions/functional-regression
         with:
           blender-dir: ${{ env.BLENDER_DIR }}
           blender-version: ${{ matrix.blender_version }}
           archive: ${{ env.ADDON_ARCHIVE }}
 
-      # Use the same build, Blender binary and installed-suite receipt once per revision.
+      # Run platform-independent proofs, models and host tests once per revision.
       - name: Prepare verification tools
-        if: ${{ !cancelled() && matrix.bounded }}
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
         run: |
           python -m pip install pytest
           python -m pip install --require-hashes --only-binary=:all: --no-deps \
             -r .github/requirements-ci-numpy.txt -r .github/requirements-ci-workflows.txt \
             -r .github/requirements-verification.txt
+          pin=$(<lean-toolchain)
+          version=${pin#leanprover/lean4:v}
+          dist="lean-$version-linux"
           cd "$RUNNER_TEMP"
-          curl -fsSL --retry 3 https://github.com/leanprover/lean4/releases/download/v4.24.0/lean-4.24.0-linux.tar.zst -o lean.tar.zst
-          echo 'b14f5e5159219dd1a1956c3b806813319f5e94ccd5bdfd56f54520609a5bb5ec  lean.tar.zst' | sha256sum --check
-          tar --zstd -xf lean.tar.zst lean-4.24.0-linux/bin lean-4.24.0-linux/lib
-      - name: Verify models, proofs, production contracts and garment quality
-        if: ${{ !cancelled() && matrix.bounded }}
+          curl -fsSL --retry 3 "https://github.com/leanprover/lean4/releases/download/v$version/$dist.tar.zst" -o lean.tar.zst
+          echo 'dd354d8f12414de3ca9c53290c70c38f4272bd6d6c9b659da24fd3438873bea1  lean.tar.zst' | sha256sum --check
+          mkdir lean
+          tar --zstd -xf lean.tar.zst -C lean --strip-components=1 "$dist/bin" "$dist/lib"
+      - name: Check proof controls
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
         env:
-          ECF_LEAN: ${{ runner.temp }}/lean-4.24.0-linux/bin/lean
+          ECF_LEAN: ${{ runner.temp }}/lean/bin/lean
         run: |
-          export PATH="$JAVA_HOME_17_X64/bin:$PATH"
-          xvfb-run -a python -B tools/check_project_contracts.py \
-            --blender "$HOME/blender-cache/$BLENDER_DIR/blender" --archive "$ADDON_ARCHIVE" \
+          timeout 300s "$ECF_LEAN" -DwarningAsError=true --run tools/CheckProofs.lean --self-test
+          timeout 180s python -B tools/test_lean_mutations.py
+      - name: Verify production contracts and garment quality
+        if: ${{ !cancelled() }}
+        run: |
+          blender="$HOME/blender-cache/$BLENDER_DIR/blender"
+          display=()
+          groups=()
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            blender+=.exe
+            groups=(--check controls --check fit --check installation --check avatar --check pose
+                    --check regions --check decimation --check geometry --check quality --check clearance
+                    --check trials --check release --check updater --check blender-suites)
+          else
+            display=(xvfb-run -a)
+            export PATH="$JAVA_HOME_17_X64/bin:$PATH"
+            export ECF_LEAN="$RUNNER_TEMP/lean/bin/lean"
+          fi
+          "${display[@]}" python -B tools/check_project_contracts.py \
+            --blender "$blender" --archive "$ADDON_ARCHIVE" \
             --functional-report "$RUNNER_TEMP/run-all-$BLENDER_VERSION.json" \
-            --log-dir "$RUNNER_TEMP/verification"
+            --log-dir "$RUNNER_TEMP/verification" "${groups[@]}"
       - name: Save verification report and counterexamples
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7

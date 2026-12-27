@@ -75,7 +75,7 @@ def load_updater(path: Path) -> ModuleType:
     package.__path__ = [str(ADDON)]
     sys.modules[package.__name__] = package
     bpy = ModuleType("bpy")
-    bpy.__dict__["app"] = SimpleNamespace(background=False)
+    bpy.__dict__["app"] = SimpleNamespace(background=False, online_access=True)
     sys.modules["bpy"] = bpy
     spec = importlib.util.spec_from_file_location(f"{package.__name__}.updater", path)
     if spec is None or spec.loader is None:

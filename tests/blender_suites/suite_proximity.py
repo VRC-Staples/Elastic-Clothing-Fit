@@ -97,8 +97,8 @@ if _programmatic:
         group_names=("Group1", "Group2"),
     )
     # Leave a band outside both groups so Step 9 exercises untuned fabric.
-    original_band = {v.index: v.co.copy() for v in cloth.data.vertices if abs(v.co.z) < 0.2}
-    band = list(original_band)
+    original_fit = [v.co.copy() for v in cloth.data.vertices]
+    band = [i for i, point in enumerate(original_fit) if abs(point.z) < 0.2]
     for group in cloth.vertex_groups:
         group.remove(band)
     print("[INFO] programmatic geometry: ECF_Body, ECF_Clothing (2 groups)")
@@ -168,23 +168,35 @@ w_min = min(weights, default=0.0)
 w_max = max(weights, default=0.0)
 print(f"    Weight range: [{w_min:.4f}, {w_max:.4f}]")
 
-print("\n=== STEP 4: Cycle curve presets, verify weights change ===")
-curves = ["LINEAR", "SMOOTH", "SHARP", "ROOT"]
-prev_weights = None
+print("\n=== STEP 4: Cycle curve presets, verify fitted movement ===")
+# Matching icosphere vertices start 0.02 from the body, 40% through the 0–0.05 ramp.
+curves = {"LINEAR": 0.6, "SMOOTH": 0.648, "SHARP": 0.36, "ROOT": np.sqrt(0.6)}
 
+
+def _assert_global_motion(curve, stage):
+    fraction = curves[curve]
+    _assert_true(
+        all((cloth.data.vertices[i].co - start.lerp(full_fit[i], fraction)).length < 1e-6 for i, start in enumerate(original_fit)),
+        f"{stage}: {curve} moves the clothing by {fraction:.4%} of the fit without falloff",
+    )
+
+
+if _programmatic:
+    _assert_true(any((end - start).length > 1e-4 for start, end in zip(original_fit, full_fit)), "The reference fit moves enough to distinguish all four curves")
+prev_weights = None
 for curve in curves:
     p.proximity_curve = curve
     current = prepared.proximity_weights
-    current_vals = tuple(sorted(current))
-
     _assert_true(len(current) > 0, f"curve={curve!r} weights non-empty ({len(current)} entries)")
     _assert_all_in_range(current, 0.0, 1.0, f"curve={curve!r} weights all in [0, 1]")
 
-    if prev_weights is not None:
-        differs = current_vals != prev_weights
-        _assert_true(differs, f"curve={curve!r} weights differ from previous curve")
-
-    prev_weights = current_vals
+    if _programmatic:
+        _assert_global_motion(curve, "STEP 4")
+    else:
+        current_vals = tuple(sorted(current))
+        if prev_weights is not None:
+            _assert_true(current_vals != prev_weights, f"curve={curve!r} weights differ from previous curve")
+        prev_weights = current_vals
     print(f"    {curve}: min={min(current, default=0):.4f}, max={max(current, default=0):.4f}")
 
 print("\n=== STEP 5: Adjust start/end distances, verify preview updates ===")
@@ -250,6 +262,8 @@ _, live = fit_session.current(bpy.context)
 pw = live.prepared.proximity_weights
 _assert_true(len(pw) > 0, f"STEP 7: proximity_weights non-empty ({len(pw)} entries)")
 _assert_all_in_range(pw, 0.0, 1.0, "STEP 7: all weights in [0, 1]")
+if _programmatic:
+    _assert_global_motion("SMOOTH", "STEP 7: empty tuning")
 
 with bpy.context.temp_override(window=_win, area=_area):
     bpy.ops.efit.preview_cancel()
@@ -259,6 +273,8 @@ print("\n=== STEP 8: Per-group tuning, 1 group added ===")
 cloth_obj = cloth
 vg_names = [vg.name for vg in cloth_obj.vertex_groups] if cloth_obj else []
 
+if _programmatic and not _assert_true(len(vg_names) >= 2, "Steps 8–10 require both generated clothing groups"):
+    sys.exit(1)
 if not vg_names:
     print("  [SKIP] No vertex groups on clothing — skipping STEP 8-10")
 else:
@@ -318,8 +334,8 @@ else:
         in_group2 = {v.index for v in cloth_obj.data.vertices if any(g.group == vg2_idx and g.weight > 0.0 for g in v.groups)}
         ungrouped2 = live.prepared.fitted_set - in_group - in_group2
         if _programmatic:
-            _assert_true(bool(band) and ungrouped2 == original_band.keys(), "STEP 9: fitted belt lies outside both groups")
-            _assert_true(any((full_fit[i] - original_band[i]).length > 1e-6 for i in band), "STEP 9: the full fit moves the belt")
+            _assert_true(bool(band) and ungrouped2 == set(band), "STEP 9: fitted belt lies outside both groups")
+            _assert_true(any((full_fit[i] - original_fit[i]).length > 1e-6 for i in band), "STEP 9: the full fit moves the belt")
             _assert_true(all((cloth_obj.data.vertices[i].co - full_fit[i]).length < 1e-6 for i in band), "STEP 9: untuned fabric receives the full fit")
         rows = live.prepared.row_of_vertex
         ungrouped2_non_one = {vi: pw[rows[vi]] for vi in ungrouped2 if abs(pw[rows[vi]] - 1.0) > 1e-6}
@@ -341,6 +357,8 @@ else:
     pw = live.prepared.proximity_weights
     _assert_true(len(pw) > 0, f"STEP 10: proximity_weights non-empty after group removal ({len(pw)} entries)")
     _assert_all_in_range(pw, 0.0, 1.0, "STEP 10: all weights in [0, 1] after group removal")
+    if _programmatic:
+        _assert_global_motion("SMOOTH", "STEP 10: cleared tuning")
 
     with bpy.context.temp_override(window=_win, area=_area):
         bpy.ops.efit.preview_cancel()
@@ -426,6 +444,10 @@ def check_falloff_modes():
         p.offset = 0.1
         _assert_equal(bpy.ops.efit.fit(), {"FINISHED"}, "offset Post Shrinkwrap fit starts")
         _assert_equal(coordinates(), original, "Post Shrinkwrap suppresses fit when the wrap remains beyond End")
+        p.offset = 0.0
+        _assert_equal(coordinates(), post, "a live zero offset restores the full wrap inside Start")
+        p.offset = 0.1
+        _assert_equal(coordinates(), original, "moving outside End again restores the input")
         bpy.ops.efit.preview_cancel()
         p.offset = 0.0
 
@@ -444,6 +466,10 @@ def check_falloff_modes():
         second = [v.index for v in cloth.data.vertices if any(g.group == 1 for g in v.groups)]
         _assert_true(bool(first) and all((after[i] - original[i]).length > 0.1 for i in first), "changing group Mode moves that group")
         _assert_true(bool(second) and all(after[i] == original[i] for i in second), "changing group Mode leaves the other group unchanged")
+        p.offset = 0.1
+        _assert_equal(coordinates(), original, "live spacing also refreshes group Post Shrinkwrap distances")
+        p.offset = 0.0
+        _assert_equal(coordinates(), after, "mixed falloff groups recover after a spacing round trip")
         bpy.ops.efit.preview_cancel()
         _assert_equal(bpy.ops.efit.fit(), {"FINISHED"}, "mixed group Modes start a preview")
         _assert_true(all((a - b).length < 1e-6 for a, b in zip(after, coordinates())), "initial fit honors mixed per-group proximity modes")
@@ -605,6 +631,37 @@ def check_body_surface_transforms():
     _assert_true(np.array_equal(far_again, original), "same-topology body edits take effect on the next fit")
 
 
+def check_parented_offset():
+    # A shared nonuniform scale cancels from the relative transform but
+    # shears the rotated garment in world space. The lid is z=0 in parent space.
+    parent = bpy.data.objects.new("Scaled parent", None)
+    bpy.context.collection.objects.link(parent)
+    parent.scale = (3, 1, 0.5)
+    rotation = Matrix.Rotation(np.pi / 4, 3, "Y")
+    points = np.array([(-0.2, -0.2, 0), (0.2, -0.2, 0), (0, 0.2, 0)])
+    for name, vertices in (("Body", points * 6), ("Cloth", (points + [0, 0, 0.2]) @ np.asarray(rotation))):
+        mesh = bpy.data.meshes.new(name)
+        mesh.from_pydata(vertices.tolist(), [], [(0, 1, 2)])
+        obj = bpy.data.objects.new(name, mesh)
+        bpy.context.collection.objects.link(obj)
+        obj.parent = parent
+        if name == "Body":
+            p.body_obj = obj
+        else:
+            p.clothing_obj = obj
+            obj.rotation_euler.y = np.pi / 4
+    bpy.context.view_layer.update()
+    p.use_proxy_hull = p.use_proximity_falloff = False
+    p.fit_amount, p.offset = 1, 0.03125
+    _assert_equal(bpy.ops.efit.fit(), {"FINISHED"}, "parented fit starts")
+    for label, distance in (("initial", 0.03125), ("edit", 0.0625), ("return", 0.03125)):
+        if label != "initial":
+            p.offset = distance
+        actual = np.array([v.co[:] for v in p.clothing_obj.data.vertices]) @ np.asarray(rotation).T
+        _assert_true(np.allclose(actual, points + [0, 0, distance], atol=1e-6, rtol=0), f"parented {label}: same footprint and requested gap")
+    _assert_equal(bpy.ops.efit.preview_cancel(), {"FINISHED"}, "parented fit cancels")
+
+
 def check_warped_quad():
     from elastic_fit.pipeline import _build_body_bvh, _measure_body_surface
 
@@ -694,6 +751,7 @@ if _programmatic:
         check_warped_quad()
         check_post_shrinkwrap_origin()
         check_body_surface_transforms()
+        check_parented_offset()
         check_concave_body_gap()
 
 p.use_proximity_falloff = False

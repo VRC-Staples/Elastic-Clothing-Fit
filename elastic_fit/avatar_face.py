@@ -126,22 +126,25 @@ def _key_fields(layout, op, obj, fields):
 
 class _FaceOperation(_AvatarOperation):
     bl_options = {"REGISTER", "UNDO"}
+    _allow_rig = False
 
     @classmethod
     def poll(cls, context):
         if not super().poll(context):
             return False
-        if not context.active_object or context.active_object.type != "MESH":
-            cls.poll_message_set("Select the face mesh first.")
-            return False
-        return True
+        obj = context.active_object
+        if obj and (obj.type == "MESH" or (cls._allow_rig and obj.type == "ARMATURE")):
+            return True
+        cls.poll_message_set("Select the face mesh or its armature." if cls._allow_rig else "Select the face mesh first.")
+        return False
 
     def invoke(self, context, event):
         return context.window_manager.invoke_props_dialog(self)
 
     def run(self, context):
         obj = context.active_object
-        _require_mesh(obj)
+        if obj.type == "MESH":
+            _require_mesh(obj)
         context.view_layer.update()
         with ExitStack() as rollback:
             message = self.apply(context, obj, rollback)
@@ -179,7 +182,7 @@ def _require_static(data):
         raise ValueError(f"Bake or remove animation and drivers on '{data.name}' first.")
 
 
-def _eye_rig(context, obj, *, editing):
+def _face_rig(obj):
     skins = [m for m in obj.modifiers if m.type == "ARMATURE"]
     if len(skins) != 1 or not skins[0].object or skins[0] != obj.modifiers[0]:
         raise ValueError("Put one Armature modifier first on the face mesh.")
@@ -187,14 +190,20 @@ def _eye_rig(context, obj, *, editing):
     if (not skin.show_viewport or not skin.show_render or not skin.use_vertex_groups or skin.vertex_group
             or skin.use_bone_envelopes or skin.use_multi_modifier):
         raise ValueError("Enable the Armature modifier and use vertex groups without a mask, envelopes or Multi Modifier.")
-    rig = skin.object
+    if not obj.matrix_world.to_3x3().determinant():
+        raise ValueError("Use nonzero scale on the face.")
+    return skin.object
+
+
+def _eye_rig(context, obj, *, editing):
+    rig = obj if obj.type == "ARMATURE" else _face_rig(obj)
     _require_local(rig)
     _require_static(rig)
     _require_static(rig.data)
     if rig.data.pose_position != "POSE" or rig.mode != "OBJECT":
         raise ValueError("Use Pose Position on the armature in Object Mode.")
-    if not rig.matrix_world.to_3x3().determinant() or not obj.matrix_world.to_3x3().determinant():
-        raise ValueError("Use nonzero scale on the face and the armature.")
+    if not rig.matrix_world.to_3x3().determinant():
+        raise ValueError("Use nonzero scale on the armature.")
     if editing:
         if not rig.visible_get(view_layer=context.view_layer) or rig.hide_select:
             raise ValueError(f"Show '{rig.name}' and make it selectable first.")
@@ -371,8 +380,8 @@ def _tracking_rig(context, obj, *, editing):
     rig = _eye_rig(context, obj, editing=editing)
     for name in _EYES:
         bone = rig.data.bones.get(name)
-        if not bone or _SOURCE not in bone or name not in obj.vertex_groups:
-            raise ValueError("Create eye movement on this mesh first.")
+        if not bone or _SOURCE not in bone or (obj != rig and name not in obj.vertex_groups):
+            raise ValueError("Create eye movement on the face mesh first.")
         pose = rig.pose.bones[name]
         if pose.constraints or pose.rotation_mode != "QUATERNION" or not bone.use_deform:
             raise ValueError(f"Use quaternion rotation and deformation without constraints on '{name}'.")
@@ -416,7 +425,8 @@ def _test_values(owner, current, target, rollback):
 
 def _test_eyes(context, obj, op, rollback):
     tested = False
-    keys = obj.data.shape_keys
+    rig_only = obj.type == "ARMATURE"
+    keys = None if rig_only else obj.data.shape_keys
     if op:
         if not all(map(isfinite, (op.yaw, op.pitch, op.iris_height, op.blink, op.lowerlid))):
             raise ValueError("Use finite numbers for the eye test.")
@@ -439,11 +449,13 @@ def _test_eyes(context, obj, op, rollback):
                 _remember(rollback, key, "value")
                 key.value = value
             tested = True
-    if obj.get(_MOVEMENT):
+    if rig_only or obj.get(_MOVEMENT):
         rig = _tracking_rig(context, obj, editing=False)
+        poses = [rig.pose.bones[name] for name in _EYES]
+        if (_EYE_TEST in poses[0]) != (_EYE_TEST in poses[1]):
+            raise ValueError("One eye has no saved pose. Undo the changes to the eye test.")
         rotation = Euler((radians(op.pitch), radians(op.yaw), 0)).to_quaternion() if op else None
-        for name in _EYES:
-            pose = rig.pose.bones[name]
+        for pose in poses:
             target = [*rotation, op.iris_height] if op else None
             values = _test_values(pose, [*pose.rotation_quaternion, pose.location.y], target, rollback)
             if values is not None:
@@ -452,7 +464,7 @@ def _test_eyes(context, obj, op, rollback):
                 pose.location.y = values[4]
                 tested = True
     if not tested:
-        raise ValueError("Create eye tracking on this mesh first." if op else "No eye test is active on this mesh.")
+        raise ValueError("Create eye tracking on this mesh first." if op else "No eye test is active on this object.")
 
 
 class EFIT_OT_test_eye_tracking(_FaceOperation, Operator):
@@ -484,12 +496,20 @@ class EFIT_OT_test_eye_tracking(_FaceOperation, Operator):
 class EFIT_OT_reset_eye_tracking(_FaceOperation, Operator):
     bl_idname = "efit.reset_eye_tracking"
     bl_label = "Reset Eye Test"
-    bl_description = "Restore the eye rotations, iris heights and lid values from before testing"
+    bl_description = "Restore eye rotations, iris heights and lid values. If you deleted the face mesh, select its armature"
+    _allow_rig = True
 
     def invoke(self, context, event):
         return self.execute(context)
 
     def apply(self, context, obj, rollback):
+        if obj.type == "ARMATURE":
+            # A hidden or excluded face still owns its lid values.
+            for face in bpy.data.objects:
+                if face.type == "MESH" and face.get(_MOVEMENT) and any(
+                    mod.type == "ARMATURE" and mod.object == obj for mod in face.modifiers
+                ):
+                    raise ValueError(f"Select '{face.name}' to reset the eye test on the face and armature together.")
         _test_eyes(context, obj, None, rollback)
         return f"Restored the eye settings on '{obj.name}'."
 

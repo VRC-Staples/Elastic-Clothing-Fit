@@ -4,6 +4,7 @@ import importlib
 import importlib.util
 import io
 import json
+import os
 import runpy
 from pathlib import Path
 import sys
@@ -110,8 +111,9 @@ def subject(monkeypatch, tmp_path):
     callbacks = []
     timers = SimpleNamespace(register=lambda callback, **kwargs: callbacks.append(callback), is_registered=callbacks.__contains__)
     bpy = MainThreadBlender(
-        app=SimpleNamespace(background=False, version=(5, 1, 0), binary_path=sys.executable, timers=timers),
+        app=SimpleNamespace(background=False, online_access=True, version=(5, 2, 0), binary_path=sys.executable, timers=timers),
         utils=SimpleNamespace(user_resource=lambda kind: str(scripts)),
+        data=SimpleNamespace(filepath="", is_dirty=False),
         context=SimpleNamespace(scene=SimpleNamespace(efit_props=SimpleNamespace(use_nightly_channel=False, dev_update_url=""))),
         ops=SimpleNamespace(wm=SimpleNamespace(quit_blender=lambda: pytest.fail("Unexpected quit"))),
     )
@@ -140,6 +142,7 @@ def subject(monkeypatch, tmp_path):
             if thread is not None:
                 finished(thread)
         sys.modules.pop(package.__name__ + "._release", None)
+        sys.modules.pop(package.__name__ + ".update_handoff", None)
         assert not worker_bpy_accesses, f"Updater worker accessed bpy: {worker_bpy_accesses}"
 
 
@@ -176,7 +179,7 @@ def test_update_attempt_uses_generated_archive_metadata(subject, monkeypatch, tm
     addon = tmp_path / "elastic_fit"
     addon.mkdir()
     (addon / "__init__.py").write_text(
-        'bl_info = {"version": (9, 0, 0), "blender": (4, 2, 0)}\nraise RuntimeError("Archive metadata must not execute add-on code")\n',
+        'bl_info = {"version": (9, 0, 0), "blender": (5, 2, 0)}\nraise RuntimeError("Archive metadata must not execute add-on code")\n',
         encoding="utf-8",
     )
     init_file = tmp_path / "source.py"
@@ -204,11 +207,11 @@ def test_update_attempt_uses_generated_archive_metadata(subject, monkeypatch, tm
     }
     transport.archives[URL_A] = packed_bytes + b"changed" if scenario == "changed" else packed_bytes
     if scenario == "unsupported":
-        updater.bpy.app.version = (4, 1, 0)
+        updater.bpy.app.version = (5, 1, 99)
 
     discover(updater)
     state = updater.get_state()
-    assert state["blender_min"] == (4, 2, 0)
+    assert state["blender_min"] == (5, 2, 0)
     assert state["expected_sha256"] == hashlib.sha256(packed_bytes).hexdigest()
     if scenario == "unsupported":
         assert not updater.can_download()
@@ -649,20 +652,21 @@ def test_unregister_during_preparation_prevents_install_handoff(subject, monkeyp
     updater, _, scripts = subject
     discover(updater)
     download(updater)
-    replace = updater.os.replace
+    prepare = updater.update_handoff.prepare
     launches = []
 
-    def unregister_after_script_write(source, target):
-        replace(source, target)
-        if str(target).endswith("_efit_pending_update.py"):
-            updater.shutdown()
+    def unregister_after_script_write(*args):
+        result = prepare(*args)
+        updater.shutdown()
+        return result
 
-    monkeypatch.setattr(updater.os, "replace", unregister_after_script_write)
+    monkeypatch.setattr(updater.update_handoff, "prepare", unregister_after_script_write)
     monkeypatch.setattr(updater.subprocess, "Popen", lambda *args, **kwargs: launches.append(args))
     updater.install_and_restart()
     assert not launches
     assert updater.get_status() == "idle"
-    assert not list((scripts / "startup").iterdir())
+    assert not (scripts / "startup").exists()
+    assert not (scripts / "efit_update_cache" / "restart").exists()
 
 
 def test_install_handoff_keeps_verified_digest_after_another_discovery(subject, monkeypatch):
@@ -679,7 +683,7 @@ def test_install_handoff_keeps_verified_digest_after_another_discovery(subject, 
     observed = {}
 
     def observe_launch(*args, **kwargs):
-        observed.update(json.loads((scripts / "startup" / "_efit_update_paths.json").read_text()))
+        observed.update(json.loads(kwargs["env"]["ECF_RESTART_REQUEST"]))
         raise OSError("controlled observation")
 
     monkeypatch.setattr(updater.subprocess, "Popen", observe_launch)
@@ -687,29 +691,47 @@ def test_install_handoff_keeps_verified_digest_after_another_discovery(subject, 
     assert observed["zip_path"] == verified_path
     assert observed["expected_sha256"] == hashlib.sha256(ARCHIVE_A).hexdigest()
     assert Path(verified_path).read_bytes() == ARCHIVE_A
-    assert not list((scripts / "startup").iterdir())
+    assert not (scripts / "startup").exists()
+    assert not (scripts / "efit_update_cache" / "restart").exists()
 
 
-@pytest.mark.parametrize("scenario", ["success", "before-staging", "during-install", "install-refused"])
+def _start_child(monkeypatch, command, env):
+    assert command[0] == sys.executable
+    with monkeypatch.context() as child:
+        child.setenv("ECF_RESTART_REQUEST", env["ECF_RESTART_REQUEST"])
+        for option, script in zip(command[1::2], command[2::2], strict=True):
+            assert option == "--python"
+            runpy.run_path(script, run_name="__main__")
+        assert "ECF_RESTART_REQUEST" not in os.environ
+
+
+@pytest.mark.parametrize("scenario", [
+    "success", "before-staging", "during-install", "install-refused", "dirty-at-start", "opened-before-install",
+    "dirty-during-install", "dirty-before-reopen", "opened-before-reopen", "removed-on-disk", "replaced-on-disk",
+])
 def test_restart_installs_only_verified_bytes_and_reopens_working_file(subject, monkeypatch, scenario):
     updater, _, scripts = subject
     discover(updater)
     download(updater)
     archive = Path(updater.get_state()["zip_path"])
-    startup = scripts / "startup" / "_efit_pending_update.py"
+    launches = []
     working_file = scripts.parent / "Avatar Project" / "Working copy.blend"
     working_file.parent.mkdir()
     working_file.touch()
     effects = []
     callbacks = []
 
-    def launch(argv, **kwargs):
-        effects.append(("launch", argv))
-        assert startup.is_file() and startup.with_name("_efit_update_paths.json").is_file()
+    def launch(argv, *, env, **kwargs):
+        effects.append(("launch",))
+        assert "ECF_RESTART_REQUEST" not in os.environ
+        assert Path(argv[-1]).is_file() and str(working_file) not in argv
+        launches.append((argv, env))
 
     def install(*, overwrite, filepath):
         if scenario == "during-install":
             archive.write_bytes(ARCHIVE_B)
+        elif scenario == "dirty-during-install":
+            updater.bpy.data.is_dirty = True
         effects.append(("install", Path(filepath).read_bytes()))
         return {"CANCELLED"} if scenario == "install-refused" else {"FINISHED"}
 
@@ -726,12 +748,19 @@ def test_restart_installs_only_verified_bytes_and_reopens_working_file(subject, 
     monkeypatch.setattr(updater.bpy.app, "timers", SimpleNamespace(register=lambda callback, **kwargs: callbacks.append(callback)))
     monkeypatch.setattr(updater.subprocess, "Popen", launch)
 
+    monkeypatch.delenv("ECF_RESTART_REQUEST", raising=False)
     updater.install_and_restart(reopen_filepath=str(working_file))
-    expected = [("launch", [sys.executable]), ("quit",)]
-    assert effects == expected
+    expected = [("launch",), ("quit",)]
+    assert effects == expected and not (scripts / "startup").exists()
     if scenario == "before-staging":
         archive.write_bytes(ARCHIVE_B)
-    runpy.run_path(str(startup))["register"]()
+    if scenario == "dirty-at-start":
+        updater.bpy.data.is_dirty = True
+    _start_child(monkeypatch, *launches.pop())
+    if scenario == "opened-before-install":
+        updater.bpy.data.filepath = "other.blend"
+    if scenario == "dirty-at-start":
+        updater.bpy.data.is_dirty = False
     assert len(callbacks) == 1
     callbacks.pop()()
 
@@ -744,16 +773,77 @@ def test_restart_installs_only_verified_bytes_and_reopens_working_file(subject, 
         assert archive.read_bytes() == ARCHIVE_A
     else:
         assert not archive.exists()
-    assert not list(startup.parent.iterdir())
+    assert not (archive.parent / "restart").exists()
 
+    if scenario in {"dirty-at-start", "opened-before-install", "dirty-during-install"}:
+        assert not callbacks
+        return
     assert len(callbacks) == 1, "Restart should schedule reopening after the update attempt"
+    if scenario == "dirty-before-reopen":
+        updater.bpy.data.is_dirty = True
+    elif scenario == "opened-before-reopen":
+        updater.bpy.data.filepath = "other.blend"
+    elif scenario == "removed-on-disk":
+        working_file.unlink()
+    elif scenario == "replaced-on-disk":
+        working_file.write_bytes(b"other work")
+    else:
+        expected.append(("reopen", str(working_file)))
+    reopen_once = callbacks.pop()
+    reopen_once()
+    updater.bpy.data.filepath = ""
+    updater.bpy.data.is_dirty = False
+    reopen_once()
+    assert effects == expected and not callbacks
+
+
+def test_restart_replay_cannot_install_or_clean_up_a_retry_of_the_same_archive(subject, monkeypatch):
+    updater, _, _ = subject
+    discover(updater)
+    download(updater)
+    archive = Path(updater.get_state()["zip_path"])
+    launches = []
+    callbacks = []
+    installed = []
+
+    def install(*, overwrite, filepath):
+        installed.append(Path(filepath).read_bytes())
+        return {"CANCELLED"}
+
+    monkeypatch.setattr(updater.bpy.ops, "preferences", SimpleNamespace(addon_install=install), raising=False)
+    monkeypatch.setattr(updater.bpy.ops.wm, "quit_blender", lambda: None)
+    monkeypatch.setattr(updater.bpy.app, "timers", SimpleNamespace(register=lambda callback, **kwargs: callbacks.append(callback)))
+    monkeypatch.setattr(updater.subprocess, "Popen", lambda argv, *, env, **kwargs: launches.append((argv, env)))
+    updater.install_and_restart()
+    first, first_env = launches.pop()
+    first_script = Path(first[-1])
+    monkeypatch.delenv("ECF_RESTART_REQUEST", raising=False)
+    runpy.run_path(str(first_script), run_name="__main__")
+    assert not callbacks and first_script.exists()
+    _start_child(monkeypatch, first, first_env)
+    stale = callbacks.pop()
+
+    # Registration does not release the profile's writer slot.
+    updater.install_and_restart()
+    assert not launches and updater.get_status() == "error"
+    stale()
+    assert installed == [ARCHIVE_A] and archive.read_bytes() == ARCHIVE_A
+
+    updater.install_and_restart()
+    retry, retry_env = launches.pop()
+    with monkeypatch.context() as other:
+        other.setenv("ECF_RESTART_REQUEST", first_env["ECF_RESTART_REQUEST"])
+        runpy.run_path(retry[-1], run_name="__main__")
+    stale()
+    assert installed == [ARCHIVE_A] and not callbacks
+    _start_child(monkeypatch, retry, retry_env)
     callbacks.pop()()
-    assert effects == [*expected, ("reopen", str(working_file))]
-    assert not callbacks
+    assert installed == [ARCHIVE_A, ARCHIVE_A] and archive.read_bytes() == ARCHIVE_A
+    assert not (archive.parent / "restart").exists()
 
 
 def test_restart_loads_new_submodules_when_the_previous_version_was_enabled(subject, monkeypatch, tmp_path):
-    updater, _, scripts = subject
+    updater, _, _ = subject
     discover(updater)
     download(updater)
     callbacks = []
@@ -786,9 +876,10 @@ def test_restart_loads_new_submodules_when_the_previous_version_was_enabled(subj
     monkeypatch.setattr(updater.bpy.ops.wm, "save_userpref", lambda: {"FINISHED"}, raising=False)
     monkeypatch.setattr(updater.bpy.ops.wm, "quit_blender", lambda: None)
     monkeypatch.setattr(updater.bpy.app, "timers", SimpleNamespace(register=lambda callback, **kwargs: callbacks.append(callback)))
-    monkeypatch.setattr(updater.subprocess, "Popen", lambda *args, **kwargs: None)
+    launches = []
+    monkeypatch.setattr(updater.subprocess, "Popen", lambda argv, *, env, **kwargs: launches.append((argv, env)))
     updater.install_and_restart()
-    runpy.run_path(str(scripts / "startup" / "_efit_pending_update.py"))["register"]()
+    _start_child(monkeypatch, *launches.pop())
     callbacks[0]()
     assert enabled == ["current", "current"]
 
@@ -808,7 +899,8 @@ def test_launch_failure_reports_error_and_removes_pending_install_files(subject,
     assert state["error"] == "Could not launch Blender: controlled launch refusal"
     assert Path(state["zip_path"]).read_bytes() == ARCHIVE_A
     assert {key: state[key] for key in RELEASE_A} == RELEASE_A
-    assert not list((scripts / "startup").iterdir())
+    assert not (scripts / "startup").exists()
+    assert not (scripts / "efit_update_cache" / "restart").exists()
 
 
 @pytest.mark.parametrize("published", [False, True], ids=["sidecar-claimed", "script-published"])

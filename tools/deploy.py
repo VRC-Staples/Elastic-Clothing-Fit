@@ -24,12 +24,12 @@ import zipfile
 
 if __package__:
     from .blender_outcome import evaluate_blender_output
-    from .blender_runtime import offline_flags
+    from .blender_runtime import blender_version, offline_flags
     from .release_metadata import archive_notes as _archive_release_metadata
     from .release_metadata import parse_bl_info_tuple, sha256_file as _sha256_file
 else:
     from blender_outcome import evaluate_blender_output
-    from blender_runtime import offline_flags
+    from blender_runtime import blender_version, offline_flags
     from release_metadata import archive_notes as _archive_release_metadata
     from release_metadata import parse_bl_info_tuple, sha256_file as _sha256_file
 
@@ -42,6 +42,11 @@ _PHASE1_SCRIPT = _TESTS_DIR / "test_deployment_phase1.py"
 _PHASE2_SCRIPT = _TESTS_DIR / "test_deployment_phase2.py"
 _UNINSTALL_SCRIPT = _TESTS_DIR / "test_deployment_uninstall.py"
 _INSTALL_SCRIPT = _TESTS_DIR / "test_deployment_install.py"
+_DEPLOYMENT_SCOPE = "Deployment tests only support current add-on ZIPs on Blender 5.2 or later."
+_LEGACY_INSTALL = (
+    "For Blender 3.2 through 5.1, manually install ElasticClothingFit-v1.0.6.zip in Preferences > Add-ons. "
+    "Download it from https://github.com/VRC-Staples/Elastic-Clothing-Fit/releases/tag/v1.0.6"
+)
 
 
 def _parse_zip_version(filename):
@@ -135,7 +140,7 @@ def _archive_writer(path):
 def _build_zip(version, nightly=False, *, native_members=None, output_dir=None):
     """
     Build the release zip from the elastic_fit/ directory.
-    Excludes .pyc files and __pycache__ directories.
+    Excludes bytecode and the legacy CPython wheels used for host comparisons.
     When nightly=True the zip is named with a date suffix.
     Returns the zip path as a pathlib.Path.
     """
@@ -146,15 +151,24 @@ def _build_zip(version, nightly=False, *, native_members=None, output_dir=None):
         zip_name = f"ElasticClothingFit-v{version}.zip"
     zip_path = (output_dir or _ROOT) / zip_name
     with _archive_writer(zip_path) as zf:
-        for f in _ADDON_DIR.rglob("*"):
+        # Keep checkout timestamps and filesystem enumeration out of the ZIP
+        # digest. Nightlies intentionally include their build stamp.
+        for f in sorted(_ADDON_DIR.rglob("*")):
             if f.suffix == ".pyc" or "__pycache__" in f.parts or f.relative_to(_ADDON_DIR).parts[0] == "native":
+                continue
+            if f.match("wheels/*-cp31[01]-*.whl"):
                 continue
             if f.name in {"_dev_mode", "_nightly.txt"}:
                 continue
-            zf.write(f, f.relative_to(_ROOT))
+            if f.is_dir():
+                continue
+            member = zipfile.ZipInfo(f.relative_to(_ROOT).as_posix())
+            member.compress_type = zipfile.ZIP_DEFLATED
+            with f.open("rb") as source, zf.open(member, "w") as dest:
+                shutil.copyfileobj(source, dest)
         if native_members:
-            for name, data in native_members.items():
-                zf.writestr(name, data)
+            for name, data in sorted(native_members.items()):
+                zf.writestr(zipfile.ZipInfo(name), data, compress_type=zipfile.ZIP_DEFLATED)
         if nightly_stamp is not None:
             try:
                 result = subprocess.run(
@@ -175,6 +189,8 @@ def _build_zip(version, nightly=False, *, native_members=None, output_dir=None):
 def isolated_profile():
     """Share one disposable Blender profile across related test processes."""
     with TemporaryDirectory(prefix="ecf-deploy-") as folder:
+        # Expand Windows short names before passing the expected paths to Blender.
+        folder = str(pathlib.Path(folder).resolve(strict=True))
         env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("BLENDER_", "PYTHON", "PIP_"))}
         env.update(TEMP=folder, TMP=folder, TMPDIR=folder, PYTHONDONTWRITEBYTECODE="1", PYTHONNOUSERSITE="1")
         env.update(PIP_CONFIG_FILE=os.devnull, PIP_NO_INDEX="1", PIP_DISABLE_PIP_VERSION_CHECK="1", PIP_NO_CACHE_DIR="1")
@@ -182,6 +198,7 @@ def isolated_profile():
             directory = pathlib.Path(folder) / key.lower()
             directory.mkdir()
             env[f"BLENDER_USER_{key}"] = str(directory)
+        (pathlib.Path(folder) / "scripts" / "addons").mkdir()
         yield env
 
 
@@ -190,7 +207,7 @@ def _run_phase(blender, script, zip_path, env):
     try:
         result = subprocess.run(
             [blender, "--background", "--factory-startup", "--disable-autoexec", *offline_flags(blender),
-             "--python-exit-code", "1", "--python", str(script), "--", "--zip", str(zip_path)],
+             "--python-exit-code", "1", "--python", str(script), "--", "--profile", env["TEMP"], "--zip", str(zip_path)],
             env=env,
             capture_output=True,
             encoding="utf-8",
@@ -201,8 +218,8 @@ def _run_phase(blender, script, zip_path, env):
     except subprocess.TimeoutExpired as exc:
         partial = "".join(part.decode(errors="replace") if isinstance(part, bytes) else (part or "") for part in (exc.stdout, exc.stderr))
         return None, partial + f"\n[ERROR] Deployment process timed out: {exc}\n"
-    except OSError as exc:
-        return None, f"[ERROR] Could not start deployment process: {exc}\n"
+    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+        return None, f"\n[ERROR] Could not start deployment process: {exc}\n"
 
 
 def _print_summary(*phases):
@@ -226,37 +243,39 @@ def _run_tests(blender, zip_path):
     print(f"\nBlender : {blender}")
     print(f"Zip     : {zip_path}")
 
+    phases = []
     with isolated_profile() as env:
-        print("\n--- PHASE 1 ---")
-        rc1, out1 = _run_phase(blender, _PHASE1_SCRIPT, zip_path, env)
-        print(out1)
-        r1 = evaluate_blender_output(out1, rc1, script=_PHASE1_SCRIPT.name)
-
-        print("\n--- PHASE 2 ---")
-        rc2, out2 = _run_phase(blender, _PHASE2_SCRIPT, zip_path, env)
-        print(out2)
-        r2 = evaluate_blender_output(out2, rc2, script=_PHASE2_SCRIPT.name)
-
-    phases = (("PHASE_1", r1), ("PHASE_2", r2))
+        for number, script in enumerate((_PHASE1_SCRIPT, _PHASE2_SCRIPT), 1):
+            print(f"\n--- PHASE {number} ---")
+            rc, output = _run_phase(blender, script, zip_path, env)
+            print(output)
+            results = evaluate_blender_output(output, rc, script=script.name)
+            name = f"PHASE_{number}"
+            phases.append((name, results))
+            if not results.ok:
+                _print_summary(*phases)
+                print(f"[ERROR] {name} did not pass: returncode={rc}, passed={results.passed}, failed={results.failed}")
+                return 1
     _print_summary(*phases)
-
-    ok = True
-    for (name, results), rc in zip(phases, (rc1, rc2)):
-        if not results.ok:
-            print(f"[ERROR] {name} did not pass: returncode={rc}, passed={results.passed}, failed={results.failed}")
-            ok = False
-    return 0 if ok else 1
+    return 0
 
 
 def _run_install(blender, zip_path, *, env=None):
     print(f"\nBlender : {blender}")
     print(f"Zip     : {zip_path}")
-    isolated_flags = ("--disable-autoexec", *offline_flags(blender)) if env is not None else ()
+    # Check the executable before uninstalling a working legacy add-on.
+    try:
+        blender_version(blender)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        print(f"[ERROR] Cannot install: {exc}")
+        return 1
+    isolated_flags = ("--disable-autoexec", "--offline-mode") if env is not None else ()
+    target = ("--profile", env["TEMP"]) if env is not None else ("--user-install",)
 
     # Load saved preferences so uninstall can disable the add-on before deleting its files.
     print("\n--- UNINSTALL ---")
     result_u = subprocess.run(
-        [blender, "--background", *isolated_flags, "--python-exit-code", "1", "--python", str(_UNINSTALL_SCRIPT)],
+        [blender, "--background", *isolated_flags, "--python-exit-code", "1", "--python", str(_UNINSTALL_SCRIPT), "--", *target],
         env=env,
         capture_output=True,
         encoding="utf-8",
@@ -269,11 +288,14 @@ def _run_install(blender, zip_path, *, env=None):
         print(f"  [FAIL] Uninstall subprocess exited with code {result_u.returncode}")
     r_u = evaluate_blender_output(out_u, result_u.returncode, script=_UNINSTALL_SCRIPT.name)
 
+    if not r_u.ok:
+        _print_summary(("UNINSTALL", r_u))
+        return 1
+
     # Load saved preferences so the install script can persist the enabled add-on.
-    # The install step runs even if the uninstall step reported failure.
     print("\n--- INSTALL ---")
     result_i = subprocess.run(
-        [blender, "--background", *isolated_flags, "--python-exit-code", "1", "--python", str(_INSTALL_SCRIPT), "--", "--zip", str(zip_path)],
+        [blender, "--background", *isolated_flags, "--python-exit-code", "1", "--python", str(_INSTALL_SCRIPT), "--", *target, "--zip", str(zip_path)],
         env=env,
         capture_output=True,
         encoding="utf-8",
@@ -286,30 +308,50 @@ def _run_install(blender, zip_path, *, env=None):
         print(f"  [FAIL] Install subprocess exited with code {result_i.returncode}")
     r_i = evaluate_blender_output(out_i, result_i.returncode, script=_INSTALL_SCRIPT.name)
 
-    # Try to remove stale bytecode. Timestamp-based caches can appear valid
-    # when replacement source files have the same timestamp and size.
-    if env is None:
-        addons_dir = pathlib.Path.home() / "AppData" / "Roaming" / "Blender Foundation" / "Blender"
-        for pyc_dir in addons_dir.glob("*/scripts/addons/elastic_fit/__pycache__"):
-            shutil.rmtree(pyc_dir, ignore_errors=True)
-            print(f"  Cleared __pycache__: {pyc_dir}")
-
     _print_summary(("UNINSTALL", r_u), ("INSTALL", r_i))
-    return 0 if r_u.ok and r_i.ok else 1
+    return 0 if r_i.ok else 1
+
+
+def _test_archive(args, zip_path):
+    # Read the package, not its filename, before probing or launching Blender.
+    member = "elastic_fit/__init__.py"
+    try:
+        with zipfile.ZipFile(zip_path) as archive:
+            if sum(entry.filename == member for entry in archive.infolist()) != 1:
+                raise ValueError(f"Expected exactly one {member}")
+            source = archive.read(member).decode("utf-8")
+        minimum = parse_bl_info_tuple("blender", source, f"{zip_path}:{member}")
+    except (OSError, ValueError, SyntaxError, RuntimeError, zipfile.BadZipFile) as exc:
+        print(f"ERROR: Cannot read the Blender minimum from {zip_path}: {exc}")
+        return 1
+
+    if minimum < _read_bl_info_tuple("blender"):
+        print(f"ERROR: Cannot test legacy ZIP {zip_path}. {_DEPLOYMENT_SCOPE}\n{_LEGACY_INSTALL}")
+        return 1
+
+    blender = _find_blender(getattr(args, "blender", None))
+    if not blender:
+        print("ERROR: Blender not found.\n  Set BLENDER_PATH environment variable or pass --blender <exe>.")
+        return 1
+
+    try:
+        version = blender_version(blender)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        print(f"ERROR: Cannot run deployment tests: {exc}")
+        return 1
+    if version < minimum:
+        print(
+            f"ERROR: {zip_path} requires Blender {'.'.join(map(str, minimum))} or later. "
+            f"Found Blender {'.'.join(map(str, version))}."
+        )
+        return 1
+
+    return _run_tests(blender, zip_path)
 
 
 def cmd_build(args):
     version = _read_version()
     nightly = getattr(args, "nightly", False)
-
-    wheels_dir = _ADDON_DIR / "wheels"
-    bundled_wheels = list(wheels_dir.glob("pykdtree-*.whl")) if wheels_dir.is_dir() else []
-    if not bundled_wheels:
-        print(
-            "WARNING: elastic_fit/wheels/ contains no pykdtree wheels.\n"
-            "         Run: python tools/fetch_wheels.py\n"
-            "         then commit the downloaded .whl files before building."
-        )
 
     members = None
     if args.native_dir:
@@ -336,12 +378,7 @@ def cmd_build(args):
     if args.skip_test:
         return 0
 
-    blender = _find_blender(getattr(args, "blender", None))
-    if not blender:
-        print("ERROR: Blender not found.\n  Set BLENDER_PATH environment variable or pass --blender <exe>.")
-        return 1
-
-    return _run_tests(blender, zip_path)
+    return _test_archive(args, zip_path)
 
 
 def cmd_select(args):
@@ -378,12 +415,7 @@ def cmd_select(args):
         print(f"Selected: {zip_path}")
         return 0
 
-    blender = _find_blender(getattr(args, "blender", None))
-    if not blender:
-        print("ERROR: Blender not found.\n  Set BLENDER_PATH environment variable or pass --blender <exe>.")
-        return 1
-
-    return _run_tests(blender, zip_path)
+    return _test_archive(args, zip_path)
 
 
 def cmd_install(args):
@@ -424,7 +456,7 @@ def cmd_verify_tag(args):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Elastic Clothing Fit: standalone deployment tool")
+    parser = argparse.ArgumentParser(description=f"Elastic Clothing Fit: standalone deployment tool. {_DEPLOYMENT_SCOPE}")
     parser.add_argument(
         "--blender",
         metavar="EXE",
@@ -445,9 +477,13 @@ def main():
         help="Write the archive's SHA256 and BLENDER_MIN release notes to PATH",
     )
 
-    select_p = sub.add_parser("select", help="Select an existing zip and run deployment test")
-    select_p.add_argument("--zip", metavar="PATH", help="Use this zip directly (skips interactive prompt)")
-    select_p.add_argument("--skip-test", action="store_true", dest="skip_test", help="Select zip only, skip deployment test")
+    select_p = sub.add_parser(
+        "select",
+        help="Select an existing ZIP and test the current add-on on Blender 5.2 or later",
+        description=f"{_DEPLOYMENT_SCOPE} {_LEGACY_INSTALL}",
+    )
+    select_p.add_argument("--zip", metavar="PATH", help="Select a ZIP without the interactive prompt")
+    select_p.add_argument("--skip-test", action="store_true", help="Print the selection without checking compatibility or starting Blender")
 
     for command in (build_p, select_p):
         command.add_argument("--blender", metavar="EXE", default=argparse.SUPPRESS, help="Path to the Blender executable")

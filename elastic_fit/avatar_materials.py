@@ -48,7 +48,7 @@ def _require_editable(meshes):
             raise ValueError(f"Make {obj.name} and its mesh local before editing materials.")
         if len(bpy.data.scenes) > 1 and len(obj.users_scene) > 1:
             raise ValueError(f"Make a separate copy of {obj.name} in this scene before editing materials.")
-        if obj.data.users - obj.data.use_fake_user > 1:
+        if saved_fit.data_users(obj) > 1:
             raise ValueError(f"Make the mesh on {obj.name} single-user first.")
 
 
@@ -82,7 +82,7 @@ def _source(socket):
 
 def _repair_plan(material, connect_texture, alpha_mode):
     tree = material.node_tree
-    if not tree or (bpy.app.version < (5, 0, 0) and not material.use_nodes):
+    if not tree:
         return None
     outputs = [node for node in tree.nodes if node.type == "OUTPUT_MATERIAL" and node.is_active_output]
     if len(outputs) != 1:
@@ -105,20 +105,13 @@ def _repair_plan(material, connect_texture, alpha_mode):
     color_link = texture is not None and not base.is_linked
     alpha_link = alpha_mode == "TEXTURE" and texture is not None and not alpha.is_linked
     opaque = alpha_mode == "OPAQUE"
-    use_alpha = alpha_mode == "TEXTURE" and (alpha_link or alpha.is_linked or alpha.default_value < 1)
-    blend = None
-    if not hasattr(material, "surface_render_method"):
-        if opaque and material.blend_method != "OPAQUE":
-            blend = "OPAQUE"
-        elif use_alpha and material.blend_method == "OPAQUE":
-            blend = "HASHED"
-    if not (color_link or alpha_link or blend or (opaque and (alpha.is_linked or alpha.default_value != 1))):
+    if not (color_link or alpha_link or (opaque and (alpha.is_linked or alpha.default_value != 1))):
         return None
-    return shader.name, texture.name if texture else None, color_link, alpha_link, opaque, blend
+    return shader.name, texture.name if texture else None, color_link, alpha_link, opaque
 
 
 def _repair_material(material, plan):
-    shader_name, texture_name, color_link, alpha_link, opaque, blend = plan
+    shader_name, texture_name, color_link, alpha_link, opaque = plan
     tree = material.node_tree
     inputs = tree.nodes[shader_name].inputs
     if color_link:
@@ -129,8 +122,6 @@ def _repair_material(material, plan):
         for link in inputs["Alpha"].links:
             tree.links.remove(link)
         inputs["Alpha"].default_value = 1
-    if blend:
-        material.blend_method = blend
 
 
 def _inward_faces(obj):

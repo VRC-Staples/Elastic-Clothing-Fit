@@ -96,6 +96,9 @@ jobs:
           > [!WARNING]
           > $warning
 
+          This build requires Blender 5.2 or later.
+          For Blender 3.2–5.1, install [ElasticClothingFit-v1.0.6.zip](https://github.com/VRC-Staples/Elastic-Clothing-Fit/releases/download/v1.0.6/ElasticClothingFit-v1.0.6.zip) instead.
+
           Auto-built from \`dev\` @ $SOURCE_SHA
 
           Auto-build Run Status: $run_url/$GITHUB_RUN_ID

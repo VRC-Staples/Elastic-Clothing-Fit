@@ -81,6 +81,19 @@ def fit_slider():
     applied = coordinates(cloth)
     assert np.min(applied[:, 2]) >= 0.00199
     _failed_conversion(cloth, applied)
+    other = bpy.data.scenes.new("Wardrobe")
+    try:
+        other.collection.objects.link(cloth)
+        try:
+            result = bpy.ops.efit.fit_to_shape_key(name='Tailored')
+        except RuntimeError as exc:
+            assert cloth.name in str(exc) and 'scene' in str(exc), exc
+        else:
+            assert result == {'CANCELLED'}
+        assert not cloth.data.shape_keys and fit_session.can_remove(cloth)
+        np.testing.assert_array_equal(coordinates(other.objects[cloth.name]), applied)
+    finally:
+        bpy.data.scenes.remove(other)
     assert bpy.ops.efit.remove() == {'FINISHED'}
     np.testing.assert_array_equal(coordinates(cloth), before)
     assert bpy.ops.efit.fit() == {'FINISHED'}

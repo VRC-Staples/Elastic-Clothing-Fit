@@ -84,11 +84,14 @@ def _hotfix(tag: str, archive: Path, notes: str) -> None:
 
 
 def _release_notes(tag: str, archive_name: str, verified_notes: str) -> str:
+    minimum = verified_notes.partition("BLENDER_MIN=")[2].strip()
     return (
         f"## {tag}\n\n[Read the patch notes](https://github.com/{os.environ['GH_REPO']}/blob/{tag}/PATCH_NOTES.md)\n\n"
-        f"### Installation\n1. Download `{archive_name}`. Do not use the source ZIP.\n"
+        f"### Installation\nRequires Blender {minimum} or later on Windows x64 or Linux x64.\n\n"
+        f"For Blender 3.2 through 5.1, use the [legacy v1.0.6 installer](https://github.com/{os.environ['GH_REPO']}/releases/tag/v1.0.6) instead.\n\n"
+        f"1. Download `{archive_name}`. Do not use the source ZIP.\n"
         "2. In Blender, open **Edit > Preferences > Add-ons**.\n"
-        "3. Open the Add-ons menu and choose **Install from Disk**. In older versions, choose **Install**.\n"
+        "3. Open the Add-ons menu and choose **Install from Disk**.\n"
         "4. Select the downloaded ZIP.\n"
         "5. Enable **.Staples. Elastic Clothing Fit**.\n\n### Verification\n\n"
         f"{verified_notes.rstrip()}"

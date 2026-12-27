@@ -1,18 +1,17 @@
 #!/usr/bin/env python3
 """
-Fetch the pykdtree wheels bundled with Elastic Clothing Fit.
+Fetch the pykdtree host reference and optional Blender fallback wheels.
 
 Run this when bumping the pykdtree version, then commit the updated .whl files.
 
 Usage:
     python tools/fetch_wheels.py [--version X.Y.Z]
 
-The download directory is elastic_fit/wheels/. Commit the wheels so the
-release ZIP includes them. The add-on can install a matching bundled wheel
-without fetching it. It uses mathutils.KDTree when pykdtree is unavailable.
+The download directory is elastic_fit/wheels/. The release ZIP excludes the
+3.11 host reference. Blender can use a compatible 3.13 wheel when available.
 
 Wheel targets:
-    CPython 3.10, 3.11, and 3.13
+    CPython 3.11 and 3.13
     Windows x86_64 (win_amd64)
     Linux x86_64 (manylinux2014_x86_64)
 """
@@ -43,7 +42,7 @@ _wheel_tags = _load_wheel_tags()
 
 _PLATFORM_TAGS = ("win_amd64", "manylinux2014_x86_64")
 
-_PY_TAGS = ["cp310", "cp311", "cp313"]
+_PY_TAGS = ("cp311", "cp313")
 
 
 def _fetch_pypi_meta(package: str, version: str | None) -> tuple[str, list[dict]]:
@@ -76,7 +75,7 @@ def _verified(path: pathlib.Path, info: dict) -> bool:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Fetch the pykdtree wheels bundled with Elastic Clothing Fit.")
+    parser = argparse.ArgumentParser(description="Fetch pykdtree reference and fallback wheels.")
     parser.add_argument("--version", default=None, help="pykdtree version to fetch (default: latest)")
     args = parser.parse_args()
 
@@ -95,9 +94,8 @@ def main() -> None:
         if target in selected:
             raise ValueError(f"More than one wheel matches {target}")
         selected[target] = info
-    # Keep the supported transition wheels, even when a new PyPI release
-    # drops an older Python. CPython 3.13 is not available in every release.
-    required = {(tag, platform) for tag in ("cp310", "cp311") for platform in _PLATFORM_TAGS}
+    # CI requires the host reference. Not every release has CPython 3.13 wheels.
+    required = {("cp311", platform) for platform in _PLATFORM_TAGS}
     previous = list(_WHEELS_DIR.glob("pykdtree-*.whl"))
     required.update(target for path in previous if (target := _target(path.name)))
     if missing := required.difference(selected):

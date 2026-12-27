@@ -21,6 +21,7 @@ class Result:
     skips: list[str] = field(default_factory=list)
     metrics: list[dict] = field(default_factory=list)
     trace: list = field(default_factory=list)
+    regressions: dict[str, str] = field(default_factory=dict)
 
 
 def compare_trace(results, model, implementation):
@@ -99,6 +100,7 @@ def _evidence(key, result):
     if result.status == "Not run":
         return f'<p class="omitted">{title}{status}</p>'
     notes = ''.join(f'<li>{escape(item)}</li>' for item in result.notes)
+    notes += ''.join(f'<li>{escape(claim)}: <code>{escape(case)}</code></li>' for claim, case in result.regressions.items())
     skips = ''.join(f'<p class="skip">{escape(item)}</p>' for item in result.skips)
     text = escape(result.detail)
     body = f'<pre>{text}</pre>' if failure else f'<p>{text}</p>'
@@ -111,11 +113,19 @@ def _coverage(title, rows):
     items = []
     for row in rows:
         names = ", ".join(row["contracts"])
-        groups = ", ".join(row["groups"])
-        gaps = ", ".join(row["missing_or_failed"])
-        skips = ", ".join(row["with_skips"])
-        notice = (" · Missing or failed: " + gaps if gaps else "") + (" · Skips: " + skips if skips else "")
-        items.append(f'<li>{escape(names)}<br><small>{escape(groups)}</small><span class="skip">{escape(notice)}</span></li>')
+        groups = []
+        for key in row["groups"]:
+            label = escape(_TITLES[key])
+            if key in row["not_run"]:
+                groups.append(f'{label} (not run)')
+                continue
+            link = f'<a href="#{key}">{label}</a>'
+            if key in row["failed"]:
+                link += ' <b class="Failed">failed</b>'
+            if key in row["with_skips"]:
+                link += ' <b class="skip">with skips</b>'
+            groups.append(link)
+        items.append(f'<li>{escape(names)}<br><small>{" · ".join(groups)}</small></li>')
     count = sum(len(row["contracts"]) for row in rows)
     return f'<details><summary>{escape(title)} ({count})</summary><ul>{"".join(items)}</ul></details>'
 
@@ -132,8 +142,10 @@ def write_report(folder: Path, results: dict[str, Result]) -> None:
     omitted = len(results) - failed - passed
     skips = sum(len(r.skips) for r in results.values())
     summary = f"{passed} passed · {failed} failed · {omitted} not run · {skips} skip notices"
-    ordered = sorted(results, key=lambda k: {"Failed": 0, "Passed": 1, "Not run": 2}[results[k].status])
-    evidence = ''.join(_evidence(key, results[key]) for key in ordered)
+    evidence = ''.join(_evidence(key, row) for status in ("Failed", "Passed") for key, row in results.items() if row.status == status)
+    if omitted:
+        unselected = ''.join(_evidence(key, row) for key, row in results.items() if row.status == "Not run")
+        evidence += f'<details><summary>Not run ({omitted})</summary>{unselected}</details>'
     metrics = ''.join(_measurements(key, result.metrics) for key, result in results.items() if result.metrics)
     if metrics:
         metrics = f'<div id="garment">{metrics}</div>'
@@ -147,8 +159,8 @@ def write_report(folder: Path, results: dict[str, Result]) -> None:
 {'' if failed else metrics}
 <section id="checks"><h2>Check results</h2>{evidence}</section>{metrics if failed else ''}
 <section id="coverage"><h2>Coverage map</h2>
-<p>Each row lists related checks, not a pass for every control or path. Only the trace comparisons in the results replay model states.
-The private CLI runs locally, outside public CI.</p>{coverage}</section>
+<p>Follow a link to see the check result. “Not run” means this report has no result for that check. It does not mean the check failed.
+A passing group does not verify every control or path. Only trace comparisons replay model states. The private CLI runs locally, outside public CI.</p>{coverage}</section>
 <section id="scope"><h2>What this run covers</h2>
 <p>TLA+ explores finite models. Lean proves exact mathematical statements under assumptions. Neither runs Blender or proves its floating-point results.</p>
 <p>Bounded checks cover the listed inputs. Generated cases and garment samples can expose bugs, but cannot rule out clipping on other outfits.</p>

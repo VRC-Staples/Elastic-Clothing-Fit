@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from itertools import permutations, product
 import json
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import bmesh
 import bpy
@@ -116,8 +117,8 @@ def garment(body, *, loose_points=False):
 def check_trace(body, trace):
     with garment(body) as (clothing, settings):
         state = "original"
-        active_settings = read_mesh(clothing)
-        original_uvs = active_settings[1]
+        original_uvs = read_mesh(clothing)[1]
+        saved = None
         operators = {name: getattr(bpy.ops.efit, name) for name in OPERATIONS if name != "tick"}
         for step, name in enumerate((*trace, "end")):
             prefix = trace[:step]
@@ -136,26 +137,38 @@ def check_trace(body, trace):
                 after = read_mesh(clothing)
                 if name == "fit":
                     assert after[0] != before[0], f"Fit had no effect after {prefix}"
-                    active_settings = before
+                    starting_shape = before
                     state = "preview"
                 elif name == "preview_apply":
                     assert after == before, f"Apply altered the unsmoothed Preview after {prefix}"
+                    saved = starting_shape
                     state = "applied"
+                elif name == "preview_cancel":
+                    assert after == starting_shape, f"Cancel did not restore exact pre-Fit coordinates and UVs after {prefix}"
+                    state = "original" if saved is None else "applied"
                 else:
-                    assert after == active_settings, f"{name} did not restore exact pre-Fit coordinates and UVs after {prefix}"
+                    assert after == saved, f"Remove Fit did not restore the last applied fit's originals after {prefix}"
+                    saved = None
                     state = "original"
             assert after[1] == original_uvs, f"{name} changed UVs after {prefix}"
 
 
 def check_refit_remove(body):
-    # FitLifecycle.SavedFitBound and OriginalsRestored: the second Publish
-    # replaces the restoration point. This five-command path exceeds TRACE_LENGTH.
+    # A cancelled re-fit keeps the previous recovery point. Only Apply replaces it.
     # UV buffers are a Blender-only observation, not modeled coordinate tokens.
     states = []
 
+    def observe():
+        if bpy.ops.efit.preview_apply.poll():
+            states.append("preview")
+        elif bpy.ops.efit.remove.poll():
+            states.append("applied" if bpy.ops.efit.fit.poll() else "interrupted")
+        else:
+            states.append("original")
+
     def execute(operation):
         assert operation() == {"FINISHED"}
-        states.append("preview" if bpy.ops.efit.preview_apply.poll() else "applied" if bpy.ops.efit.remove.poll() else "original")
+        observe()
 
     with garment(body) as (clothing, _):
         original = read_mesh(clothing)
@@ -173,12 +186,27 @@ def check_refit_remove(body):
         preview = read_mesh(clothing)
         assert preview[0] not in (original[0], applied[0]) and preview[1] == before_refit[1]
 
-        # Make Preserve UVs observable: Apply must recover the second Fit's UVs,
+        execute(bpy.ops.efit.preview_cancel)
+        assert read_mesh(clothing) == before_refit and bpy.ops.efit.remove.poll()
+        execute(bpy.ops.efit.fit)
+        assert read_mesh(clothing) == preview
+
+        # Losing the live session alone cannot modify either recovery point.
+        # The pipeline suite also exercises Blender's real file boundary.
+        fit_session.retire()
+        observe()
+        assert read_mesh(clothing) == preview and not bpy.ops.efit.fit.poll()
+        execute(bpy.ops.efit.remove)
+        assert read_mesh(clothing) == before_refit and bpy.ops.efit.remove.poll()
+        execute(bpy.ops.efit.fit)
+        assert read_mesh(clothing) == preview
+
+        # Make Preserve UVs observable: Apply must recover the re-fit's UVs,
         # not keep this edit or restore the first Fit's map.
         mesh.uv_layers["Contract UV"].data.foreach_set("uv", np.zeros(len(mesh.loops) * 2, dtype=np.float32))
         assert read_mesh(clothing)[1] not in (original[1], before_refit[1])
         execute(bpy.ops.efit.preview_apply)
-        assert read_mesh(clothing) == preview, "Re-fit Apply must keep Preview coordinates and recover the second Fit's UVs"
+        assert read_mesh(clothing) == preview, "Re-fit Apply must keep Preview coordinates and recover the re-fit's UVs"
         execute(bpy.ops.efit.remove)
         print("@@ECF_TRACE@@ " + json.dumps({"states": states}))
         assert read_mesh(clothing) == before_refit, "Remove Fit must return to the exact shape and UVs immediately before re-fitting"
@@ -236,8 +264,116 @@ def check_preview_owner(body):
         settings.fit_amount = 0.25
         mesh.name = "Renamed during Preview"
         assert bpy.ops.efit.preview_apply() == {"FINISHED"}
+        old_name = mesh.name
+        mesh.name = "Renamed after Apply"
+        assert bpy.ops.efit.remove.poll()
+        copy = mesh.copy()
+        try:
+            copy.name = old_name
+            clothing.data = copy
+            fitted = read_mesh(clothing)
+            assert not bpy.ops.efit.remove.poll() and not fit_session.remove(clothing)
+            assert read_mesh(clothing) == fitted
+        finally:
+            clothing.data = mesh
+            bpy.data.meshes.remove(copy)
         assert bpy.ops.efit.remove() == {"FINISHED"}
         assert read_mesh(clothing) == original
+
+
+def check_scene_sharing(body):
+    with garment(body) as (clothing, settings):
+        original = read_mesh(clothing)
+        other = bpy.data.scenes.new("Wardrobe")
+        try:
+            other.collection.objects.link(clothing)
+            try:
+                result = bpy.ops.efit.fit()
+            except RuntimeError as exc:
+                assert clothing.name in str(exc) and "scene" in str(exc), exc
+            else:
+                assert result == {"CANCELLED"}
+            assert not fit_session.has_live_preview() and read_mesh(clothing) == original
+            other.collection.objects.unlink(clothing)
+            assert bpy.ops.efit.fit() == {"FINISHED"}
+            live = read_mesh(clothing)
+            assert live != original
+            other.collection.objects.link(clothing)
+            assert bpy.ops.efit.preview_apply() == {"CANCELLED"}
+            settings.fit_amount = 0.75
+            settings.smooth_iterations = 3
+            assert read_mesh(other.objects[clothing.name]) == live and not clothing.modifiers
+            # Moving rather than linking leaves a single scene user, but not the Preview owner.
+            collection = bpy.context.scene.collection
+            collection.objects.unlink(clothing)
+            settings.fit_amount = 0
+            assert read_mesh(other.objects[clothing.name]) == live and not clothing.modifiers
+            collection.objects.link(clothing)
+            assert bpy.ops.efit.preview_cancel() == {"FINISHED"}
+            assert read_mesh(other.objects[clothing.name]) == original
+            assert not fit_session.has_live_preview() and not bpy.ops.efit.remove.poll()
+        finally:
+            bpy.data.scenes.remove(other)
+
+
+def check_pending_distance(body):
+    with garment(body) as (clothing, settings):
+        area = next(a for a in bpy.context.screen.areas if a.type == "VIEW_3D")
+        sidebar = next(r for r in area.regions if r.type == "UI")
+        timers = bpy.app.timers
+
+        def queue(*offsets):
+            # Observe real Blender registrations without yielding to the event loop.
+            before = read_mesh(clothing)
+            with patch.object(timers, "register", wraps=timers.register) as register:
+                with bpy.context.temp_override(area=area, region=sidebar):
+                    for offset in offsets:
+                        settings.offset = offset
+                        assert read_mesh(clothing) == before, "A sidebar edit wrote coordinates before the timer ran"
+            pending = {args[0] for args, _ in register.call_args_list if timers.is_registered(args[0])}
+            assert len(pending) == 1, f"Expected one pending Preview callback for {offsets}, got {len(pending)}"
+            return pending.pop()
+
+        original = read_mesh(clothing)
+        assert bpy.ops.efit.fit() == {"FINISHED"}
+        initial = read_mesh(clothing)
+        callback = queue(0.04, 0.06)
+        assert bpy.ops.efit.preview_apply() == {"CANCELLED"}
+        assert bpy.ops.efit.preview_cancel() == {"FINISHED"}
+        assert not timers.is_registered(callback) and read_mesh(clothing) == original
+
+        assert bpy.ops.efit.fit() == {"FINISHED"}
+        target = read_mesh(clothing)
+        assert target != initial
+        callback = queue(0.03)
+        settings.offset = 0.06
+        assert not timers.is_registered(callback)
+        assert bpy.ops.efit.preview_apply() == {"FINISHED"}
+        assert read_mesh(clothing) == target
+
+        assert bpy.ops.efit.remove() == {"FINISHED"}
+        passes = settings.disp_smooth_passes
+        settings.disp_smooth_passes = 0
+        try:
+            assert bpy.ops.efit.fit() == {"FINISHED"}
+            before = read_mesh(clothing)
+            callback = queue(0.04, 0.08)
+            assert bpy.ops.efit.preview_apply() == {"CANCELLED"}
+            assert read_mesh(clothing) == before and timers.is_registered(callback)
+            timers.unregister(callback)
+            assert callback() is None, "The completed Preview burst scheduled another tick"
+
+            # Corresponding icosahedron corners lie on the same ray. At half
+            # Fit Amount the radius is halfway from 1.25 to the final 1 + gap.
+            preview = read_mesh(clothing)
+            radii = np.linalg.norm(np.frombuffer(preview[0], dtype=np.float32).reshape(-1, 3), axis=1)
+            expected = (1.25 + 1.0 + 0.08) / 2
+            assert np.allclose(radii, expected, rtol=0, atol=2e-5), f"Queued Preview missed the last gap: radii {radii}, expected {expected}"
+            assert preview[1] == original[1]
+            assert bpy.ops.efit.preview_apply() == {"FINISHED"}, "The completed Preview burst still blocked Apply"
+            assert read_mesh(clothing) == preview
+        finally:
+            settings.disp_smooth_passes = passes
 
 
 def check_preview_blockers(body):
@@ -341,6 +477,8 @@ def check_lifecycle() -> int:
         check_refit_remove(body)
         check_recovery(body)
         check_preview_owner(body)
+        check_scene_sharing(body)
+        check_pending_distance(body)
         check_preview_blockers(body)
         check_smoothing_order(body)
         check_empty_group(body)

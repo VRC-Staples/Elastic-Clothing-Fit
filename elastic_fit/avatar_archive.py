@@ -12,7 +12,7 @@ from bpy.types import Operator
 from bpy_extras.io_utils import ImportHelper
 
 from . import avatar_import
-from .avatar_mesh import _AvatarOperation
+from .avatar_mesh import InputConflict, _AvatarOperation
 
 
 def _unpack(archive, folder, member):
@@ -45,7 +45,7 @@ def _unpack(archive, folder, member):
     if not member and len(models) == 1:
         member = models[0]
     if member not in models:
-        raise ValueError('Specify the model path inside the ZIP. Choices: ' + ', '.join(models[:6]))
+        raise InputConflict('Enter a Model path from the ZIP: ' + ', '.join(models[:6]), members=models)
     # Stream into new ordinary files only. Never recreate links or executable modes.
     for entry, path in files.values():
         path.parent.mkdir(parents=True, exist_ok=True)

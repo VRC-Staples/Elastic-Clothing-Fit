@@ -4,7 +4,7 @@ import bpy
 from bpy.types import Operator
 
 from .avatar_bones import _edit, _masks, _require_static
-from .avatar_mesh import _AvatarOperation, _require_editable, _require_local
+from .avatar_mesh import InputConflict, _AvatarOperation, _require_editable, _require_local
 
 
 def _bone_names(rig):
@@ -113,6 +113,13 @@ def _require_supported_users(donor):
             raise ValueError(f"Retarget modifiers on '{owner.name}' before merging.")
 
 
+def _binding_conflict(obj, group, bone):
+    raise InputConflict(
+        f"Bone '{bone}' would start moving vertices in '{group}' on '{obj.name}'. Rename the group if it is a mask.",
+        mesh=obj.name, group=group, bone=bone,
+    )
+
+
 def _rename_weights(obj, names, rollback):
     groups = obj.vertex_groups
     changes = [(name, names[name]) for name in groups.keys() if name in names and name != names[name]]
@@ -208,14 +215,17 @@ class EFIT_OT_merge_armatures(_AvatarOperation, Operator):
         active_donor = context.active_object == donor
         children = set()
         bound = {}
-        added = {b.name for b in donor.data.bones if b.use_deform and b.name.lower() not in base_names} if p.merge_bones else set()
+        base_deform = {b.name for b in base.data.bones if b.use_deform}
+        donor_deform = {b.name for b in donor.data.bones if b.use_deform}
+        added = {name for name in donor_deform if name.lower() not in base_names} if p.merge_bones else set()
         for obj in bpy.data.objects:
             child = obj.parent == donor and (p.merge_bones or obj.type == "MESH")
             skins = [m for m in obj.modifiers if m.type == "ARMATURE" and m.object == donor]
             if added and obj.type == "MESH" and any(m.type == "ARMATURE" and m.object == base and m.use_vertex_groups for m in obj.modifiers):
                 conflict = added.intersection(obj.vertex_groups.keys())
                 if conflict:
-                    raise ValueError(f"Rename '{min(conflict)}' on '{obj.name}' before it binds to a new bone.")
+                    group = min(conflict)
+                    _binding_conflict(obj, group, group)
             if not child and not (skins and (p.merge_bones or p.merge_align_first)):
                 continue
             _require_local(obj)
@@ -224,6 +234,13 @@ class EFIT_OT_merge_armatures(_AvatarOperation, Operator):
             if child:
                 children.add(obj)
             if skins:
+                # Alignment can include loose meshes that Reparent never retargets.
+                # Blender binds exact group names, even when we match bones by case.
+                if (p.merge_bones or child) and any(mod.use_vertex_groups for mod in skins):
+                    for group in obj.vertex_groups.keys():
+                        target = names.get(group, group)
+                        if group not in donor_deform and target in base_deform:
+                            _binding_conflict(obj, group, target)
                 bound[obj] = skins
 
         with ExitStack() as rollback:

@@ -1,6 +1,7 @@
 """Object Mode tools for avatar meshes and rest transforms."""
 
 from contextlib import ExitStack
+from contextvars import ContextVar
 
 import bmesh
 import bpy
@@ -11,6 +12,19 @@ import numpy as np
 
 from . import fit_session, geometry, saved_fit
 from .avatar_pose import _BEND, _require_unlocked
+
+
+# Blender returns CANCELLED without the operator report. An automation caller
+# can collect exceptions for one synchronous invocation without scraping stdout.
+operation_errors = ContextVar("ecf_operation_errors", default=None)
+
+
+class InputConflict(ValueError):
+    """A refusal before any scene or file changes, safe to correct and retry."""
+
+    def __init__(self, message, **details):
+        super().__init__(message)
+        self.details = details
 
 
 class _AvatarOperation:
@@ -31,6 +45,9 @@ class _AvatarOperation:
         try:
             message = self.run(context)
         except (OSError, ValueError, RuntimeError) as exc:
+            errors = operation_errors.get()
+            if errors is not None:
+                errors.append(exc)
             self.report({"WARNING"}, str(exc))
             return {"CANCELLED"}
         self.report({"INFO"}, message)
@@ -45,7 +62,7 @@ def _require_local(obj):
 def _require_editable(obj):
     _require_local(obj)
     data = obj.data
-    if data.library or data.override_library or data.users - int(data.use_fake_user) > 1:
+    if data.library or data.override_library or saved_fit.data_users(obj) > 1:
         raise ValueError(f"Make the data of '{obj.name}' local and single-user first.")
     if obj.type == "MESH" and saved_fit.can_restore(obj):
         raise ValueError(f"'{obj.name}' has a Saved fit. Use Remove Fit or edit a separate copy.")
@@ -54,15 +71,8 @@ def _require_editable(obj):
 def _custom_normals(mesh):
     if not mesh.has_custom_normals:
         return None
-    # Before Blender 4.1 the corner collection can exist but be empty
-    # until split normals are calculated, even with custom normals.
-    if hasattr(mesh, "calc_normals_split"):
-        mesh.calc_normals_split()
     normals = np.empty((len(mesh.loops), 3), dtype=np.float32)
-    if hasattr(mesh, "corner_normals"):
-        mesh.corner_normals.foreach_get("vector", normals.ravel())
-    else:
-        mesh.loops.foreach_get("normal", normals.ravel())
+    mesh.corner_normals.foreach_get("vector", normals.ravel())
     return normals
 
 

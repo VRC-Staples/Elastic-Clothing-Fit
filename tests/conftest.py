@@ -1,6 +1,11 @@
 import hashlib
+from importlib import import_module
+from importlib.machinery import ModuleSpec
+from importlib.util import module_from_spec
 import json
 import os as _os
+from pathlib import Path
+import sys
 
 import pytest
 
@@ -10,6 +15,21 @@ collect_ignore = [
     _os.path.join(_os.path.dirname(__file__), "test_deployment_phase2.py"),
     _os.path.join(_os.path.dirname(__file__), "test_deployment_uninstall.py"),
 ]
+
+
+@pytest.fixture(scope="module")
+def candidate_core():
+    """Load the numerical package without importing the Blender add-on entry point."""
+    spec = ModuleSpec("_ecf_candidate_host_tests", loader=None, is_package=True)
+    spec.submodule_search_locations = [str(Path(__file__).resolve().parents[1] / "elastic_fit")]
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setitem(sys.modules, spec.name, module_from_spec(spec))
+        try:
+            yield import_module(f"{spec.name}.candidates")
+        finally:
+            for name in tuple(sys.modules):
+                if name.startswith(f"{spec.name}."):
+                    del sys.modules[name]
 
 
 @pytest.fixture

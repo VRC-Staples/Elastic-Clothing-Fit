@@ -82,7 +82,7 @@ def _source(socket, output):
 
 def _shader(material, mesh):
     tree = material.node_tree
-    if not tree or (bpy.app.version < (5, 0, 0) and not material.use_nodes):
+    if not tree:
         raise ValueError("Enable nodes and use a Principled BSDF.")
     if material.animation_data or tree.animation_data:
         raise ValueError("Remove animation or drivers before creating a static atlas.")
@@ -135,9 +135,7 @@ def _shader(material, mesh):
                      for s in shader.inputs if s != color and not s.is_linked)
     settings = ('use_backface_culling', 'use_backface_culling_shadow', 'use_backface_culling_lightprobe_volume',
                 'use_transparent_shadow', 'use_transparency_overlap', 'use_raytrace_refraction', 'refraction_depth',
-                'alpha_threshold', 'pass_index', 'thickness_mode', 'use_thickness_from_shadow')
-    settings += ('surface_render_method',) if hasattr(material, 'surface_render_method') else (
-        'blend_method', 'shadow_method', 'show_transparent_back', 'use_screen_refraction', 'use_sss_translucency')
+                'alpha_threshold', 'pass_index', 'thickness_mode', 'use_thickness_from_shadow', 'surface_render_method')
     cycles = getattr(material, 'cycles', None)
     key = (alpha.is_linked, texture.interpolation if texture else 'Linear', defaults,
            shader.distribution, shader.subsurface_method, tuple(getattr(material, field, None) for field in settings),

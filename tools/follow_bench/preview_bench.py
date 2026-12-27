@@ -136,7 +136,7 @@ def _garment(bpy, factory, path, index, counts, *, verify=False):
 
 
 def main():
-    if not bpy.app.background or getattr(bpy.app, "online_access", False) or not __debug__:
+    if not bpy.app.background or bpy.app.online_access or not __debug__:
         raise RuntimeError("Run through the offline Blender entry with assertions enabled")
     config = json.loads(Path("run.json").read_text(encoding="utf-8"))
     name = config["backend"]

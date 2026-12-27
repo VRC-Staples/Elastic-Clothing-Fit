@@ -115,19 +115,15 @@ def test_blender_matrix_runs_the_functional_gate_on_the_packaged_archive(workflo
     build = _read_workflow(f".github/workflows/{workflow}.yml")["jobs"][job]
     blender = _read_workflow(build["uses"])["jobs"]["blender"]
     matrix = blender["strategy"]["matrix"]["include"]
-    for platform in ("windows", "linux"):
-        rows = [entry for entry in matrix if entry["platform"] == platform]
-        assert {entry["blender_version"] for entry in rows if entry.get("minimum")} == {"3.2.0"}
-        full = [entry for entry in rows if not entry.get("minimum")]
-        assert {entry["blender_version"] for entry in full} == {"3.6.23", "4.2.19", "5.1.0", "5.2.5"}
-        assert {entry["python"] for entry in full} == {"3.11", "3.12", "3.13", "3.14"}
+    assert sorted((entry["platform"], entry["blender_version"]) for entry in matrix) == [
+        ("linux", "5.2.5"), ("windows", "5.2.5"),
+    ]
     gate_path = "./.github/actions/functional-regression"
     (gate,) = [step for step in blender["steps"] if step.get("uses") == gate_path]
     condition = gate.get("if", "true").strip().removeprefix("${{").removesuffix("}}")
     expression = ast.parse(condition.replace("!", "not ").strip(), mode="eval").body
     for entry in matrix:
-        enabled = _evaluate(expression, {"matrix": {"minimum": False, **entry}})
-        assert enabled == (entry["blender_version"] != "3.2.0")
+        assert _evaluate(expression, {"matrix": entry})
         context = {
             "matrix": entry,
             "github": {"workspace": "/build workspace"},
@@ -165,8 +161,8 @@ def test_rolling_release_keeps_last_download_until_replacement_is_published(bash
         old.touch()
     commands = r'''
     export RUNNER_TEMP=. SOURCE_SHA=current GITHUB_REPOSITORY=local/test GITHUB_RUN_ID=1
-    python3() { echo "SHA256: checked"; }
-    git() { echo "one change"; }
+    python3() { printf 'SHA256: checked\nBLENDER_MIN=5.2.0\n'; }
+    git() { echo "Change BLENDER_MIN=3.2.0 and document SHA256: fields"; }
     gh() {
       case "$1 $2" in
         "api repos/local/test/commits/dev")
@@ -205,8 +201,12 @@ def test_rolling_release_keeps_last_download_until_replacement_is_published(bash
     assert old.exists() == (not published)
     assert (tmp_path / "new.zip").exists() == (published or scenario == "notes-failure")
     if published:
-        assert "current" in (tmp_path / "tag").read_text()
-        assert "SHA256: checked" in (tmp_path / "notes").read_text()
+        assert "current" in (tmp_path / "tag").read_text(encoding="utf-8")
+        notes = (tmp_path / "notes").read_text(encoding="utf-8")
+        assert "SHA256: checked\nBLENDER_MIN=5.2.0" in notes
+        assert notes.count("BLENDER_MIN=") == notes.count("SHA256:") == 1
+        assert "Blender 5.2" in notes and "Blender 3.2–5.1" in notes
+        assert "https://github.com/VRC-Staples/Elastic-Clothing-Fit/releases/download/v1.0.6/ElasticClothingFit-v1.0.6.zip" in notes
     else:
         assert not (tmp_path / "notes").exists()
 

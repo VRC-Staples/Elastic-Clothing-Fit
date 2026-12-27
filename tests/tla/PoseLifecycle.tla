@@ -10,7 +10,7 @@ EXTENDS Integers, FiniteSets
 Rows == 1..3
 Trim == {3}
 Bindings == {{}, {"full"}, {"mask"}, {"inverse"}, {"mask", "inverse"}}
-NoCopy == [mesh |-> "none", keyData |-> "none"]
+NoCopy == [mesh |-> "none", keyData |-> "none", solo |-> FALSE]
 EmptyKey == [relative |-> "none", value |-> 0, points |-> <<>>]
 
 VARIABLES input, phase, report, meshes, keys, duplicate, drift, blocked
@@ -55,7 +55,7 @@ CanMap ==
 Request ==
     /\ phase = "idle" /\ Visible
     /\ IF CanMap /\ Violations(input.margin) > 0
-       THEN /\ phase' = "staged" /\ duplicate' = [mesh |-> "copy", keyData |-> "copy"]
+       THEN /\ phase' = "staged" /\ duplicate' = [mesh |-> "copy", keyData |-> "copy", solo |-> input.context = "soloKey"]
             /\ meshes' = [meshes EXCEPT !.copy = meshes.cloth]
             /\ keys' = [keys EXCEPT !.copy = [keys.cloth EXCEPT !.kind = "relative"]]
        ELSE /\ phase' = "refused" /\ UNCHANGED scene
@@ -73,12 +73,14 @@ WriteKey ==
        IN keys' = [keys EXCEPT ![duplicate.keyData].pose =
                         [relative |-> "Basis", value |-> 1, points |-> points]]
     /\ drift' \in {0, 1} /\ blocked' \in BOOLEAN
-    /\ UNCHANGED <<meshes, duplicate, report>>
+    /\ duplicate' = [duplicate EXCEPT !.solo = FALSE]
+    /\ UNCHANGED <<meshes, report>>
 
 Height(i) ==
     LET k == keys[duplicate.keyData]
         delta == k.pose.points[i] - k.basis
-    IN input.height + Sign(i) * (k.mix - keys.cloth.mix + k.pose.value * delta) + drift
+        displayed == IF duplicate.solo THEN 1 ELSE k.pose.value
+    IN input.height + Sign(i) * (k.mix - keys.cloth.mix + displayed * delta) + drift
 
 Verify ==
     /\ phase = "written"
@@ -104,15 +106,16 @@ Next ==
           /\ UNCHANGED <<phase, report, scene, readback>>
 
 \* Check the report against the mask's truth table, not the weight loop.
+DrivenRows ==
+    input.weights \cap (CASE input.bindings = {} -> {}
+                          [] input.bindings = {"mask"} -> {3}
+                          [] input.bindings = {"inverse"} -> {1, 2}
+                          [] OTHER -> Rows)
 Diagnosis ==
     phase = "diagnosed" =>
-        LET covered == CASE input.bindings = {"mask"} -> {3}
-                         [] input.bindings = {"inverse"} -> {1, 2}
-                         [] OTHER -> Rows
-        IN /\ report.contact = IF input.height \in {-1, 0} THEN 1 ELSE 0
-           /\ report.near = IF input.height = 1 /\ input.margin = 2 THEN 1 ELSE 0
-           /\ report.missing = IF input.bindings = {} THEN -1
-                                ELSE 3 - Cardinality(covered \cap input.weights)
+        /\ report.contact = IF input.height \in {-1, 0} THEN 1 ELSE 0
+        /\ report.near = IF input.height = 1 /\ input.margin = 2 THEN 1 ELSE 0
+        /\ report.missing = IF input.bindings = {} THEN -1 ELSE 3 - Cardinality(DrivenRows)
 
 SourceIntact ==
     /\ meshes.cloth = InitialMeshes.cloth /\ keys.cloth = InitialKeys.cloth
@@ -130,12 +133,18 @@ CopyOwnership ==
            /\ input.context = "ready" \/ (input.context = "soloKey" /\ input.kind = "bare")
            /\ input.kind # "absolute"
            /\ input.height <= 0 \/ input.height < input.margin
-           /\ duplicate = [mesh |-> "copy", keyData |-> "copy"]
+           /\ duplicate.mesh = "copy" /\ duplicate.keyData = "copy"
            /\ meshes.copy = InitialMeshes.cloth
            /\ keys.copy.kind = "relative"
            /\ keys.copy.basis = InitialKeys.cloth.basis /\ keys.copy.mix = InitialKeys.cloth.mix
 
 CorrectiveResult ==
+    \* Opposite errors in the inverse and the readback can cancel each other.
+    /\ phase = "written" =>
+           \A i \in Rows :
+              LET travel == input.margin + 1 - input.height
+              IN keys.copy.pose.points[i] = InitialKeys.cloth.basis +
+                                            (IF i \in DrivenRows THEN -travel ELSE travel)
     /\ phase = "rollback" => blocked \/ drift # 0
     /\ phase \in {"published", "disabled"} =>
            /\ ~blocked /\ drift = 0 /\ keys.copy.pose.relative = "Basis"

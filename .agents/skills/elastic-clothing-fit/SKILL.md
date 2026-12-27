@@ -15,14 +15,14 @@ Use host CPython 3.11–3.14 with compatible test dependencies. The pinned Linux
 python -B tools/check_project_contracts.py --blender "PATH_TO_BLENDER"
 ```
 
-Choose Blender independently of the host interpreter. CI targets 3.6.23, 4.2.19, 5.1.0 and 5.2.5. The runner uses background workers and adds `--offline-mode` on Blender 4.2 and later. Omit `--blender` if `BLENDER_PATH` or `PATH` selects it. Full runs write `index.html`, `results.json` and logs under `artifacts/verification/`. For a narrow run, repeat `--check GROUP`. Pass a new `--log-dir PATH` to keep its evidence. The runner never overwrites an earlier report.
+Select Blender 5.2 or later independently of the host interpreter. CI uses Blender 5.2.5 on Windows and Linux. Background workers require `--offline-mode`. Omit `--blender` if `BLENDER_PATH` or `PATH` selects it. Full runs write `index.html`, `results.json` and logs under `artifacts/verification/`. For a narrow run, repeat `--check GROUP`. Pass a new `--log-dir PATH` to keep its evidence. The runner never overwrites an earlier report.
 
 ## Prerequisites by group
 
 Only prepare missing tools with permission. None belong in the add-on ZIP. The runner does not download them.
 
 - `--models` selects every TLA+ model. Add `--check GROUP` for production checks. Use Java 17 on `PATH`. The runner uses `tools/tla2tools.jar` from [upstream build 49699245618](https://github.com/tlaplus/tlaplus/actions/runs/49699245618). The upstream `v1.8.0` download changes between builds. Set `TLA2TOOLS_JAR` only to an identical copy. The runner checks its SHA-256 and rejects missing or unregistered model pairs.
-- `lean`: [Lean 4.24.0](https://github.com/leanprover/lean4/releases/tag/v4.24.0) with Std. Set `ECF_LEAN` to the absolute executable path or put `lean` on `PATH`. The local Windows copy under `.venv/verification/lean-4.24.0-windows/bin/` takes precedence over `PATH`.
+- `lean`: Use Elan with the repository's `lean-toolchain` and Std. To override it, set `ECF_LEAN` to the matching executable. The runner prefers `.venv/verification/lean-<version>-windows/bin/lean.exe` over `PATH`.
 - `properties`: Install NumPy in the host environment. Use `python -m pip install --require-hashes --only-binary=:all: -r .github/requirements-verification.txt` for Hypothesis. Build the host library with `python -B tools/build_native.py --output dist/native` using Rust 1.95 and the locked crates. Rebuild after native changes. For another trusted build, pass `--native-dir PATH` to the verification command. Never run a third-party library on the strength of its own manifest.
 - `controls`, `fit`, `geometry`, `quality`, `blender-suites`: use Blender with its bundled NumPy. A full run includes Rust in the source suites. For `--check blender-suites` alone, pass `--native-dir dist/native` for Rust or omit it for Blender's fallback only. The groups `updater` and `release` need only Python.
 - `host`: use pytest, PyYAML and NumPy. The runner excludes private agent CLI tests and Blender deployment entry points.

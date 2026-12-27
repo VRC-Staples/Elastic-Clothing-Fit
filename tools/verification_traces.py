@@ -12,9 +12,16 @@ PATHS = {
     'preview-model': (
         'fit', 'TRUE',
         ['phase = "starting" /\\ ~cloth.preview.smooth', 'phase = "started"', 'phase = "idle"',
-         'phase = "applying"', 'phase = "applied"', 'phase = "idle"'] * 2 + ['phase = "removed"'],
-        [2, 5, 8, 11, 13],
-        'IF cloth.preview # NoPreview THEN "preview" ELSE IF cloth.saved # NoSaved THEN "applied" ELSE "original"',
+         'phase = "applying"', 'phase = "applied"', 'phase = "idle"',
+         'phase = "starting" /\\ ~cloth.preview.smooth', 'phase = "started"', 'phase = "idle"',
+         'phase = "cancelled"', 'phase = "idle"',
+         'phase = "starting" /\\ ~cloth.preview.smooth', 'phase = "started"', 'phase = "idle"',
+         'phase = "reopened"', 'phase = "idle"', 'phase = "recovered"', 'phase = "idle"',
+         'phase = "starting" /\\ ~cloth.preview.smooth', 'phase = "started"', 'phase = "idle"',
+         'phase = "applying"', 'phase = "applied"', 'phase = "idle"', 'phase = "removed"'],
+        [2, 5, 8, 10, 13, 15, 17, 20, 23, 25],
+        'IF cloth.preview.scene = "retired" THEN "interrupted" ELSE IF cloth.preview # NoPreview THEN "preview" '
+        'ELSE IF cloth.saved # NoSaved THEN "applied" ELSE "original"',
     ),
     'controls-model': (
         'controls', '~shared', ['last = "clear"', 'last = "fit"', 'history = "undo"', 'history = "redo"'],
@@ -40,7 +47,7 @@ def prepare_replay(work, module, name):
     if name == 'release-model':
         # Take one representative of each report independent of build metadata.
         content = r'''EXTENDS ReleaseGate, TLC
-ReplayInit == Init /\ archive = "A" /\ notes.digest = "A" /\ notes.minimum = 3
+ReplayInit == Init /\ archive = "A" /\ notes.digest = "A" /\ notes.minimum = <<5, 2, 0>>
 Step == UNCHANGED vars
 Fields(r) == <<r.name, r.passed, r.failed, r.status>>
 Observe == PrintT(<<"ECF",setup,Fields(rows[1]),Fields(rows[2]),header,IF Report THEN 1 ELSE 0>>)

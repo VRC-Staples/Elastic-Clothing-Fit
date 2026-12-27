@@ -163,8 +163,6 @@ def import_smd(context, path):
     for corner, uv in zip(layer.data, uvs):
         corner.uv = uv
     mesh.normals_split_custom_set(normals)
-    if hasattr(mesh, 'use_auto_smooth'):
-        mesh.use_auto_smooth = True
     groups = {}
     for (_, weights), row in vertices.items():
         for index, weight in weights:

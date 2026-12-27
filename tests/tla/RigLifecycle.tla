@@ -147,7 +147,7 @@ Setup(parts) ==
 \* channels can be configured between tests. Reset only touches saved ones.
 Test(target) ==
     /\ data.enabled # {}
-    /\ Begin("tested", [data EXCEPT
+    /\ Begin(IF target = 0 THEN "neutralTest" ELSE "activeTest", [data EXCEPT
         !.saved = [c \in Channels |-> IF c \in data.enabled /\ data.saved[c] = -1
                    THEN data.value[c] ELSE data.saved[c]],
         !.value = [c \in Channels |-> IF c \in data.enabled THEN target ELSE data.value[c]]])
@@ -270,7 +270,10 @@ Tracking ==
 FirstTestRestored ==
     family = "face" =>
       \A c \in Channels :
-        /\ phase = "tested" /\ c \in before.enabled => data.saved[c] # -1
+        /\ phase \in {"neutralTest", "activeTest"} =>
+              IF c \in before.enabled
+              THEN data.saved[c] # -1 /\ data.value[c] = (IF phase = "neutralTest" THEN 0 ELSE 2)
+              ELSE data.value[c] = before.value[c]
         /\ before.saved[c] = -1 /\ data.saved[c] # -1 => data.saved[c] = before.value[c]
         /\ before.saved[c] # -1 => IF phase = "restored"
               THEN data.value[c] = before.saved[c] /\ data.saved[c] = -1

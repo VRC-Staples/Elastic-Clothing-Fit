@@ -11,8 +11,6 @@ from elastic_fit import avatar_atlas
 
 def _material(mesh, name):
     material = bpy.data.materials.new(name)
-    if bpy.app.version < (5, 0, 0):
-        material.use_nodes = True
     mesh.materials.append(material)
     return material, _surface(material)
 

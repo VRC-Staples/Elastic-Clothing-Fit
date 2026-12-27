@@ -11,15 +11,10 @@ from tools import blender_runtime
 from tools.verify_run_all_json import DEFAULT_REQUIRED_SUITES, verify_payload
 
 
-@pytest.mark.parametrize(("banner", "flags"), [
-    (b"Blender 3.6.23 LTS\n", ()),
-    (b"Blender 4.1.1\r\n", ()),
-    (b"startup message\nBlender 4.2.0 LTS\n", ("--offline-mode",)),
-    (b"Blender 5.2.5\n", ("--offline-mode",)),
-])
-def test_offline_mode_depends_on_selected_executable(monkeypatch, tmp_path, banner, flags):
+@pytest.mark.parametrize("banner", [b"startup message\nBlender 5.2.0 LTS\n", b"Blender 5.2.5\r\n", b"Blender 6.0.0\n"])
+def test_supported_executables_always_run_offline(monkeypatch, tmp_path, banner):
     monkeypatch.setattr(subprocess, "check_output", lambda *args, **kwargs: banner)
-    assert blender_runtime.offline_flags(tmp_path / "blender") == flags
+    assert blender_runtime.offline_flags(tmp_path / "blender") == ("--offline-mode",)
 
 
 @pytest.fixture
@@ -29,8 +24,8 @@ def runner(monkeypatch, tmp_path, capsys):
     monkeypatch.setattr(run_all.deploy, "_build_zip", lambda _version: tmp_path / "addon.zip")
     (tmp_path / "addon.zip").write_bytes(b"test archive")
     monkeypatch.setattr(run_all.deploy, "_run_install", lambda *_args, **kwargs: 0)
-    monkeypatch.setattr(run_all, "blender_version", lambda _: (4, 1, 1))
-    monkeypatch.setattr(run_all, "offline_flags", lambda _: ())
+    monkeypatch.setattr(run_all, "blender_version", lambda _: (5, 2, 5))
+    monkeypatch.setattr(run_all, "offline_flags", lambda _: ("--offline-mode",))
     healthy_output = "[PASS] a completed check\n" * 40
 
     def invoke(outcomes=None, transport=None, *, extra_args=()):
@@ -123,21 +118,50 @@ def test_installed_receipt_cannot_be_reused_for_different_bytes_or_blender(runne
     report = tmp_path / "result.json"
     monkeypatch.setattr(checks, "blender_version", lambda v: v)
     row = checks.Result()
-    checks._packaged_report(report, row, archive, (4, 1, 1))
+    checks._packaged_report(report, row, archive, (5, 2, 5))
     assert len(row.notes) == len(payload["suites"])
     with pytest.raises(ValueError, match="Blender version"):
-        checks._packaged_report(report, row, archive, (4, 2, 0))
+        checks._packaged_report(report, row, archive, (5, 2, 0))
     report.write_text(json.dumps(payload | {"platform": "linux" if sys.platform == "win32" else "win32"}))
     with pytest.raises(ValueError, match="platform"):
-        checks._packaged_report(report, row, archive, (4, 1, 1))
+        checks._packaged_report(report, row, archive, (5, 2, 5))
     for change in ({"suite_sha256": "0" * 64}, {"programmatic": False}):
         report.write_text(json.dumps(payload | change))
         with pytest.raises(ValueError, match="programmatic"):
-            checks._packaged_report(report, row, archive, (4, 1, 1))
+            checks._packaged_report(report, row, archive, (5, 2, 5))
     report.write_text(json.dumps(payload))
     archive.write_bytes(b"rebuilt with same name")
     with pytest.raises(ValueError, match="archive"):
-        checks._packaged_report(report, row, archive, (4, 1, 1))
+        checks._packaged_report(report, row, archive, (5, 2, 5))
+
+
+def test_regions_require_one_completed_case_per_clearance_claim(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "tools"))
+    import check_project_contracts as checks
+
+    counts = '@@ECF_CONTRACTS@@ {"regional_cases":18,"surface_checks":13}\n'
+    marker = "@@ECF_CLEARANCE_CASES@@ "
+    passed = list(checks.CLEARANCE_CASES.items())
+    first, second, *others = passed
+    swapped = [(first[0], second[1]), (second[0], first[1]), *others]
+
+    def receipt(cases):
+        return marker + json.dumps({"passed": cases}) + "\n"
+
+    complete = receipt(passed[::-1])
+    cases = checks._clearance_cases(counts + complete)
+    assert cases["Clearance.edge_reach"] == "check_projected_edge_reach"
+    for invalid in (
+        "", complete + complete, receipt(passed[1:]), receipt([second, second, *others]),
+        receipt([*passed, first]), receipt(swapped), receipt([(None, first[1]), *passed[1:]]),
+        receipt([("Clearance.unknown", first[1]), *passed[1:]]),
+        receipt([(first[0], "skipped"), *passed[1:]]),
+        marker + json.dumps({"passed": passed, "skipped": [first]}),
+        marker + '{"passed":[],"passed":' + json.dumps(passed) + '}',
+        complete + "  [SKIP] missing fixture\n", "[FAIL] assertion failed\n" + complete,
+    ):
+        with pytest.raises((ValueError, RuntimeError)):
+            checks._clearance_cases(counts + invalid)
 
 
 def test_missing_supplied_archive_does_not_uninstall(runner, monkeypatch, tmp_path):

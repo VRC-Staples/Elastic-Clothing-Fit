@@ -194,7 +194,6 @@ import mathutils
 
 def _check_clipping():
     body = bpy.data.objects[BODY_NAME_LOCAL]
-    to_body = body.matrix_world.inverted() @ cloth.matrix_world
     indices = prepared.fitted_indices
     normals = prepared.body_normals
     if not _assert_true(len(indices) > 0, "Fit publishes fitted vertices"):
@@ -235,23 +234,28 @@ def _check_clipping():
 
         limit = 0.10
 
-    clipping = checked = 0
-    for vi in expected:
-        point = to_body @ cloth.data.vertices[vi].co
-        if np.isfinite(point).all():
-            clipping += int(inside(point))
-            checked += 1
-    _assert_true(checked == len(expected) and checked > 0, f"Checked every expected fitted vertex ({checked}/{len(expected)})")
-    if checked:
-        fraction = clipping / checked
-        _assert_true(fraction <= limit, f"Clipping at fitted vertices: {clipping}/{checked} ({fraction:.1%}) <= {limit:.1%}")
-    if _programmatic:
-        # A chord can enter the body even when both endpoints are outside.
-        vertices = cloth.data.vertices
-        midpoints = ((vertices[a].co + vertices[b].co) * 0.5 for a, b in (edge.vertices for edge in cloth.data.edges))
-        for label, points in (("edge midpoints", midpoints), ("face centers", (face.center for face in cloth.data.polygons))):
-            invalid = sum(not np.isfinite(q).all() or inside(q) for q in (to_body @ point for point in points))
-            _assert_equal(invalid, 0, f"Every fitted {label} sample is finite and outside the body")
+    evaluated = cloth.evaluated_get(bpy.context.evaluated_depsgraph_get())
+    for stage, obj in (("Raw fit", cloth), ("Evaluated Preview", evaluated)):
+        mesh = obj.data
+        to_body = body.matrix_world.inverted() @ obj.matrix_world
+        clipping = checked = 0
+        for vi in expected:
+            point = to_body @ mesh.vertices[vi].co
+            if np.isfinite(point).all():
+                clipping += int(inside(point))
+                checked += 1
+        _assert_true(checked == len(expected) and checked > 0, f"{stage}: checked every fitted vertex ({checked}/{len(expected)})")
+        if checked:
+            fraction = clipping / checked
+            _assert_true(fraction <= limit, f"{stage}: clipping at fitted vertices: {clipping}/{checked} ({fraction:.1%}) <= {limit:.1%}")
+        if _programmatic:
+            # A chord can enter the body even when both endpoints are outside.
+            _assert_true(bool(mesh.edges) and bool(mesh.polygons), f"{stage}: clothing has edges and faces to sample")
+            vertices = mesh.vertices
+            midpoints = ((vertices[a].co + vertices[b].co) * 0.5 for a, b in (edge.vertices for edge in mesh.edges))
+            for label, points in (("edge midpoints", midpoints), ("face centers", (face.center for face in mesh.polygons))):
+                invalid = sum(not np.isfinite(q).all() or inside(q) for q in (to_body @ point for point in points))
+                _assert_equal(invalid, 0, f"{stage}: every {label} sample is finite and outside the body")
 
 
 _check_clipping()
@@ -350,6 +354,7 @@ if _programmatic:
 
     with tempfile.TemporaryDirectory() as directory:
         path = os.path.join(directory, "applied_fit.blend")
+        fit_mesh.name = "Saved fit renamed after Apply"
         bpy.ops.wm.save_as_mainfile(filepath=path, copy=True)
         fit_mesh.edges.add(1)
         fit_mesh.edges[-1].vertices = (0, 2)
@@ -525,7 +530,6 @@ def _check_native_preserve_follow(backend_name, batch_tree):
             observed = np.array([vertex.co[:] for vertex in mesh.vertices])
             label = f"{backend_name}, group offsets={group_offsets}"
             _assert_true(np.array_equal(observed, original), f"{label}: initial follow keeps rounded-away movement zero (preserved {observed[2].tolist()})")
-            fit_session.retire()
             props = bpy.context.scene.efit_props
             for field, value in vars(settings).items():
                 if field != "offset_groups":
@@ -535,9 +539,8 @@ def _check_native_preserve_follow(backend_name, batch_tree):
                 entry = props.offset_groups.add()
                 entry.group_name = group.group_name
                 entry.influence = group.influence
-            with ExitStack() as rollback, saved_fit.stage_preview(precision_cloth, prepared.originals, rollback) as layout:
+            with saved_fit.stage_preview(precision_cloth, prepared.originals) as layout:
                 fit_session._publish(bpy.context, precision_cloth, prepared, layout=layout, strategy=fit_session.Classic(""))
-                rollback.pop_all()
             preview._efit_preview_update(bpy.context)
             error = fit_session.current(bpy.context)[1].status(precision_cloth).error
             _assert_true(not error, f"{label}: preview completes without error ({error})")
@@ -550,6 +553,7 @@ def _check_native_preserve_follow(backend_name, batch_tree):
             _assert_true(
                 np.array_equal(observed[:2, 0], [expected_x, expected_x]), f"{label}: fitted preview coordinates retain the group-offset mesh boundary"
             )
+            fit_session.cancel(bpy.context)
     finally:
         fit_session.retire()
         deps.set_follow_backend(previous_backend)
@@ -558,16 +562,14 @@ def _check_native_preserve_follow(backend_name, batch_tree):
 
 
 def _check_preserved_proxy_boundary():
-    from elastic_fit.pipeline import _pin_preserved_proxy_vertices
+    from elastic_fit.pipeline import _preserved_proxy_mask
 
     originals = [mathutils.Vector((-2, 0, 0)), mathutils.Vector((2, 0, 0))]
     positions = [mathutils.Vector((x, y, z)) for x in range(-4, 5) for y in (-2, 0, 2) for z in (-2, 0, 2)]
-    offset = mathutils.Vector((0, 0, 1))
     for fitted, preserved, sign in ((0, 1, 1), (1, 0, -1)):
-        wrapped = [position + offset for position in positions]
-        _pin_preserved_proxy_vertices(positions, wrapped, originals, [fitted], [preserved])
-        expected = [position if sign * position.x > 0 else position + offset for position in positions]
-        _assert_equal(wrapped, expected, f"preserved proxy vertices stop at the midpoint in direction {sign:+}")
+        pinned = _preserved_proxy_mask(positions, originals, [fitted], [preserved])
+        expected = [sign * position.x > 0 for position in positions]
+        _assert_equal(pinned.tolist(), expected, f"preserved proxy vertices stop at the midpoint in direction {sign:+}")
 
 
 def _check_preserve_follow_backend_switch():
@@ -1220,6 +1222,7 @@ def _check_proxy_at_resolution_boundary():
 def _check_refit_after_apply():
     garment = make_icosphere("ECF_RefitAfterApply", radius=1.25)
     mesh = garment.data
+    duplicate = None
     original = _base_coordinates(garment)
     p.clothing_obj = garment
     p.fit_amount = 0.5
@@ -1248,21 +1251,122 @@ def _check_refit_after_apply():
         _assert_true(np.max(np.linalg.norm(applied - original, axis=1)) > 0.05, "re-fit: first Apply changes the original shape")
         _assert_true(bool(previous_markers), "re-fit: Apply retains vertex identities for Remove Fit")
 
+        duplicate = garment.copy()
+        duplicate.data = duplicate.data.copy()
+        bpy.context.collection.objects.link(duplicate)
+        mesh.use_fake_user = True
+        _assert_true(not saved_fit.can_restore(duplicate), "re-fit: the copy cannot restore the original mesh's Saved fit")
+        duplicate["other_mesh_reference"] = mesh
+        _assert_true(bool(fit_session.clothing_edit_error(garment)), "re-fit: unrelated mesh references still block edits")
+        del duplicate["other_mesh_reference"]
+
         p.fit_amount = 0.0
         _assert_equal(bpy.ops.efit.fit(), {"FINISHED"}, "re-fit: second Fit starts")
-        _assert_true(previous_markers.isdisjoint(_fit_row_markers(mesh)), "re-fit: second Fit removes the replaced fit's markers")
+        _assert_true(previous_markers < _fit_row_markers(mesh), "re-fit: Preview keeps the previous vertex identities alongside its own")
         _assert_true(np.array_equal(_base_coordinates(garment), applied), "re-fit: zero influence keeps the applied shape")
         p.fit_amount = 1.0
         _assert_true(np.max(np.linalg.norm(_base_coordinates(garment) - applied, axis=1)) > 0.05, "re-fit: live controls still change the applied shape")
+        _assert_true(np.array_equal(_base_coordinates(duplicate), applied), "re-fit: the independent copy keeps its applied shape")
         _assert_equal(bpy.ops.efit.preview_cancel(), {"FINISHED"}, "re-fit: second Preview cancels")
         _assert_true(np.array_equal(_base_coordinates(garment), applied), "re-fit: Cancel restores the applied shape, not the original garment")
-        _assert_equal(_fit_row_markers(mesh), set(), "re-fit: Cancel removes the active fit's markers")
+        _assert_equal(_fit_row_markers(mesh), previous_markers, "re-fit: Cancel removes only the new Preview markers")
+        _assert_equal(bpy.ops.efit.remove(), {"FINISHED"}, "re-fit: Cancel retains the earlier Remove Fit action")
+        _assert_true(np.array_equal(_base_coordinates(garment), original), "re-fit: Remove Fit still reaches the untouched garment")
+        _assert_true(np.array_equal(_base_coordinates(duplicate), applied), "re-fit: Remove Fit does not move the independent copy")
+        _assert_equal(_fit_row_markers(mesh), set(), "re-fit: Remove Fit releases the last recovery markers")
     finally:
         if bpy.ops.efit.preview_cancel.poll():
             bpy.ops.efit.preview_cancel()
+        if duplicate is not None:
+            copied_mesh = duplicate.data
+            bpy.data.objects.remove(duplicate, do_unlink=True)
+            if copied_mesh != mesh:
+                bpy.data.meshes.remove(copied_mesh)
         p.clothing_obj = cloth
         bpy.data.objects.remove(garment, do_unlink=True)
         bpy.data.meshes.remove(mesh)
+
+
+def _check_reopened_preview():
+    garment = make_icosphere("ECF_Interrupted", radius=1.25, subdivisions=1)
+    settings = bpy.context.scene.efit_props
+    settings.body_obj = make_icosphere("ECF_RecoveryBody", subdivisions=1)
+    settings.clothing_obj = garment
+    settings.fit_amount = 0.5
+    settings.smooth_iterations = 0
+    settings.post_laplacian = False
+    settings.use_proximity_falloff = False
+    settings.offset = 0.02
+    original = _base_coordinates(garment)
+    with bpy.context.temp_override(window=_win, area=_area, region=_region):
+        _assert_equal(bpy.ops.efit.fit(), {"FINISHED"}, "reopen: first Fit starts")
+        _assert_equal(bpy.ops.efit.preview_apply(), {"FINISHED"}, "reopen: first Fit applies")
+        applied = _base_coordinates(garment)
+        _assert_equal(_start_smoothing_preview(garment), {"FINISHED"}, "reopen: Preview starts over the applied fit")
+        previous_name = next(m.name for m in garment.modifiers if m.type == "CORRECTIVE_SMOOTH")
+        settings.smooth_iterations = 0
+        settings.smooth_iterations = 4
+        # A valid but no longer owned UUID must not be treated as Preview smoothing.
+        foreign = garment.modifiers.new(previous_name, "CORRECTIVE_SMOOTH")
+        foreign.iterations = 11
+        foreign.show_viewport = False
+        owned_name = next(m.name for m in garment.modifiers if m.type == "CORRECTIVE_SMOOTH" and m != foreign)
+        preview = _base_coordinates(garment)
+        _assert_true(not np.array_equal(original, applied) and not np.array_equal(applied, preview), "reopen: all three shapes differ")
+
+    with tempfile.TemporaryDirectory() as directory:
+        path = os.path.join(directory, "unfinished.blend")
+        _assert_equal(bpy.ops.wm.save_as_mainfile(filepath=path, copy=True), {"FINISHED"}, "reopen: file saved during Preview")
+        _assert_equal(bpy.ops.wm.open_mainfile(filepath=path, load_ui=False), {"FINISHED"}, "reopen: unfinished file loaded")
+
+    garment = bpy.context.scene.efit_props.clothing_obj
+    mesh = garment.data
+    _assert_true(np.array_equal(_base_coordinates(garment), preview), "reopen: loading alone does not overwrite the displayed mesh")
+    _assert_true(not bpy.ops.efit.preview_cancel.poll() and not bpy.ops.efit.preview_apply.poll(), "reopen: no stale live controls")
+    _assert_true(not bpy.ops.efit.fit.poll() and not bpy.ops.efit.clear_blockers.poll(), "reopen: recover before replacing Preview")
+    _assert_true(not bpy.ops.efit.fit_to_shape_key.poll(), "reopen: an unfinished Preview cannot be converted into a shape key")
+    _assert_true(bpy.ops.efit.remove.poll(), "reopen: recovery is available")
+
+    copy = mesh.copy()
+    garment.data = copy
+    _assert_true(not bpy.ops.efit.remove.poll() and not fit_session.remove(garment), "reopen: a matching copy cannot claim recovery")
+    garment.data = mesh
+    bpy.data.meshes.remove(copy)
+
+    def refused(reason):
+        stack = [(m.name, m.type, m.iterations) for m in garment.modifiers]
+        try:
+            result = bpy.ops.efit.remove()
+        except RuntimeError as exc:
+            result = {"CANCELLED"} if reason in str(exc) else str(exc)
+        _assert_equal(result, {"CANCELLED"}, f"reopen: refuses recovery with {reason}")
+        _assert_true(np.array_equal(_base_coordinates(garment), preview), f"reopen: {reason} leaves coordinates intact")
+        _assert_equal([(m.name, m.type, m.iterations) for m in garment.modifiers], stack, f"reopen: {reason} leaves all modifiers intact")
+
+    linked = bpy.data.objects.new("ECF_SharedRecovery", mesh)
+    bpy.context.collection.objects.link(linked)
+    refused("single-user")
+    bpy.data.objects.remove(linked, do_unlink=True)
+
+    owned = garment.modifiers[owned_name]
+    owned.iterations = 8
+    refused(owned_name)
+    owned.iterations = 4
+    owned.name = "Renamed by artist"
+    lookalike = garment.modifiers.new(owned_name, owned.type)
+    lookalike.iterations = owned.iterations
+    lookalike.factor = owned.factor
+    refused(owned_name)
+    lookalike.name = "Other smoothing"
+    owned.name = owned_name
+    _assert_equal(bpy.ops.efit.remove(), {"FINISHED"}, "reopen: returning the original modifier allows recovery")
+    _assert_true(np.array_equal(_base_coordinates(garment), applied), "reopen: recovery restores exactly the pre-Preview result")
+    _assert_equal([(m.name, m.iterations) for m in garment.modifiers], [(previous_name, 11), ("Other smoothing", 4)],
+                  "reopen: recovery removes both current effects and preserves unrelated smoothing")
+    _assert_true(bpy.ops.efit.remove.poll(), "reopen: the previous Saved fit is available separately")
+    _assert_equal(bpy.ops.efit.remove(), {"FINISHED"}, "reopen: remove the earlier applied fit")
+    _assert_true(np.array_equal(_base_coordinates(garment), original), "reopen: second removal restores the untouched garment")
+    _assert_true(not bpy.ops.efit.remove.poll() and not _fit_row_markers(mesh), "reopen: no further recovery point remains")
 
 
 if _programmatic:
@@ -1295,6 +1399,9 @@ if _programmatic:
         _check_legacy_remove_refusal()
         _check_saved_fit_loose_order()
         _check_proxy_at_resolution_boundary()
+
+    # Opening the file invalidates every earlier Blender object and window reference.
+    _check_reopened_preview()
 
 print(f"\n=== FIT PIPELINE SUITE {'PASSED' if _failed == 0 else 'FAILED'} ({_failed} failure(s)) ===")
 print("@@ECF_COMPLETE@@ suite_fit_pipeline.py")

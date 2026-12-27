@@ -21,16 +21,17 @@ def _add_key(cloth, name):
 
 def _recover_saved_fit(cloth, original):
     # A failed discard may already have removed the vertex identities.
-    with ExitStack() as rollback, saved_fit.stage_preview(cloth, original.reshape(-1, 3), rollback):
-        rollback.pop_all()
+    with saved_fit.stage_preview(cloth, original.reshape(-1, 3)) as layout:
+        layout.finish_apply(cloth, original)
 
 
 def _convert_saved_fit(cloth, name):
     mesh = cloth.data
     if not name or name == 'Basis' or len(name.encode('utf-8')) > 63:
         raise ValueError('Use a short shape key name other than Basis.')
-    if cloth.library or cloth.override_library or mesh.library or mesh.override_library or mesh.users - mesh.use_fake_user > 1 or mesh.shape_keys:
-        raise ValueError('Use local, single-user clothing without shape keys.')
+    fit_session.require_private_clothing(cloth)
+    if mesh.shape_keys:
+        raise ValueError('Use clothing without shape keys.')
     coords = saved_fit.restore_coordinates(cloth)
     if coords is None:
         raise ValueError('Select clothing with a Saved fit.')
@@ -75,6 +76,9 @@ class EFIT_OT_fit_to_shape_key(bpy.types.Operator):
 
     @classmethod
     def poll(cls, context):
+        if fit_session.needs_recovery(context.active_object):
+            cls.poll_message_set('Recover the unfinished Preview before converting the Saved fit.')
+            return False
         if context.mode != 'OBJECT' or fit_session.has_live_preview() or not fit_session.can_remove(context.active_object):
             cls.poll_message_set('Apply the fit, then select the fitted clothing in Object Mode.')
             return False

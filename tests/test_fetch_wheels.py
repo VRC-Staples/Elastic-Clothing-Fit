@@ -12,13 +12,14 @@ from tools import fetch_wheels
 
 
 @pytest.mark.parametrize("fault", [None, "missing", "corrupt", "truncated"])
-def test_fetch_wheels_includes_standard_python_313_and_preserves_older_targets(monkeypatch, tmp_path, fault):
+def test_fetch_wheels_refreshes_host_and_blender_without_requiring_legacy_python(monkeypatch, tmp_path, fault):
     platforms = (
         "win_amd64",
         "manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64",
     )
-    expected = {f"pykdtree-1.4.3-{python}-{python}-{platform}.whl" for python in ("cp310", "cp311", "cp313") for platform in platforms}
+    expected = {f"pykdtree-1.4.3-{python}-{python}-{platform}.whl" for python in ("cp311", "cp313") for platform in platforms}
     excluded = {
+        "pykdtree-1.4.3-cp310-cp310-win_amd64.whl",
         "pykdtree-1.4.3-cp311-cp311-macosx_13_0_x86_64.whl",
         "pykdtree-1.4.3-cp311-cp311-macosx_14_0_arm64.whl",
         "pykdtree-1.4.3-cp313-cp313t-win_amd64.whl",
@@ -50,7 +51,7 @@ def test_fetch_wheels_includes_standard_python_313_and_preserves_older_targets(m
 
     destination = tmp_path / "wheels"
     destination.mkdir()
-    previous = {"pykdtree-1.4.2-cp311-cp311-win_amd64.whl": b"previous build", "pykdtree-1.4.3-cp310-cp310-win_amd64.whl": b"corrupt cached file"}
+    previous = {"pykdtree-1.4.2-cp311-cp311-win_amd64.whl": b"previous build", "pykdtree-1.4.3-cp313-cp313-win_amd64.whl": b"corrupt cached file"}
     for name, data in previous.items():
         (destination / name).write_bytes(data)
     monkeypatch.setattr(fetch_wheels, "_ROOT", tmp_path)

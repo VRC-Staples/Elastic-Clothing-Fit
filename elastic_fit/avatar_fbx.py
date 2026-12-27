@@ -9,7 +9,6 @@ import bpy
 from bpy.props import BoolProperty, EnumProperty, StringProperty
 from bpy.types import Operator
 from bpy_extras.io_utils import ExportHelper, ImportHelper
-import numpy as np
 
 from .avatar_import import _destination, _track_import_data
 from .avatar_mesh import _AvatarOperation
@@ -24,33 +23,14 @@ def _fbx_path(filepath):
     return path
 
 
-def _correct_legacy_timing(action, fps_base):
-    # The Python FBX importer converts seconds to frames with integer fps,
-    # not fps / fps_base. Our zero animation offset keeps frame zero fixed.
-    if hasattr(action, "layers"):
-        curves = (curve for layer in action.layers for strip in layer.strips
-                  for bag in strip.channelbags for curve in bag.fcurves)
-    else:
-        curves = action.fcurves
-    for curve in curves:
-        keys = curve.keyframe_points
-        if not keys:
-            continue
-        coords = np.empty(2 * len(keys), dtype=np.float32)
-        keys.foreach_get("co", coords)
-        coords[::2] /= fps_base
-        keys.foreach_set("co", coords)
-        curve.update()
-
-
-def _import_fbx(context, importer, path, options, *, legacy=False):
+def _import_fbx(context, importer, path, options):
     # Blender's importer links objects itself. A cancelled import can already
     # have changed selection and linked only part of the model. Remove new
     # objects in the destination and those still waiting to be linked.
     collection = _destination(context)
     existing = set(bpy.data.objects)
     with ExitStack() as rollback:
-        before = _track_import_data(rollback)
+        _track_import_data(rollback)
         rollback.callback(setattr, context.view_layer.objects, "active", context.active_object)
         for obj in context.selected_objects:
             rollback.callback(obj.select_set, True)
@@ -66,18 +46,13 @@ def _import_fbx(context, importer, path, options, *, legacy=False):
                 if obj in destination or not obj.users:
                     bpy.data.objects.remove(obj, do_unlink=True)
 
-        # The legacy importer sets the scene rate before validating the
-        # file, even when the caller requested no animation.
+        # Only a successful animated import may change the scene rate.
         render = context.scene.render
         rate = render.fps, render.fps_base
         finished = False
         try:
             if "FINISHED" not in importer(**options):
                 raise ValueError(f"Blender could not import {path.name}. Choose a binary FBX file.")
-            if legacy and options.get("use_anim") and render.fps_base != 1.0:
-                for action in bpy.data.actions:
-                    if action not in before["actions"]:
-                        _correct_legacy_timing(action, render.fps_base)
             finished = True
         finally:
             if not finished or not options.get("use_anim"):
@@ -115,19 +90,10 @@ class EFIT_OT_import_avatar_fbx(_AvatarOperation, Operator, ImportHelper):
             filepath=str(path), use_anim=self.preset == "ANIMATED", ignore_leaf_bones=self.ignore_leaf_bones,
             use_custom_normals=True, use_custom_props=False, anim_offset=0.0,
         )
-        # The native importer and Blender's older bundled FBX importer have
-        # different option sets. Some versions ship both.
-        native = "fbx_import" in dir(bpy.ops.wm)
-        if native:
-            importer = bpy.ops.wm.fbx_import
-        elif "fbx" in dir(bpy.ops.import_scene):
-            importer = bpy.ops.import_scene.fbx
-            options.update(automatic_bone_orientation=False, use_image_search=False, bake_space_transform=False)
-        else:
-            raise ValueError("Enable Blender's FBX importer first.")
+        importer = bpy.ops.wm.fbx_import
         if "mtl_name_collision_mode" in importer.get_rna_type().properties:
             options["mtl_name_collision_mode"] = "MAKE_UNIQUE"
-        _import_fbx(context, importer, path, options, legacy=not native)
+        _import_fbx(context, importer, path, options)
         return f"Imported {path.name}."
 
 

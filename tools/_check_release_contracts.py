@@ -5,10 +5,10 @@ from copy import deepcopy
 from hashlib import sha256
 from io import StringIO
 from itertools import product
-import json
+import os
 from pathlib import Path
 import runpy
-from shutil import copyfile, copytree, ignore_patterns
+from shutil import copytree, ignore_patterns
 import sys
 from tempfile import TemporaryDirectory
 from types import ModuleType, SimpleNamespace
@@ -91,7 +91,10 @@ def _build_archives(root: Path) -> list[Path]:
             archive = deploy._build_zip(version)
             path = archive.rename(root / f"{label}.zip")
             with ZipFile(path) as packed:
-                expected = {f.relative_to(root).as_posix(): f.read_bytes() for f in addon.rglob("*") if f.is_file()}
+                expected = {
+                    f.relative_to(root).as_posix(): f.read_bytes() for f in addon.rglob("*")
+                    if f.is_file() and not (f.parent == addon / "wheels" and ("-cp310-" in f.name or "-cp311-" in f.name))
+                }
                 for name in ("_dev_mode", "_nightly.txt", "contract.pyc"):
                     del expected[f"elastic_fit/{name}"]
                 names = [member.filename for member in packed.infolist() if not member.is_dir()]
@@ -108,11 +111,11 @@ def check_archives(root: Path) -> int:
     assert digests[0] != digests[1], "The fixture archives must have distinct digests"
     notes = root / "notes.txt"
     # Release policy, independent of the parser under test.
-    packaged_minimum = "3.2.0"
+    packaged_minimum = "5.2.0"
     cases = 0
     for archive_index, digest_index, wrong_minimum, extra_field in product(range(2), range(3), (False, True), (False, True)):
         digest = digests[digest_index] if digest_index < 2 else "0" * 64
-        minimum = "99.0.0" if wrong_minimum else packaged_minimum
+        minimum = "3.2.0" if wrong_minimum else packaged_minimum
         text = f"SHA256: {digest}\nBLENDER_MIN={minimum}\n"
         notes.write_text(text + ("UNEXPECTED=1\n" if extra_field else ""), encoding="utf-8")
         try:
@@ -128,13 +131,10 @@ def check_archives(root: Path) -> int:
 
 def check_handoff_case(root: Path, size: int, cap: int, digest_ok: bool, install_ok: bool, enable_ok: bool, save_ok: bool) -> None:
     source = root / "downloaded.zip"
-    script = root / "_efit_pending_update.py"
-    sidecar = script.with_name("_efit_update_paths.json")
-    copyfile(ADDON / "update_handoff.py", script)
     content = b"A" * size
     source.write_bytes(content)
     digest = sha256(content if digest_ok else b"B" * size).hexdigest()
-    sidecar.write_text(json.dumps({"zip_path": str(source), "expected_sha256": digest, "max_archive_bytes": cap}), encoding="utf-8")
+    callbacks = []
     effect_order = []
     staged_paths = []
 
@@ -156,8 +156,20 @@ def check_handoff_case(root: Path, size: int, cap: int, digest_ok: bool, install
 
     bpy = ModuleType("bpy")
     bpy.__dict__["ops"] = SimpleNamespace(preferences=SimpleNamespace(addon_install=install, addon_enable=enable), wm=SimpleNamespace(save_userpref=save))
-    with patch.dict(sys.modules, {"bpy": bpy}), redirect_stdout(StringIO()):
-        runpy.run_path(str(script))["_run"]()
+    bpy.__dict__["app"] = SimpleNamespace(timers=SimpleNamespace(register=lambda callback, **kwargs: callbacks.append(callback)))
+    with patch.dict(sys.modules, {"bpy": bpy}), patch.dict(os.environ, {"ECF_RESTART_REQUEST": "other"}), redirect_stdout(StringIO()):
+        handoff = runpy.run_path(str(ADDON / "update_handoff.py"))
+        script, payload = handoff["prepare"](source, digest, cap, "")
+        runpy.run_path(str(script), run_name="__main__")
+        assert not callbacks and script.exists() and source.exists(), "An unrelated child consumed the restart"
+        os.environ["ECF_RESTART_REQUEST"] = payload
+        child = runpy.run_path(str(script), run_name="__main__")
+        child["register"]()
+        assert len(callbacks) == 1, "The restart must register exactly one installer"
+        install_once = callbacks.pop()
+        install_once()
+        install_once()
+        assert not callbacks, "The restart scheduled extra work"
     expected = []
     if digest_ok and size <= cap:
         expected.append("install")
@@ -170,7 +182,7 @@ def check_handoff_case(root: Path, size: int, cap: int, digest_ok: bool, install
     assert source.exists() == ("save" not in expected or not save_ok), f"Restart handoff retired the wrong download {case}"
     if source.exists():
         assert source.read_bytes() == content, f"Restart handoff changed the retained download {case}"
-    assert not script.exists() and not sidecar.exists() and not any(path.exists() for path in staged_paths), f"Restart handoff leaked staging files {case}"
+    assert not script.parent.exists() and not any(path.exists() for path in staged_paths), f"Restart handoff leaked staging files {case}"
 
 
 def check_handoffs(root: Path) -> int:

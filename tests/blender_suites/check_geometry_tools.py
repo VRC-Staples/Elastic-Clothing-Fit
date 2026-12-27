@@ -8,7 +8,8 @@ import bpy
 from mathutils import Vector
 import numpy as np
 
-from elastic_fit.pipeline import _build_body_bvh, _measure_body_surface, _proxy_displacements
+from elastic_fit.geometry import local_correction, temporary_mesh
+from elastic_fit.pipeline import _build_body_bvh, _measure_body_surface, _proxy_samples
 
 
 def select(*objects):
@@ -196,6 +197,46 @@ def check_edit_isolation():
             bpy.data.meshes.remove(mesh)
 
 
+def _check_mask_binding():
+    before = set(bpy.data.objects), set(bpy.data.meshes), set(bpy.data.armatures)
+    try:
+        base = rig("Body", "Root", "Spine", 4)
+        donor = rig("Jacket", "Root", "Sleeve", 0)
+        panel = mesh_object("Mask panel", [(1, 0, 0)], [])
+        panel.parent = donor
+        skin = panel.modifiers.new("Skin", "ARMATURE")
+        skin.object = donor
+        mask = panel.vertex_groups.new(name="Spine")
+        mask.add([0], 1, "REPLACE")
+        p = bpy.context.scene.efit_props
+        p.merge_source_armature, p.merge_target_armature = base, donor
+        p.merge_align_first = True
+        for merge in (False, True):
+            p.merge_bones = merge
+            assert bpy.ops.efit.merge_armatures() == {"CANCELLED"}
+            assert panel.parent == donor and skin.object == donor and "Sleeve" not in base.data.bones
+            assert mask.name == "Spine" and mask.weight(0) == 1
+        # Matching bone names do not imply a binding if deformation was off.
+        donor.data.bones["Sleeve"].name = "spine"
+        donor.data.bones["spine"].use_deform = False
+        mask.name = "spine"
+        assert bpy.ops.efit.merge_armatures() == {"CANCELLED"}
+        assert donor.location.x == 0 and mask.name == "spine"
+        base.pose.bones["Spine"].location.x = 0.5
+        posed = panel.evaluated_get(bpy.context.evaluated_depsgraph_get())
+        np.testing.assert_allclose(posed.matrix_world @ posed.data.vertices[0].co, (1, 0, 0), atol=1e-6)
+        base.pose.bones["Spine"].location.x = 0
+        # A modifier that ignores vertex groups cannot bind this mask.
+        skin.use_vertex_groups = False
+        mask.name = "Spine"
+        assert bpy.ops.efit.merge_armatures() == {"FINISHED"}
+        assert skin.object == base and not skin.use_vertex_groups
+    finally:
+        for collection, old in zip((bpy.data.objects, bpy.data.meshes, bpy.data.armatures), before):
+            for item in set(collection) - old:
+                collection.remove(item, do_unlink=True)
+
+
 def check_merge_bindings():
     # Casing is ignored only for matching bones. Blender binds groups by
     # exact name, and a modifier does not imply an object parent.
@@ -247,12 +288,36 @@ def check_surface(scale, reflection):
     try:
         body.location = (2, 0, 3)
         body.scale.x = reflection
-        cloth.location = (2, 0, 1)
-        cloth.scale = (scale, scale, scale)
+        cloth.location = (1, 0, 1)
+        cloth.scale = (scale, 2 * scale, scale)
         bpy.context.view_layer.update()
         surface, sign = _build_body_bvh(cloth, body)
-        gap, normal = _measure_body_surface(surface, Vector((0, 0, 3 / scale)), sign)
+        gap, normal = _measure_body_surface(surface, Vector((1 / scale, 0, 3 / scale)), sign)
         assert gap == 1 / scale and tuple(normal) == (0, 0, 1), (scale, reflection, gap, normal)
+
+        # The shrinkwrap path bakes the evaluated mesh into float32, unlike
+        # the BVH solve. Check its stored vertices and winding in Blender.
+        with temporary_mesh(bpy.context, body, "Alignment", evaluated_in=cloth) as staged:
+            world = np.array([staged.matrix_world @ vertex.co for vertex in staged.data.vertices])
+            expected = [[2 - 4 * reflection, -4, 3], [2 + 4 * reflection, -4, 3], [2, 4, 3]]
+            np.testing.assert_array_equal(world, expected)
+            assert staged.data.polygons[0].normal.z > 0
+            # A world correction is a vector: no object translation, and
+            # the same world movement along Y needs half as many local units.
+            delta = local_correction(cloth.matrix_world.to_3x3(), world, world + [2, 2, -1])
+            np.testing.assert_array_equal(delta, np.tile([2, 1, -1], (3, 1)) / scale)
+
+        # A quarter turn sends local X to world Y and local Y to -X
+        # at twice the scale. Matching world vertices alone would also
+        # accept a mesh baked into a different offset frame.
+        cloth.rotation_euler.z = np.pi / 2
+        bpy.context.view_layer.update()
+        with temporary_mesh(bpy.context, body, "Alignment", evaluated_in=cloth) as staged:
+            np.testing.assert_array_equal(staged.matrix_world, cloth.matrix_world)
+            world = np.array([staged.matrix_world @ vertex.co for vertex in staged.data.vertices])
+            np.testing.assert_allclose(world, expected, rtol=0, atol=1e-6)
+            delta = local_correction(staged.matrix_world.to_3x3(), world, world + [2, 2, -1])
+            np.testing.assert_allclose(delta * scale, [[2, -1, -1]] * 3, rtol=0, atol=1e-6)
     finally:
         for obj in (body, cloth):
             mesh = obj.data
@@ -267,7 +332,7 @@ def check_collapsed_proxy(scale):
     proxy = mesh_object("Collapsed", points, [(0, 1, 2)])
     try:
         after = points + np.array([(1, 2, 3), (4, 5, 6), (-1, -2, -3)]) * scale
-        moves = _proxy_displacements(proxy, points, after, points, [2, 1], [0])
+        moves = _proxy_samples(proxy, points, points, [2, 1], [0]).displacements(points, after)
         np.testing.assert_array_equal(points[[2, 1]] + moves, after[[2, 1]])
     finally:
         mesh = proxy.data
@@ -277,6 +342,7 @@ def check_collapsed_proxy(scale):
 
 def main():
     check_edit_isolation()
+    _check_mask_binding()
     check_merge_bindings()
     split_cases = list(product((0, 1), repeat=3))
     for labels in split_cases:

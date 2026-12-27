@@ -25,16 +25,34 @@ bl_info = {
     "name": ".Staples. Elastic Clothing Fit",
     "author": ".Staples.",
     "version": (1, 1, 0),
-    "blender": (3, 2, 0),
+    "blender": (5, 2, 0),
     "location": "View3D > Sidebar > .Staples. ECF",
     "description": "Elastic, UV-safe clothing fitting with live preview and per-region offset control",
     "category": "3D View",
 }
 
 import bpy
+
+# An older Blender can fail while defining properties, before register runs.
+if bpy.app.version < bl_info["blender"]:
+    minimum = ".".join(map(str, bl_info["blender"]))
+    raise RuntimeError(
+        f"Elastic Clothing Fit requires Blender {minimum} or later. You have {bpy.app.version_string}. "
+        "For Blender 3.2 through 5.1, use the legacy release: "
+        "https://github.com/VRC-Staples/Elastic-Clothing-Fit/releases/tag/v1.0.6"
+    )
+
 from bpy.props import PointerProperty
 
 from .properties import EFitDetailGroup, EFitExclusiveGroup, EFitOffsetGroup, EFitProximityGroup, EFitProperties, EFitAddonPreferences
+from .adjustments import EFIT_OT_add_adjustment
+from .inspection import EFIT_OT_inspect_fit
+from .wrap_review import EFIT_OT_compare_wrap
+from .wrap_strengths import EFIT_OT_compare_strengths
+from . import opening_check, opening_move
+from .candidate_review import EFIT_OT_review_fit
+from .candidate_apply import EFIT_OT_apply_correction
+from .touchup import EFIT_OT_touch_up
 
 
 from .operators import (
@@ -43,6 +61,7 @@ from .operators import (
     EFIT_OT_preview_cancel,
     EFIT_OT_remove,
     EFIT_OT_reset_defaults,
+    EFIT_OT_working_copy,
     EFIT_OT_clear_blockers,
     EFIT_OT_detail_group_add,
     EFIT_OT_detail_group_remove,
@@ -65,6 +84,7 @@ from .mesh_ops import (
     EFIT_OT_mesh_join,
 )
 from .pose_check import EFIT_OT_check_pose, EFIT_OT_corrective
+from . import attachment_check, binding_review
 from .panels import SVRC_PT_elastic_fit
 from . import updater
 from . import deps
@@ -104,12 +124,16 @@ def _collapse_all_panels():
 
 @bpy.app.handlers.persistent
 def _efit_session_cleanup_on_load(_):
+    attachment_check.clear()
+    opening_check.clear()
     fit_session.retire()
     _collapse_all_panels()
 
 
 @bpy.app.handlers.persistent
 def _efit_retire_preview_after_undo(_):
+    attachment_check.clear()
+    opening_check.clear()
     fit_session.retire()
 
 
@@ -122,11 +146,22 @@ _classes = (
     EFitOffsetGroup,
     EFitDetailGroup,
     EFitProperties,
+    EFIT_OT_add_adjustment,
+    EFIT_OT_inspect_fit,
+    EFIT_OT_compare_wrap,
+    EFIT_OT_compare_strengths,
+    opening_check.EFIT_OT_check_placement,
+    opening_move.EFitOpeningAttachment,
+    opening_move.EFIT_OT_position_opening,
+    EFIT_OT_review_fit,
+    EFIT_OT_apply_correction,
+    EFIT_OT_touch_up,
     EFIT_OT_fit,
     EFIT_OT_preview_apply,
     EFIT_OT_preview_cancel,
     EFIT_OT_remove,
     EFIT_OT_reset_defaults,
+    EFIT_OT_working_copy,
     EFIT_OT_clear_blockers,
     EFIT_OT_detail_group_add,
     EFIT_OT_detail_group_remove,
@@ -145,55 +180,15 @@ _classes = (
     EFIT_OT_mesh_join,
     *avatar_tools.CLASSES,
     EFIT_OT_check_pose,
+    attachment_check.EFIT_OT_check_attachments,
+    binding_review.EFIT_OT_compare_bindings,
+    binding_review.EFIT_OT_create_binding_copy,
     EFIT_OT_corrective,
     SVRC_PT_elastic_fit,
 )
 
 
-def _efit_start_mcp_server():
-    """Start the optional Blender MCP server once after add-on registration.
-
-    Reuse the shared server or look for a compatible module. If neither is
-    available, do nothing. Returning None removes the timer.
-    """
-    try:
-        server = getattr(bpy.types, "blendermcp_server", None)
-        if server is None:
-            try:
-                import addon_utils
-
-                for mod in addon_utils.modules():
-                    if getattr(mod, "bl_info", {}).get("name", "").lower().startswith("blender mcp"):
-                        BlenderMCPServer = getattr(mod, "BlenderMCPServer", None)
-                        if BlenderMCPServer:
-                            bpy.types.blendermcp_server = BlenderMCPServer(port=9876)
-                            server = bpy.types.blendermcp_server
-                            break
-            except Exception:
-                pass
-
-        if server is None:
-            return None
-
-        if not server.running:
-            server.start()
-            for scene in bpy.data.scenes:
-                if hasattr(scene, "blendermcp_server_running"):
-                    scene.blendermcp_server_running = True
-
-    except Exception as e:
-        print(f"[ECF] MCP server auto-start skipped: {e}")
-
-    return None
-
-
-_MIN_BLENDER = (3, 2, 0)
-
-
 def register():
-    if bpy.app.version < _MIN_BLENDER:
-        ver = ".".join(str(x) for x in _MIN_BLENDER)
-        raise RuntimeError(f".Staples. Elastic Clothing Fit requires Blender {ver} or later (running {bpy.app.version_string}). Please upgrade Blender.")
     from . import _meta
 
     _meta.ADDON_VERSION = tuple(bl_info["version"])
@@ -217,13 +212,11 @@ def register():
     addon = bpy.context.preferences.addons.get(__package__)
     _panels._cached_developer_mode = bool(addon and addon.preferences.developer_mode)
 
-    bpy.app.timers.register(_efit_start_mcp_server, first_interval=0.5)
-
 
 def unregister():
+    attachment_check.clear()
+    opening_check.clear()
     updater.shutdown()
-    if bpy.app.timers.is_registered(_efit_start_mcp_server):
-        bpy.app.timers.unregister(_efit_start_mcp_server)
     if _efit_session_cleanup_on_load in bpy.app.handlers.load_post:
         bpy.app.handlers.load_post.remove(_efit_session_cleanup_on_load)
     bpy.app.handlers.undo_post.remove(_efit_retire_preview_after_undo)

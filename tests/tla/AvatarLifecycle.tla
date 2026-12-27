@@ -219,7 +219,13 @@ ArchiveChoice ==
         /\ phase = "done" => member # "none" /\ w.packed
 
 ImportDestination ==
-    q.op \in {"model", "zip", "fbx"} =>
+    \* A valid FBX request must have a path through import, not only Abort.
+    /\ q.op = "fbx" /\ ~preview /\ q.dest # "shared" /\
+       phase \in {"dialog", "start", "fbxMesh", "finishImport"} =>
+           LET successor == [dialog |-> "start", start |-> "fbxMesh",
+                             fbxMesh |-> "finishImport", finishImport |-> "done"]
+           IN ENABLED (Next /\ phase' = successor[phase])
+    /\ q.op \in {"model", "zip", "fbx"} =>
         /\ Live # {} => q.dest # "shared"
         /\ phase = "done" =>
             /\ w.window = "home" /\ Live = {"R", "B"}

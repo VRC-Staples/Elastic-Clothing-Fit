@@ -12,8 +12,9 @@ vars == <<solver, exclusive, pose, amount, offset, region, phase, candidate,
 Inputs == <<solver, exclusive, pose, region>>
 Original == <<0, 8>>
 Init ==
-    /\ solver \in {"classic", "constrained", "details"}
-    /\ exclusive \in BOOLEAN /\ ~(solver = "details" /\ exclusive)
+    \* "rigged" is a full Classic fit with staged smoothing and pose readback.
+    /\ solver \in {"classic", "rigged", "constrained", "details"}
+    /\ exclusive \in BOOLEAN /\ ~(solver \in {"details", "rigged"} /\ exclusive)
     /\ pose \in {1, 2} /\ amount \in {0, 1} /\ offset \in {0, 1}
     /\ region \in {1, 3} /\ gap = 1
     /\ phase = "prepare" /\ candidate = Original /\ result = Original
@@ -59,8 +60,10 @@ Edit ==
 
 Apply ==
     /\ phase = "preview" /\ phase' = "applied"
-    /\ solver = "classic" \/ (source /\ current = result /\
-        IF solver = "details" THEN body = 0 ELSE current[1] + pose - body >= gap)
+    /\ CASE solver = "classic" -> TRUE
+         [] solver = "rigged" -> current = result
+         [] solver = "details" -> source /\ current = result /\ body = 0
+         [] OTHER -> source /\ current = result /\ current[1] + pose - body >= gap
     /\ UNCHANGED <<Inputs, amount, offset, candidate, result, current, body, gap, source, accessory>>
 
 Cancel ==
@@ -78,7 +81,8 @@ PoseRoundTrip == phase = "preview" =>
 SafeCommit ==
     /\ phase = "cancelled" => current = Original
     /\ phase = "applied" /\ solver # "classic" =>
-        /\ source /\ current = result
+        /\ current = result
+        /\ solver # "rigged" => source
         /\ solver = "constrained" => \A i \in {1,2} : current[i] + pose >= body + region
         /\ solver = "details" => body = 0
 =============================================================================

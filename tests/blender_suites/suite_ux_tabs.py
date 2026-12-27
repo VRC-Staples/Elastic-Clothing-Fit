@@ -136,18 +136,17 @@ for tab, control in (("TOOLS", "show_mesh_split"), ("UPDATE", "efit.check_update
 p.use_exclusive_mode = False
 _assert_equal(p.fit_mode, "FULL", "fit_mode synced back to FULL when toggle disabled")
 full = _PanelProbe().controls
-_assert_true(full.get("show_preserve_group") and "efit.exclusive_group_add" not in full, "full fitting restores Preserve Group")
+_assert_true(full.get("show_shape_preservation") and "efit.exclusive_group_add" not in full, "full fitting offers local adjustments instead of target rows")
 
 
 def _check_sections():
     ordinary = (
         ("show_fit_settings", "fit_amount"),
-        ("show_shape_preservation", "smooth_iterations"),
-        ("show_preserve_group", "preserve_group"),
+        ("show_fit_settings", "smooth_iterations"),
+        ("show_shape_preservation", "efit.add_adjustment"),
     )
     advanced = (
         ("show_displacement_smoothing", "disp_smooth_passes"),
-        ("show_offset_fine_tuning", "efit.offset_group_add"),
         ("show_misc", "efit.reset_defaults"),
     )
     p.show_advanced = True
@@ -162,6 +161,7 @@ def _check_sections():
     p.show_advanced = False
     folded = _PanelProbe().controls
     _assert_true(folded.get("show_advanced") and folded.get("fit_amount"), "ordinary Fit controls stay available outside Advanced Settings")
+    _assert_true("fit_solver" not in folded and "proxy_triangles" not in folded, "advanced setup stays out of the default path")
     for toggle, control in advanced:
         _assert_true(toggle not in folded and control not in folded, f"collapsed Advanced Settings hides expanded {toggle}")
 
@@ -195,23 +195,36 @@ def _check_tool_sections():
 
 
 def _check_solver_controls():
+    p.show_advanced = False
+    pose = {"minimum_clearance", "efit.check_pose", "efit.corrective"}
+    controls = _PanelProbe().controls
+    _assert_true(all(controls.get(key) for key in pose), "Classic users can check a pose without opening the solver settings")
+    p.show_proximity_falloff = True
     p.use_proximity_falloff = True
     p.use_proximity_group_tuning = True
     controls = _PanelProbe().controls
-    _assert_true(controls.get("efit.proximity_group_add") and controls.get("proximity_start"), "Global falloff stays available until a group is added")
+    _assert_true(controls.get("efit.add_adjustment") and controls.get("proximity_start"), "Global falloff stays available until a group is added")
     p.use_proximity_group_tuning = p.use_proximity_falloff = False
     _assert_true("proximity_start" not in _PanelProbe().controls, "Disabling falloff hides distance tuning")
     p.fit_solver = "CONSTRAINED"
     groups = {"seam_group", "rigid_group", "clearance_group"}
+    p.show_constraint_groups = True
+    _assert_true(groups.isdisjoint(_PanelProbe().controls), "no unassigned region fields")
+    p.seam_group = p.rigid_group = p.clearance_group = "Panel"
+    p.detail_groups.add().group_name = "Panel"
+    p.show_advanced = True
     p.show_constraint_groups = False
     hidden = _PanelProbe().controls
     _assert_true(hidden.get("minimum_clearance") and groups.isdisjoint(hidden), "Global clearance stays visible when groups collapse")
     p.show_constraint_groups = True
     controls = _PanelProbe().controls
-    _assert_true(all(controls.get(key) for key in groups) and "efit.detail_group_add" not in controls, "Constrained exposes region pickers instead of Classic details")
+    _assert_true(all(controls.get(key) for key in groups) and "efit.detail_group_remove" not in controls, "Constrained shows assigned region pickers")
+    _assert_true(controls.get("efit.check_pose") and controls.get("efit.corrective"), "Constrained users can check the same pose")
     p.fit_solver = "CLASSIC"
     controls = _PanelProbe().controls
-    _assert_true(controls.get("efit.detail_group_add") and groups.isdisjoint(controls), "Classic restores detail controls without region pickers")
+    _assert_true(controls.get("efit.detail_group_remove") and groups.isdisjoint(controls), "Classic restores existing details without region pickers")
+    p.seam_group = p.rigid_group = p.clearance_group = ""
+    p.detail_groups.clear()
 
 
 def _check_fit_panel():
@@ -238,9 +251,31 @@ def _check_fit_panel():
         p.use_exclusive_mode = True
         _assert_equal(_PanelProbe().controls.get("efit.fit"), False, "Fit is disabled without any groups to fit")
         p.use_exclusive_mode = False
+        p.show_shape_preservation = True
+        _assert_true("efit.add_adjustment" not in _PanelProbe().controls, "no group picker until clothing has groups")
+        clothing.vertex_groups.new(name="Panel").add([0, 1], 1, "REPLACE")
         _check_sections()
         _check_solver_controls()
         _check_tool_sections()
+
+        clothing.shape_key_add(name="Basis")
+        clothing.shape_key_add(name="Cuff")
+        panel = _PanelProbe()
+        _assert_true(not panel.controls["efit.fit"] and panel.controls.get("efit.working_copy"),
+                     "shape keys offer a working copy instead of fitting the original")
+        clothing.shape_key_clear()
+        other = bpy.data.scenes.new("Wardrobe")
+        try:
+            other.collection.objects.link(clothing)
+            bevel = clothing.modifiers.new("Cuff", "BEVEL")
+            panel = _PanelProbe()
+            _assert_true(not panel.controls["efit.fit"] and "efit.clear_blockers" not in panel.controls,
+                         "sharing the object across scenes blocks fitting and deletion")
+            _assert_true(panel.controls.get("efit.working_copy"), "shared clothing can be copied without editing the original")
+            _assert_true(panel.controls["efit.check_pose"], "shared clothing can still be inspected")
+            clothing.modifiers.remove(bevel)
+        finally:
+            bpy.data.scenes.remove(other)
 
         print("\n=== STEP 6: Preview exits stay accessible from other tabs ===")
         p.proxy_triangles = 10000
@@ -252,10 +287,13 @@ def _check_fit_panel():
             controls = _PanelProbe().controls
             _assert_true(controls.get("efit.preview_apply") and controls.get("efit.preview_cancel"), f"both Preview exits are enabled from {tab}")
             _assert_true(controls.get("fit_amount") and "proxy_triangles" not in controls, "Preview keeps Fit Amount editable but hides proxy setup")
+            _assert_true("efit.add_adjustment" not in controls and "fit_solver" not in controls, "Preview locks structural changes")
+            _assert_true("efit.check_pose" not in controls and "efit.corrective" not in controls, "finish Preview before pose operations")
             linked = bpy.data.objects.new("Linked clothing", clothing.data)
             try:
                 controls = _PanelProbe().controls
-                _assert_equal((controls.get("efit.preview_apply"), controls.get("efit.preview_cancel")), (False, True), "sharing the clothing mesh disables only Apply")
+                _assert_equal((controls.get("efit.preview_apply"), controls.get("efit.preview_cancel")), (False, True), "shared clothing can be restored but not applied")
+                _assert_true(not controls.get("fit_amount"), "Preview does not offer edits that cannot reach the shared mesh")
             finally:
                 bpy.data.objects.remove(linked)
             _assert_equal(bpy.ops.efit.preview_cancel(), {"FINISHED"}, f"leave Preview from {tab}")
@@ -310,7 +348,8 @@ def _check_update_save_guidance():
             untitled = any("untitled" in label and "unsaved" in label for label in warnings)
             reopen = panel.controls.get("update_reopen_file")
             _assert_equal((untitled, reopen), (not saved, True if saved else None), f"saved={saved}: update warning and reopen control match file state")
-            _assert_equal(panel.controls.get("efit.install_restart"), True, "a Verified archive offers Restart and Install")
+            _assert_equal(panel.controls.get("efit.install_restart"), saved or not bpy.data.is_dirty,
+                          "Restart and Install requires a save destination for unsaved changes")
 
 
 _check_update_save_guidance()
@@ -320,20 +359,39 @@ def _check_failed_save():
     from elastic_fit import operators
 
     # Keep both the save and restart boundaries off the actual Blender session.
+    ready = dict(panels.updater.get_state(), status="ready", install_tag="v9.0.0")
     with (
         patch.object(operators, "bpy") as app,
+        patch.object(panels, "bpy", app),
+        patch.object(panels.updater, "get_state", return_value=ready),
         patch.object(panels.updater, "can_install", return_value=True),
         patch.object(panels.updater, "install_and_restart") as restart,
     ):
-        app.data.filepath = "Working copy.blend"
         app.data.is_dirty = True
+        for path, save in (("", True), ("Working copy.blend", False)):
+            app.data.filepath = path
+            p.update_save_file = save
+            panel = _PanelProbe()
+            _assert_true(not bpy.ops.efit.install_restart.poll() and panel.controls.get("efit.install_restart") is False,
+                         f"dirty file with path={bool(path)}, save={save}: block restart in the panel and operator")
+            _assert_true("save" in " ".join(panel.labels(icon="ERROR")).lower(), "blocked restart explains how to save")
+
         app.ops.wm.save_mainfile.side_effect = [{"CANCELLED"}, RuntimeError("Write failed"), {"FINISHED"}]
         p.update_save_file = p.update_reopen_file = True
-        for reason in ("canceled", "failed"):
+        for reason in ("canceled", "failed", "still dirty"):
             _assert_equal(bpy.ops.efit.install_restart(), {"CANCELLED"}, f"A {reason} save cancels Restart and Install")
             _assert_true(not restart.called, f"A {reason} save leaves Blender open")
+
+        def save_changes():
+            app.data.is_dirty = False
+            return {"FINISHED"}
+
+        app.ops.wm.save_mainfile.side_effect = save_changes
         _assert_equal(bpy.ops.efit.install_restart(), {"FINISHED"}, "Restart can retry after saving succeeds")
         _assert_equal(restart.call_args.kwargs["reopen_filepath"], app.data.filepath, "Restart reopens the saved file")
+        app.data.filepath = ""
+        _assert_equal(bpy.ops.efit.install_restart(), {"FINISHED"}, "a clean untitled session can restart")
+        _assert_equal(restart.call_args.kwargs["reopen_filepath"], "", "do not reopen another file from an untitled session")
 
 
 _check_failed_save()

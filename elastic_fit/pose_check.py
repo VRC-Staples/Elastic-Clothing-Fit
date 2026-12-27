@@ -6,8 +6,11 @@ from dataclasses import dataclass
 from bpy.types import Operator
 import numpy as np
 
-from . import fit_session, geometry
+from . import fit_session, geometry, inspection
+from .constraints import DiagnosticGap, pose_rows_match
+from .diagnostics import Area
 from .state import EFIT_PREFIX
+from .rings import ring_contacts
 
 
 @dataclass(frozen=True)
@@ -16,6 +19,8 @@ class _Diagnosis:
     near: int
     missing: int | None
     symptoms: tuple[str, ...]
+    geometry_id: str
+    areas: tuple[Area, ...]
 
 
 def _missing_weights(source, rigs, symptoms):
@@ -31,7 +36,7 @@ def _missing_weights(source, rigs, symptoms):
             bindings.append((indices, mask.index if mask else None, modifier.invert_vertex_group))
     if not bindings:
         symptoms.append("No clothing group matches a deform bone.")
-        return len(source.data.vertices)
+        return range(len(source.data.vertices))
 
     def weighted(vertex):
         weights = {g.group: g.weight for g in vertex.groups if g.weight > 0}
@@ -44,17 +49,18 @@ def _missing_weights(source, rigs, symptoms):
                 return True
         return False
 
-    return sum(not weighted(v) for v in source.data.vertices)
+    return tuple(v.index for v in source.data.vertices if not weighted(v))
 
 
-def _diagnose(cloth, body, margin):
+def _diagnose(cloth, body, gap):
     """Count evaluated triangles, but report weight gaps on the editable source vertices."""
     surface = geometry.body_surface(body)
     points, faces = geometry.world_geometry(cloth)
-    violations = surface.check(points, faces, margin)
-    contact = surface.check(points, faces, 0) if violations and margin else violations
+    assessment = gap.assess(surface, points, faces)
+    findings = assessment.findings
+    contact = sum(row.contact for row in findings)
 
-    symptoms = []
+    symptoms = [gap.warning] if gap.warning else []
     rigs = geometry.active_armatures(cloth)
     body_rigs = geometry.active_armatures(body)
     if not rigs:
@@ -65,11 +71,18 @@ def _diagnose(cloth, body, margin):
         symptoms.append("Bone envelopes can also move vertices.")
 
     missing = None
+    unbound = ()
     if any(m.use_vertex_groups for m in rigs):
-        missing = _missing_weights(cloth.original, rigs, symptoms)
+        unbound = _missing_weights(cloth.original, rigs, symptoms)
+        missing = len(unbound)
+        if missing and not pose_rows_match(cloth):
+            symptoms.append("Source weights cannot be mapped through these modifiers.")
+            unbound = ()
     elif rigs:
         symptoms.append("The armature does not use vertex groups.")
-    return _Diagnosis(contact, violations - contact, missing, tuple(symptoms))
+    areas = gap.areas(points, faces, findings, missing_weights=unbound)
+    result = _Diagnosis(contact, len(findings) - contact, missing, tuple(symptoms), assessment.geometry_id, areas)
+    return result, points, faces
 
 
 def _corrective(context, cloth, body, margin):
@@ -82,7 +95,11 @@ def _corrective(context, cloth, body, margin):
         raise ValueError("Cannot map this pose to shape keys. Only Armature modifiers can be active on the clothing.")
     surface = geometry.body_surface(body)
     points, faces = geometry.world_geometry(cloth)
-    target = surface.repair(points, faces, margin)
+    settings = context.scene.efit_props
+    links = []
+    if settings.fit_mode == 'FULL' and settings.ring_group:
+        links = ring_contacts(source, settings.ring_group, points, faces)
+    target = surface.repair(points, faces, margin, linked=links)
     if np.array_equal(points, target):
         raise ValueError("The clothing already meets the minimum clearance in this pose.")
     # Linking the copy can invalidate the evaluated object's transform.
@@ -92,6 +109,9 @@ def _corrective(context, cloth, body, margin):
         duplicate = geometry.stage_mesh(context, source, rollback, name=f"{source.name} Corrective")
         mesh = duplicate.data
         if mesh.shape_keys is None:
+            # Even a mesh without keys can carry a pin. The new slider must
+            # control the mix rather than always showing the active key.
+            duplicate.show_only_shape_key = False
             duplicate.shape_key_add(name="Basis", from_mix=False)
         key = duplicate.shape_key_add(name=f"{EFIT_PREFIX}Pose", from_mix=False)
         key.relative_key = mesh.shape_keys.reference_key
@@ -141,12 +161,19 @@ class EFIT_OT_check_pose(_PoseOperation, Operator):
     bl_description = "Check the current pose for body contact, clearance and missing deform weights without editing the meshes"
 
     def run(self, context, cloth, body, margin):
-        result = _diagnose(cloth, body, margin)
+        gap = DiagnosticGap.for_pose(cloth, context.scene.efit_props, margin)
+        inspection.hide()
+        result, points, faces = _diagnose(cloth, body, gap)
+        inspection.show_pose(context, result, points, faces)
         message = f"Clipping or touching: {result.contact} triangles. Below clearance only: {result.near}."
+        if gap.group:
+            message += f" Region Gap: {gap.group}. Corrective copies use Minimum Gap only."
         if result.missing is not None:
             message += f" Vertices without deform weights: {result.missing}."
         if result.symptoms:
             message += " " + " ".join(result.symptoms)
+        if result.areas:
+            message += f" Affected areas: {len(result.areas)}. Use Next in Current Pose to locate them."
         warning = result.contact or result.near or result.missing or result.symptoms
         self.report({"WARNING"} if warning else {"INFO"}, message)
 

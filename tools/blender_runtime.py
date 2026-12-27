@@ -2,8 +2,14 @@
 
 from functools import cache
 import os
+from pathlib import Path
 import re
 import subprocess
+
+if __package__:
+    from .release_metadata import parse_bl_info_tuple
+else:
+    from release_metadata import parse_bl_info_tuple
 
 
 @cache
@@ -15,13 +21,20 @@ def blender_version(blender):
     match = re.search(rb"(?m)^Blender (\d+)\.(\d+)\.(\d+)\b", banner)
     if not match:
         raise ValueError(f"Could not determine the Blender version from {blender}")
-    return tuple(map(int, match.groups()))
+    version = tuple(map(int, match.groups()))
+    source = Path(__file__).resolve().parents[1] / "elastic_fit" / "__init__.py"
+    minimum = parse_bl_info_tuple("blender", source.read_text(encoding="utf-8"), source)
+    if version < minimum:
+        raise ValueError(
+            f"Found Blender {'.'.join(map(str, version))}. Select Blender {'.'.join(map(str, minimum))} or later. "
+            "For Blender 3.2 through 5.1, use https://github.com/VRC-Staples/Elastic-Clothing-Fit/releases/tag/v1.0.6"
+        )
+    return version
 
 
 def offline_flags(blender):
-    # Before 4.2 Blender tries to open the option as a file. The offline
-    # workers also disable network access inside their Python processes.
-    return ("--offline-mode",) if blender_version(blender) >= (4, 2, 0) else ()
+    blender_version(blender)
+    return ("--offline-mode",)
 
 
 def host_environment():

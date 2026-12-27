@@ -10,7 +10,7 @@ from bpy.props import (
 )
 from bpy.types import AddonPreferences, PropertyGroup
 
-from .preview import _on_preview_prop_update, _on_smooth_mod_update
+from .preview import _on_offset_update, _on_preview_prop_update, _on_smooth_mod_update
 from .state import _mesh_poll, _armature_poll
 
 
@@ -50,11 +50,6 @@ def _group_name_search(self, context, edit_text):
     return []
 
 
-# Blender 3.2 accepts typed group names but cannot register a search callback.
-_GROUP_SEARCH = {"search": _group_name_search} if bpy.app.version >= (3, 3, 0) else {}
-_PRESERVE_SEARCH = {"search": _preserve_group_search} if bpy.app.version >= (3, 3, 0) else {}
-
-
 def _resolve_vg_name(value):
     return value or ""
 
@@ -66,7 +61,7 @@ class EFitProximityGroup(PropertyGroup):
         name="Vertex Group",
         description="Vertex group with its own proximity falloff settings",
         default="",
-        **_GROUP_SEARCH,
+        search=_group_name_search,
         update=_on_preview_prop_update,
     )
     proximity_mode: EnumProperty(
@@ -74,7 +69,7 @@ class EFitProximityGroup(PropertyGroup):
         description="When to measure how far the clothing is from the body for this group",
         items=[
             ("PRE_FIT", "Pre-Fit", "Use the original clothing position before any fitting"),
-            ("POST_SHRINKWRAP", "Post Shrinkwrap", "Use the clothing position after the initial wrap to the body"),
+            ("POST_SHRINKWRAP", "Post Shrinkwrap", "Measure after wrapping at the current Offset"),
         ],
         default="POST_SHRINKWRAP",
         update=_on_preview_prop_update,
@@ -122,7 +117,7 @@ class EFitExclusiveGroup(PropertyGroup):
         name="Vertex Group",
         description="Vertex group to fit to the body",
         default="",
-        **_GROUP_SEARCH,
+        search=_group_name_search,
     )
     influence: IntProperty(
         name="Influence",
@@ -142,7 +137,7 @@ class EFitOffsetGroup(PropertyGroup):
         name="Vertex Group",
         description="Vertex group to adjust the offset for",
         default="",
-        **_GROUP_SEARCH,
+        search=_group_name_search,
         update=_on_preview_prop_update,
     )
     influence: IntProperty(
@@ -158,8 +153,8 @@ class EFitOffsetGroup(PropertyGroup):
 
 class EFitDetailGroup(PropertyGroup):
     group_name: StringProperty(
-        name="Rigid Detail", description="Select one whole accessory, including its loose parts",
-        **_GROUP_SEARCH,
+        name="Keep Shape", description="Select one whole piece, including any loose parts that should move with it",
+        search=_group_name_search,
     )
     detail_gap: FloatProperty(
         name="Detail Gap", description="Target distance from the body at detail vertices, even at zero Fit Amount",
@@ -180,15 +175,16 @@ class EFitProperties(PropertyGroup):
     )
 
     show_fit_settings: BoolProperty(
-        name="Fit Settings",
+        name="Adjust Fit",
         default=False,
     )
     show_shape_preservation: BoolProperty(
-        name="Shape Preservation",
+        name="Local Adjustments",
+        description="Choose how particular areas move, keep their shape or follow the surrounding fabric",
         default=False,
     )
     show_preserve_group: BoolProperty(
-        name="Preserve Group",
+        name="Preserve Original Shape",
         default=False,
     )
     show_proximity_falloff: BoolProperty(
@@ -200,7 +196,7 @@ class EFitProperties(PropertyGroup):
         default=False,
     )
     show_offset_fine_tuning: BoolProperty(
-        name="Offset Fine Tuning",
+        name="Adjust Spacing",
         default=False,
     )
     show_misc: BoolProperty(
@@ -231,7 +227,7 @@ class EFitProperties(PropertyGroup):
     show_bone_tools: BoolProperty(name="Bones and Weights")
     show_face_tools: BoolProperty(name="Eye Tracking and Lip Sync")
     show_material_tools: BoolProperty(name="Materials and Textures")
-    show_constraint_groups: BoolProperty(name="Seams, Rigid Parts and Gaps")
+    show_constraint_groups: BoolProperty(name="Constrained Adjustments")
 
     armature_display_type: EnumProperty(
         name="Display As",
@@ -318,6 +314,76 @@ class EFitProperties(PropertyGroup):
         description="The clothing mesh to be fitted",
     )
 
+    start_alignment: EnumProperty(
+        name="Start Position",
+        description="Adjust the whole garment before wrapping. Applies to this fit only",
+        items=(
+            ("OFF", "Off", "Use the current position"),
+            ("AUTO", "Auto", "Center an upright garment using matching front and back surfaces along world Y"),
+            ("MANUAL", "Manual", "Raise or lower the garment, shift it front to back or add room before fitting"),
+            ("LANDMARKS", "Long Sleeves", "Place a long-sleeved top on a body with both arms spread. Check the cuffs in Preview"),
+            ("BODYSUIT", "Bodysuit", "Match long sleeves and the fabric between the legs. Not for separate tops, skirts or trousers"),
+        ),
+        default="OFF",
+    )
+    sleeve_reach: FloatProperty(
+        name="Sleeve Length", description="Shorten or extend both sleeves relative to the wrists",
+        subtype="FACTOR", default=1.0, min=0.75, max=1.25,
+    )
+    sleeve_fullness: FloatProperty(
+        name="Keep Sleeve Volume", description="Keep more of the sleeve shape before wrapping. Cuffs stay open",
+        subtype="FACTOR", default=0.8, min=0.0, max=1.0, update=_on_preview_prop_update,
+    )
+    touchup_radius: FloatProperty(name="Radius (m)", default=0.05, min=0.0001, precision=4, step=0.5)
+    touchup_strength: FloatProperty(name="Strength (m)", default=0.003, min=0.00001, precision=5, step=0.05)
+    alignment_y: FloatProperty(
+        name="Shift Y",
+        description="Move the garment along world Y before fitting, without moving its origin",
+        subtype="DISTANCE",
+        precision=5,
+        default=0.0,
+    )
+    alignment_z: FloatProperty(
+        name="Raise / Lower",
+        description="Move the whole garment up or down along world Z before fitting. Use a negative distance to lower it",
+        subtype="DISTANCE",
+        precision=5,
+        default=0.0,
+    )
+    expand_xy: FloatProperty(
+        name="Add Room",
+        description="Expand the garment around its center before fitting. Height stays the same. The effect fades near unselected fabric",
+        subtype="PERCENTAGE", min=0, max=20, default=0,
+    )
+    expand_direction: EnumProperty(
+        name="Direction",
+        description="Choose where to add room before wrapping an upright garment",
+        items=(
+            ("BOTH", "Width & Depth", "Expand across and front to back by the same percentage"),
+            ("WIDTH", "Width Only", "Expand side to side along world X without adding depth"),
+            ("DEPTH", "Depth Only", "Expand front to back along world Y without widening the garment"),
+        ),
+        default="BOTH",
+    )
+    expand_area: EnumProperty(
+        name="Where",
+        description="Limit Add Room to part of the clothing. Position changes and the fit still affect the whole garment",
+        items=(
+            ("ALL", "Whole Garment", "Include sleeves and trim"),
+            ("SELECTION", "Edit Mode Selection", "Use the visible vertices you selected on the clothing in Edit Mode"),
+            ("GROUP", "Vertex Group", "Use the vertices with positive weights in one clothing group"),
+        ),
+        default="ALL",
+    )
+    expand_group: StringProperty(
+        name="Group", description="Choose the clothing group that needs more room", search=_group_name_search,
+    )
+    show_start_position: BoolProperty(
+        name="Show Starting Position",
+        description="Inspect the starting garment without wrapping or smoothing. Turn off to return to the fit",
+        options={"SKIP_SAVE"},
+        update=_on_preview_prop_update,
+    )
     fit_solver: EnumProperty(
         name="Solver",
         items=[
@@ -326,24 +392,47 @@ class EFitProperties(PropertyGroup):
         ],
         default="CLASSIC",
     )
+    local_wrap: BoolProperty(
+        name="Local Wrap",
+        description="Keep the current placement and lift fabric near gap violations instead of shrinking the whole garment",
+        default=False,
+    )
+    opening_flex: FloatProperty(
+        name="Max Opening Change",
+        description="If translation stalls, allow independent rims to widen or narrow uniformly by up to this percentage. Zero keeps translation only",
+        default=0, min=0, max=20, subtype="PERCENTAGE", update=_on_preview_prop_update,
+    )
     minimum_clearance: FloatProperty(
-        name="Minimum Gap", description="Minimum distance from the body in world units, even at zero Fit Amount",
+        name="Minimum Gap", description="Minimum distance in Constrained. In Classic, Reduce Clipping aims for this gap but may stop short",
         default=0.001, min=0.000001, precision=5, subtype="DISTANCE", update=_on_preview_prop_update,
     )
+    inspection_max_gap: FloatProperty(
+        name="Maximum Gap", description="In Inspect Fit, mark fabric farther from the body than this distance. Allow room for loose fabric or set to zero to skip this check",
+        default=0.0, min=0.0, precision=5, subtype="DISTANCE",
+    )
+    auto_correct_clipping: BoolProperty(
+        name="Reduce Clipping Automatically",
+        description="Lift fabric near the body after smoothing. Keep opening edges in place. A Reduce Clipping group takes priority",
+        default=False,
+    )
+    correction_group: StringProperty(
+        name="Reduce Clipping", description="Try to lift this area after a full Classic fit. Inspect the result before applying",
+        search=_group_name_search,
+    )
     clearance_group: StringProperty(
-        name="Gap Group", description="Use a separate gap for this region. Triangles across the boundary use the larger gap",
-        **_GROUP_SEARCH,
+        name="Set Minimum Gap", description="Use a separate gap for this area. Triangles across the boundary use the larger gap",
+        search=_group_name_search,
     )
     region_clearance: FloatProperty(
         name="Region Gap", default=0.003, min=0.000001, precision=5, subtype="DISTANCE", update=_on_preview_prop_update,
     )
     rigid_group: StringProperty(
-        name="Rigid Group", description="Move this attachment as one piece without rotating or stretching it",
-        **_GROUP_SEARCH,
+        name="Move Together", description="Move this area as one piece without rotating or stretching it",
+        search=_group_name_search,
     )
     seam_group: StringProperty(
-        name="Seam Pairs", description="Keep paired vertices together. Include both copies of each coincident vertex",
-        **_GROUP_SEARCH,
+        name="Keep Connected", description="Keep paired vertices together. Include both copies of each coincident vertex",
+        search=_group_name_search,
     )
     repair_strain: FloatProperty(
         name="Max Edge Change", description="Reject repairs that change any triangle edge by more than this percentage of its length before repair",
@@ -360,7 +449,7 @@ class EFitProperties(PropertyGroup):
         default="FULL",
     )
     use_exclusive_mode: BoolProperty(
-        name="Exclusive Vertex Group Mode",
+        name="Fit Selected Areas",
         description="Fit only the listed vertex groups instead of the full mesh. Parts outside those groups stay in place",
         default=False,
         update=_on_exclusive_mode_toggle,
@@ -382,7 +471,7 @@ class EFitProperties(PropertyGroup):
     )
 
     offset: FloatProperty(
-        name="Offset",
+        name="Distance from Body",
         description="Set the wrap distance before smoothing. For a minimum distance after smoothing, choose Constrained before Fit",
         default=0.005,
         min=0.0,
@@ -390,7 +479,7 @@ class EFitProperties(PropertyGroup):
         step=0.01,
         precision=4,
         subtype="DISTANCE",
-        update=_on_preview_prop_update,
+        update=_on_offset_update,
     )
 
     proxy_triangles: IntProperty(
@@ -420,7 +509,7 @@ class EFitProperties(PropertyGroup):
     )
 
     smooth_factor: FloatProperty(
-        name="Elastic Strength",
+        name="Smoothing",
         description="How much the clothing tries to keep its original shape after being fitted. Higher values preserve the silhouette more",
         default=0.75,
         min=0.0,
@@ -429,7 +518,7 @@ class EFitProperties(PropertyGroup):
         update=_on_smooth_mod_update,
     )
     smooth_iterations: IntProperty(
-        name="Elastic Iterations",
+        name="Smoothing Passes",
         description="How many times shape correction runs. More iterations keep the original silhouette better",
         default=10,
         min=0,
@@ -460,13 +549,18 @@ class EFitProperties(PropertyGroup):
         update=_on_smooth_mod_update,
     )
 
-    detail_groups: CollectionProperty(name="Rigid Details", type=EFitDetailGroup)
+    detail_groups: CollectionProperty(name="Keep Shape", type=EFitDetailGroup)
+    ring_group: StringProperty(
+        name="Keep Shape & Attachments",
+        description="Each separate piece moves with the fabric touching it. Select whole pieces and leave the fabric out",
+        search=_group_name_search,
+    )
 
     preserve_group: StringProperty(
-        name="Preserve Group",
+        name="Preserve Original Shape",
         description="Vertex group to keep unfitted. These areas will gently follow the movement of nearby fitted parts instead",
         default="",
-        **_PRESERVE_SEARCH,
+        search=_preserve_group_search,
     )
     follow_strength: FloatProperty(
         name="Follow Strength",
@@ -543,7 +637,7 @@ class EFitProperties(PropertyGroup):
         description="When to measure how far the clothing is from the body",
         items=[
             ("PRE_FIT", "Pre-Fit", "Use the original clothing position before any fitting"),
-            ("POST_SHRINKWRAP", "Post Shrinkwrap", "Use the clothing position after the initial wrap to the body"),
+            ("POST_SHRINKWRAP", "Post Shrinkwrap", "Measure after wrapping at the current Offset"),
         ],
         default="POST_SHRINKWRAP",
         update=_on_preview_prop_update,

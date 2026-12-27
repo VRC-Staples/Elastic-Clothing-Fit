@@ -20,8 +20,7 @@ def main():
     sys.path[:0] = [str(root), str(suites)]
     sys.argv = [str(script), "--", "--programmatic"]
 
-    # 3.6 has no offline switch. All versions also block sockets and add-on services below.
-    if not bpy.app.background or (bpy.app.version >= (4, 2, 0) and bpy.app.online_access) or not __debug__:
+    if not bpy.app.background or bpy.app.online_access or not __debug__:
         raise RuntimeError("Use background Blender with offline mode and Python assertions enabled.")
     socket.getaddrinfo = socket.create_connection = socket.socket.connect = socket.socket.connect_ex = forbid_network
     import elastic_fit
@@ -30,7 +29,6 @@ def main():
         raise RuntimeError("Blender imported the add-on from outside the selected checkout.")
     elastic_fit.deps.attempt_import = lambda: False
     elastic_fit.updater.check_for_update = lambda: None
-    elastic_fit._efit_start_mcp_server = lambda: None
     elastic_fit.register()
     try:
         if native:

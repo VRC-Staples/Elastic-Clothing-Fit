@@ -72,10 +72,10 @@ class GitHub:
 def archive_with_metadata(tmp_path):
     archive = tmp_path / f"ElasticClothingFit-{TAG}.zip"
     with zipfile.ZipFile(archive, "w") as output:
-        output.writestr("elastic_fit/__init__.py", 'bl_info = {"version": (9, 0, 0), "blender": (4, 2, 0)}\n')
+        output.writestr("elastic_fit/__init__.py", 'bl_info = {"version": (9, 0, 0), "blender": (5, 2, 0)}\n')
     digest = hashlib.sha256(archive.read_bytes()).hexdigest()
     metadata = tmp_path / "metadata.txt"
-    metadata.write_text(f"SHA256: {digest}\nBLENDER_MIN=4.2.0\n", encoding="utf-8")
+    metadata.write_text(f"SHA256: {digest}\nBLENDER_MIN=5.2.0\n", encoding="utf-8")
     return archive, metadata
 
 
@@ -92,6 +92,9 @@ def test_create_publishes_at_the_new_tag(monkeypatch, archive_with_metadata):
     archive, metadata = archive_with_metadata
     assert github.tag == HEAD and github.asset == archive.read_bytes()
     assert f"https://github.com/example/project/blob/{TAG}/PATCH_NOTES.md" in github.notes
+    assert "Blender 5.2.0 or later" in github.notes
+    assert "https://github.com/example/project/releases/tag/v1.0.6" in github.notes
+    assert github.notes.count("BLENDER_MIN=") == 1
     assert metadata.read_text(encoding="utf-8").strip() in github.notes
 
 
@@ -116,10 +119,10 @@ def test_matching_digest_cannot_publish_a_mislabeled_stable_build(monkeypatch, a
     archive, notes = archive_with_metadata
     version = (9, 0, 1) if damage == "wrong-version" else (9, 0, 0)
     with zipfile.ZipFile(archive, "w") as output:
-        output.writestr("elastic_fit/__init__.py", f'bl_info = {{"version": {version}, "blender": (4, 2, 0)}}\n')
+        output.writestr("elastic_fit/__init__.py", f'bl_info = {{"version": {version}, "blender": (5, 2, 0)}}\n')
         if damage == "nightly":
             output.writestr("elastic_fit/_nightly.txt", "202601010101 abc1234")
-    notes.write_text(f"SHA256: {hashlib.sha256(archive.read_bytes()).hexdigest()}\nBLENDER_MIN=4.2.0\n", encoding="utf-8")
+    notes.write_text(f"SHA256: {hashlib.sha256(archive.read_bytes()).hexdigest()}\nBLENDER_MIN=5.2.0\n", encoding="utf-8")
     github = GitHub()
     assert publish(monkeypatch, archive_with_metadata, github, "create") == 1
     assert not github.attempts
@@ -144,7 +147,7 @@ def test_hotfix_preserves_the_tag_and_only_advertises_uploaded_bytes(monkeypatch
     archive, metadata = archive_with_metadata
     if error == "metadata":
         original = metadata.read_text(encoding="utf-8")
-        metadata.write_text(original.replace("4.2.0", "99.0.0"), encoding="utf-8")
+        metadata.write_text(original.replace("5.2.0", "3.2.0"), encoding="utf-8")
     result = publish(monkeypatch, archive_with_metadata, github, "hotfix")
     assert github.tag == "b" * 40
     assert ("api", "--method") not in github.attempts and ("release", "create") not in github.attempts

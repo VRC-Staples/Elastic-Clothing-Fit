@@ -15,7 +15,7 @@ Faults(s) == {s, [s EXCEPT !.name = "unknown"], [s EXCEPT !.passed = 0],
              [s EXCEPT !.status = "incomplete"]}
 Init ==
     /\ archive \in Builds
-    /\ notes \in [digest: Builds, minimum: {3, 99}]
+    /\ notes \in [digest: Builds, minimum: {<<3, 2, 0>>, <<5, 2, 0>>}]
     /\ setup \in {"ok", "timeout", "error"}
     /\ rows \in {<<a,b>> : a \in Faults(Good), b \in Faults(Other) \cup {Good}}
     /\ header \in 2..4 /\ phase = "review"
@@ -30,11 +30,11 @@ Report ==
 Next ==
     /\ UNCHANGED <<archive, notes, setup, rows, header>>
     /\ phase' = CASE phase = "review" -> IF Report THEN "metadata" ELSE "reject"
-                  [] phase = "metadata" -> IF notes.digest = archive /\ notes.minimum = 3 THEN "accept" ELSE "reject"
+                  [] phase = "metadata" -> IF notes.digest = archive /\ notes.minimum = <<5, 2, 0>> THEN "accept" ELSE "reject"
                   [] OTHER -> phase
 
 \* Enumerate the one acceptable fixture independently of the validator.
 ExactRelease == phase \in {"accept", "reject"} =>
     ((phase = "accept") <=> (setup = "ok" /\ rows = <<Good, Other>> /\ header = 3 /\
-                              notes = [digest |-> archive, minimum |-> 3]))
+                              notes = [digest |-> archive, minimum |-> <<5, 2, 0>>]))
 =============================================================================

@@ -165,10 +165,45 @@ def _tracking(cleanup, obj):
     _same(_evaluated(obj), world)
     assert bpy.ops.efit.test_eye_tracking(pitch=90) == {"FINISHED"}
     _same(_evaluated(obj)[3], (2, 0, 1.5))
+    _select(rig)
+    assert bpy.ops.efit.reset_eye_tracking() == {"CANCELLED"}
+    _same(_evaluated(obj)[3], (2, 0, 1.5))
+    assert keys["vrc.blink_left"].value == 0
+    _select(obj)
     assert bpy.ops.efit.reset_eye_tracking() == {"FINISHED"}
     _same(_evaluated(obj), original)
     assert keys["vrc.blink_left"].value == 0.125 and keys["CH"].value == 1.25
     assert bpy.ops.efit.reset_eye_tracking() == {"CANCELLED"}
+
+
+def _deleted_face(cleanup):
+    with ExitStack() as face_cleanup:
+        obj = _face(face_cleanup)
+        rig = _skin(cleanup, obj)
+        _expressions(obj)
+        assert bpy.ops.efit.create_eye_tracking() == {"FINISHED"}
+        left, right = rig.pose.bones["LeftEye"], rig.pose.bones["RightEye"]
+        left.rotation_quaternion = (0.8, 0.6, 0, 0)
+        right.rotation_quaternion = (0.8, 0, -0.6, 0)
+        left.location.y, right.location.y = 0.125, -0.25
+
+        def pose():
+            return [(*bone.rotation_quaternion, *bone.location) for bone in (left, right)]
+
+        original = pose()
+        assert bpy.ops.efit.test_eye_tracking(yaw=45, iris_height=0.5, blink=1) == {"FINISHED"}
+        tested = pose()
+        _select(rig)
+
+    assert bpy.ops.efit.reset_eye_tracking.poll()
+    saved = right[avatar_face._EYE_TEST].to_list()
+    right[avatar_face._EYE_TEST] = saved[:-1]
+    assert bpy.ops.efit.reset_eye_tracking() == {"CANCELLED"}
+    _same(pose(), tested)
+    right[avatar_face._EYE_TEST] = saved
+    assert bpy.ops.efit.reset_eye_tracking() == {"FINISHED"}
+    _same(pose(), original)
+    assert all(avatar_face._EYE_TEST not in bone for bone in (left, right))
 
 
 def _independent(cleanup, obj):
@@ -262,6 +297,8 @@ def check():
     try:
         with ExitStack() as cleanup:
             _visemes(_face(cleanup))
+        with ExitStack() as cleanup:
+            _deleted_face(cleanup)
         for case in (_tracking, _independent, _guards, _short_bones):
             with ExitStack() as cleanup:
                 case(cleanup, _face(cleanup))

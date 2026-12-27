@@ -17,6 +17,7 @@ from typing import TypedDict
 
 import bpy
 
+from . import update_handoff
 from ._release import _Release, _ReleaseError, _interpret_release
 
 
@@ -218,7 +219,7 @@ def get_status() -> str:
 
 
 def _online():
-    return not bpy.app.background and getattr(bpy.app, "online_access", True)
+    return not bpy.app.background and bpy.app.online_access
 
 
 def can_download() -> bool:
@@ -512,22 +513,13 @@ def _download_thread(scripts_dir, attempt):
                 os.remove(zip_path)
 
 
-def _cleanup_install_files(script_path="", sidecar_path=""):
-    for p in (script_path, sidecar_path):
-        if p:
-            try:
-                os.remove(p)
-            except OSError:
-                pass
+# The isolated CLI can ask the child for an installation receipt. Never
+# discover or execute an observer from the user's profile or environment.
+_restart_observer: Path | None = None
 
 
 def install_and_restart(reopen_filepath=""):
-    """Stage a one-shot update script and relaunch Blender from the main thread.
-
-    Pass paths and the expected digest in JSON rather than generated source.
-    The timer callback in the new process verifies a staged copy before
-    installation and optionally reopens the .blend file after the attempt.
-    """
+    """Launch the handoff only in the replacement Blender, never at profile startup."""
     ready = _owner.ready_archive()
     if ready is None or not os.path.isfile(ready.path):
         _owner.archive_missing(ready)
@@ -537,47 +529,27 @@ def install_and_restart(reopen_filepath=""):
     if not scripts:
         _owner.fail("Blender could not find the user scripts folder.")
         return
-    startup_dir = os.path.join(scripts, "startup")
-    script_path = os.path.join(startup_dir, "_efit_pending_update.py")
-    sidecar_path = os.path.join(startup_dir, "_efit_update_paths.json")
-
-    sidecar_data = {
-        "zip_path": ready.path,
-        "reopen_filepath": reopen_filepath,
-        "expected_sha256": ready.release.expected_sha256,
-        "max_archive_bytes": MAX_DOWNLOAD_BYTES,
-    }
-    try:
-        script_src = Path(__file__).with_name("update_handoff.py").read_bytes()
-        os.makedirs(startup_dir, exist_ok=True)
-        # Claim the handoff before writing. Another Blender may already be
-        # restarting from this same profile.
-        if os.path.lexists(script_path):
-            raise FileExistsError("Another update is already waiting for a restart.")
-        sidecar = open(sidecar_path, "x", encoding="utf-8")
-    except OSError as exc:
-        _owner.fail(f"Could not prepare update restart: {exc}")
-        return
-    tmp_script = ""
-    try:
-        with sidecar:
-            json.dump(sidecar_data, sidecar)
-        with NamedTemporaryFile(dir=startup_dir, delete=False) as script:
-            tmp_script = script.name
-            script.write(script_src)
-        os.replace(tmp_script, script_path)
-    except OSError as exc:
-        _cleanup_install_files(tmp_script, sidecar_path)
-        _owner.fail(f"Could not prepare update restart: {exc}")
-        return
-
     if not os.path.isfile(bpy.app.binary_path):
         _owner.fail(f"Blender binary not found: {bpy.app.binary_path}")
-        _cleanup_install_files(script_path, sidecar_path)
         return
 
+    startup = Path(scripts) / "startup"
+    if any(os.path.lexists(startup / name) for name in ("_efit_pending_update.py", "_efit_update_paths.json")):
+        _owner.fail("Another update is already waiting for a restart.")
+        return
+    try:
+        script, payload = update_handoff.prepare(Path(ready.path), ready.release.expected_sha256, MAX_DOWNLOAD_BYTES, reopen_filepath)
+    except OSError as exc:
+        _owner.fail(f"Could not prepare update restart: {exc}")
+        return
+
+    command = [bpy.app.binary_path]
+    if _restart_observer is not None:
+        command.extend(["--python", str(_restart_observer)])
+    command.extend(["--python", str(script)])
+    env = {**os.environ, update_handoff.REQUEST_ENV: payload}
     if _owner.ready_archive() is not ready:
-        _cleanup_install_files(script_path, sidecar_path)
+        update_handoff.retire(script)
         return
 
     # On Windows, launch without the parent's console and in a new process group.
@@ -585,10 +557,10 @@ def install_and_restart(reopen_filepath=""):
         kwargs = {}
         if sys.platform == "win32":
             kwargs["creationflags"] = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
-        subprocess.Popen([bpy.app.binary_path], **kwargs)
-    except Exception as exc:
+        subprocess.Popen(command, env=env, **kwargs)
+    except (OSError, ValueError) as exc:
+        update_handoff.retire(script)
         _owner.fail(f"Could not launch Blender: {exc}")
-        _cleanup_install_files(script_path, sidecar_path)
         return
 
     bpy.ops.wm.quit_blender()

@@ -15,7 +15,7 @@ from .avatar_translation import PARENT, read_mapping, translate
 
 _SKIN = ('use_vertex_groups', 'use_bone_envelopes', 'use_deform_preserve_volume', 'vertex_group',
          'invert_vertex_group', 'show_viewport', 'show_render', 'show_in_editmode', 'show_on_cage')
-_KEY = ('slider_min', 'slider_max', 'value', 'interpolation', 'vertex_group', 'mute')
+_KEY = ('slider_min', 'slider_max', 'value', 'interpolation', 'vertex_group', 'mute', 'lock_shape')
 _TWISTS = {
     'arm': {'armtwist', 'upperarmtwist', 'armroll'}, 'elbow': {'forearmtwist', 'wristtwist', 'lowerarmtwist', 'forearmroll'},
     'leg': {'thightwist', 'uplegtwist', 'upperlegtwist', 'legd'}, 'knee': {'calftwist', 'lowerlegtwist', 'kneed'},
@@ -343,9 +343,8 @@ def _hierarchy(rig, meshes, options, mapped):
         if not parent and name != 'Hips' and 'Hips' in roles:
             parent = 'Hips'
         parents[name] = parent
-    if hasattr(rig.data, 'collections'):
-        while rig.data.collections:
-            rig.data.collections.remove(rig.data.collections[0])
+    while rig.data.collections:
+        rig.data.collections.remove(rig.data.collections[0])
     bpy.ops.object.mode_set(mode='EDIT')
     try:
         edit = rig.data.edit_bones
@@ -402,7 +401,7 @@ def _join(context, meshes):
         if not keys.use_relative or any(k.relative_key != keys.reference_key for k in keys.key_blocks):
             raise ValueError('Turn off Join Meshes for absolute keys or keys relative to another expression.')
         for key in keys.key_blocks:
-            settings = tuple(getattr(key, prop) for prop in _KEY), getattr(key, 'lock_shape', False)
+            settings = tuple(getattr(key, prop) for prop in _KEY)
             if key_settings.setdefault(key.name, settings) != settings:
                 raise ValueError(f'Turn off Join Meshes. The settings for {key.name} differ between meshes.')
     donors = [obj.data for obj in meshes if obj != target]
@@ -418,11 +417,9 @@ def _join(context, meshes):
         blocks = target.data.shape_keys.key_blocks
         if set(blocks.keys()) != set(key_settings):
             raise ValueError('Use matching Basis names or turn off Join Meshes.')
-        for name, (settings, locked) in key_settings.items():
+        for name, settings in key_settings.items():
             for prop, value in zip(_KEY, settings):
                 setattr(blocks[name], prop, value)
-            if hasattr(blocks[name], 'lock_shape'):
-                blocks[name].lock_shape = locked
     return target
 
 

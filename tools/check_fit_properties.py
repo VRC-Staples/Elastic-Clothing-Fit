@@ -70,6 +70,19 @@ def smoothing(order, motions, passes, blend):
     np.testing.assert_array_equal(got[isolated], motions[-1])
     np.testing.assert_array_equal(got[frozen], [0, 0, 0])
 
+    # Warm edits change the scale *after* smoothing. Check the inverse row
+    # permutation against the closed-form solution, not an earlier evaluation.
+    for n in (passes, passes + 1):
+        p = controls(fit_amount=0.5, disp_smooth_passes=n, disp_smooth_min=fraction, disp_smooth_max=fraction)
+        adjusted = fit.evaluate(p)
+        for i, j, row in ((a, b, 0), (c, d, 2)):
+            left, right = moves[row : row + 2]
+            center = (left + right) / 4
+            delta = (left - right) * (1 - 2 * fraction) ** n / 4
+            np.testing.assert_allclose(adjusted[[i, j]], [center + delta, center - delta], atol=1e-12, rtol=0)
+        np.testing.assert_array_equal(adjusted[isolated], moves[-1] / 2)
+        np.testing.assert_array_equal(adjusted[frozen], [0, 0, 0])
+
     # A single pair's gradient is always its own median. At half the
     # median threshold the pair saturates, at twice the median it stays
     # flat. Keep both gaps above the absolute floor through eight passes.
@@ -163,13 +176,17 @@ def contacts(contact, fallback, axis, height, margin, scale, shift):
     # along the selected axis is |height|, including contact and equality.
     a = np.array([[0, 0, 0], [8, 0, 0], [0, 8, 0]], dtype=float)
     b = np.array([[1, 1, height], [4, 1, height], [1, 4, height]], dtype=float)
-    left = np.stack([a, b, a, a])
-    right = np.stack([b, a, a + [20, 0, 0], [[2, 2, -1], [2, 2, 1], [3, 3, 0]]])
+    # Only a mixed edge axis separates these at unit margin: z-y is at
+    # most 0 on c and at least 2 on d, for a gap of sqrt(2).
+    c = np.array([[-3, 0, 0], [3, 0, 0], [0, 3, 0]], dtype=float)
+    d = np.array([[0, -3, -1], [0, 1, 3], [1, 0, 3]], dtype=float)
+    left = np.stack([a, b, a, a, c, d])
+    right = np.stack([b, a, a + [20, 0, 0], [[2, 2, -1], [2, 2, 1], [3, 3, 0]], d, c])
     left, right = [np.roll((points + shift) * scale, axis, axis=2) for points in (left, right)]
-    margins = np.full(4, margin * scale, dtype=float)
+    margins = np.array([margin] * 4 + [1, 1], dtype=float) * scale
     near = height == 0 or abs(height) < margin
     for test in (contact, fallback):
-        np.testing.assert_array_equal(test(left, right, margins), [near, near, False, True])
+        np.testing.assert_array_equal(test(left, right, margins), [near, near, False, True, False, False])
 
 
 def main():

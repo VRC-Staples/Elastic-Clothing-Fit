@@ -62,6 +62,7 @@ def _damage_install(folder, config):
         raise ValueError("Unknown installation fault")
     if config["backend"] == "pykdtree":
         wheel = Path(config["wheel"])
+        (folder / "wheels").mkdir(exist_ok=True)
         shutil.copyfile(wheel, folder / "wheels" / wheel.name)
     else:
         for wheel in (folder / "wheels").glob("*.whl"):
@@ -121,7 +122,7 @@ def _exercise_fit(bpy, addon):
 
 def main():
     bpy = importlib.import_module("bpy")
-    if not bpy.app.background or getattr(bpy.app, "online_access", False) or not __debug__:
+    if not bpy.app.background or bpy.app.online_access or not __debug__:
         raise RuntimeError("Use offline background Blender with assertions enabled")
     root, worker = sys.argv[sys.argv.index("--") + 1 :]
     # Windows runners can pass an 8.3 alias for the temporary profile directory.
@@ -150,7 +151,6 @@ def main():
     for attempt in range(2):
         assert ops.addon_enable(module="elastic_fit") == {"FINISHED"}
         try:
-            bpy.app.timers.unregister(addon._efit_start_mcp_server)
             assert "elastic_fit" in bpy.context.preferences.addons and hasattr(bpy.context.scene, "efit_props")
             pool = _check_backend(addon, config["backend"], scripts)
             if attempt == 1 and not config.get("first_install"):

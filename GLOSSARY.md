@@ -4,6 +4,10 @@ Elastic Clothing Fit changes clothing geometry to fit a body while the user adju
 
 ## Language
 
+- Prefitted outfit: Clothing that a designer shaped for a body before the artist starts a new fit.
+- Target body: The body that the artist wants the outfit to fit.
+- Original body: The body that the designer used to shape the outfit. It is distinct from the original clothing mesh.
+- Placement landmark: A point or opening on the outfit that corresponds to a location on the target body, such as a cuff at a wrist.
 - Fitted vertex: A clothing vertex that receives direct fit displacement.
 - Preserved vertex: A clothing vertex excluded from direct fit displacement. Preserve-follow can still move this vertex.
 - Frozen vertex: A clothing vertex outside the selected groups in exclusive fitting. Fit controls do not move this vertex.

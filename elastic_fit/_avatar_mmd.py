@@ -10,8 +10,6 @@ from ._mmd import read_model
 
 def _material(source, folder, images):
     material = bpy.data.materials.new(source.name)
-    if bpy.app.version < (5, 0, 0):
-        material.use_nodes = True
     material.diffuse_color = source.color
     material.use_backface_culling = not source.two_sided
     tree = material.node_tree
@@ -46,8 +44,6 @@ def _material(source, folder, images):
             tree.links.new(opacity, multiply.inputs[0])
             opacity = multiply.outputs[0]
         tree.links.new(opacity, alpha)
-    if (source.texture or source.color[3] < 1) and not hasattr(material, 'surface_render_method'):
-        material.blend_method = 'HASHED'
     return material
 
 
@@ -59,15 +55,11 @@ def _mesh(model, name, collection, folder):
     mesh.loops.foreach_set('vertex_index', model.faces.ravel())
     mesh.polygons.add(len(model.faces))
     mesh.polygons.foreach_set('loop_start', np.arange(0, model.faces.size, 3, dtype=np.int32))
-    if bpy.app.version < (3, 6, 0):
-        mesh.polygons.foreach_set('loop_total', np.full(len(model.faces), 3, dtype=np.int32))
     mesh.polygons.foreach_set('use_smooth', np.ones(len(model.faces), dtype=bool))
     mesh.update(calc_edges=True)
     uv = mesh.uv_layers.new(name='UVMap', do_init=False)
     uv.data.foreach_set('uv', model.uv[model.faces].ravel())
     mesh.normals_split_custom_set_from_vertices(model.normals)
-    if bpy.app.version < (4, 1, 0):
-        mesh.use_auto_smooth = True
     images = {}
     for source in model.materials:
         mesh.materials.append(_material(source, folder, images))
