@@ -7,7 +7,6 @@ import os
 import re
 import sys
 import threading
-import subprocess
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
@@ -518,49 +517,46 @@ def _download_thread(scripts_dir, attempt):
 _restart_observer: Path | None = None
 
 
-def install_and_restart(reopen_filepath=""):
-    """Launch the handoff only in the replacement Blender, never at profile startup."""
+def install_and_restart(reopen_filepath="") -> bool:
+    """Return whether a replacement Blender was launched, not whether it installed."""
     ready = _owner.ready_archive()
     if ready is None or not os.path.isfile(ready.path):
         _owner.archive_missing(ready)
-        return
+        return False
 
     scripts = bpy.utils.user_resource("SCRIPTS")
     if not scripts:
         _owner.fail("Blender could not find the user scripts folder.")
-        return
+        return False
     if not os.path.isfile(bpy.app.binary_path):
         _owner.fail(f"Blender binary not found: {bpy.app.binary_path}")
-        return
+        return False
 
     startup = Path(scripts) / "startup"
     if any(os.path.lexists(startup / name) for name in ("_efit_pending_update.py", "_efit_update_paths.json")):
         _owner.fail("Another update is already waiting for a restart.")
-        return
+        return False
     try:
         script, payload = update_handoff.prepare(Path(ready.path), ready.release.expected_sha256, MAX_DOWNLOAD_BYTES, reopen_filepath)
     except OSError as exc:
         _owner.fail(f"Could not prepare update restart: {exc}")
-        return
+        return False
 
     command = [bpy.app.binary_path]
     if _restart_observer is not None:
         command.extend(["--python", str(_restart_observer)])
     command.extend(["--python", str(script)])
-    env = {**os.environ, update_handoff.REQUEST_ENV: payload}
     if _owner.ready_archive() is not ready:
         update_handoff.retire(script)
-        return
+        return False
 
-    # On Windows, launch without the parent's console and in a new process group.
     try:
-        kwargs = {}
-        if sys.platform == "win32":
-            kwargs["creationflags"] = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
-        subprocess.Popen(command, env=env, **kwargs)
+        child = update_handoff.launch(command, script, payload)
     except (OSError, ValueError) as exc:
         update_handoff.retire(script)
         _owner.fail(f"Could not launch Blender: {exc}")
-        return
+        return False
 
+    update_handoff.transfer(script, os.getpid(), child.pid)
     bpy.ops.wm.quit_blender()
+    return True

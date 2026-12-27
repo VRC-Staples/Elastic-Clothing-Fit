@@ -1,5 +1,6 @@
-"""Check the public motion workflow, including interruption midway through a detached evaluation."""
+"""Check the public motion workflow, including interruption and reference drift."""
 
+from contextlib import contextmanager
 from math import radians, sin
 
 import bpy
@@ -72,7 +73,13 @@ def check_motion():
             # Raise from the second detached evaluation, after the isolated
             # reference agreed, not from the live or preflight read.
             real = attachment_sampling.evaluated
-            inventory = tuple(len(bank) for bank in (bpy.data.scenes, bpy.data.objects, bpy.data.actions))
+
+            def inventory():
+                return tuple(frozenset((item.session_uid, item.users) for item in bank)
+                             for bank in (bpy.data.scenes, bpy.data.collections, bpy.data.objects, bpy.data.meshes,
+                                          bpy.data.armatures, bpy.data.actions))
+
+            original_ids = inventory()
 
             def interrupted(a, b, graph):
                 if a != cloth and graph.scene.frame_current == 2:
@@ -89,7 +96,49 @@ def check_motion():
             finally:
                 attachment_sampling.evaluated = real
             assert _snapshot(ctx, body, cloth, rig) == before
-            assert inventory == tuple(len(bank) for bank in (bpy.data.scenes, bpy.data.objects, bpy.data.actions))
+            assert inventory() == original_ids
+
+            # Change real source inputs after the detached scene has finished.
+            # A unit change leaves the geometry equal but invalidates every mm result.
+            isolated = attachment_sampling.isolated
+            for owner, property_name, changed in ((body.location, 'z', .125),
+                                                   (ctx.scene.unit_settings, 'scale_length', 2.)):
+                assert measure()['status'] == 'REVIEW'
+                assert check(ctx, 'NEXT')['index'] == 0
+                original = getattr(owner, property_name)
+                sampled = []
+
+                @contextmanager
+                def drift(context, objects, reference):
+                    with isolated(context, objects, reference) as sample:
+                        def record(frame):
+                            result = sample(frame)
+                            sampled.append(frame)
+                            return result
+
+                        yield record
+                    assert sampled == [2, 3], sampled
+                    setattr(owner, property_name, changed)
+
+                attachment_sampling.isolated = drift
+                try:
+                    refused = measure()
+                    assert getattr(owner, property_name) == changed
+                    assert refused['status'] == 'UNRESOLVED' and 'reference changed during sampling' in refused['message'], refused
+                    assert not {'samples', 'index'} & refused.keys()
+                    assert check(ctx, 'STATUS') == refused
+                    for action in ('NEXT', 'PREVIOUS'):
+                        try:
+                            check(ctx, action)
+                        except ValueError as exc:
+                            assert str(exc) == refused['message'], exc
+                        else:
+                            raise AssertionError(f'{action} focused stale attachment samples.')
+                    assert inventory() == original_ids
+                finally:
+                    attachment_sampling.isolated = isolated
+                    setattr(owner, property_name, original)
+                assert _snapshot(ctx, body, cloth, rig) == before
 
             def stale():
                 ctx.view_layer.update()

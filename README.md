@@ -593,6 +593,8 @@ When a fit is active, the panel enters **Preview Mode**. In [Local Wrap](#repair
 
 If a checksum is missing or differs, do not install that ZIP. Try a fresh check against the matching release. For a failed restart, see [update recovery](https://github.com/VRC-Staples/Elastic-Clothing-Fit/wiki/Updater#when-the-update-stops).
 
+If Blender closed during an update, check the installed version before retrying. ECF can retry after the previous installer exits. If an older restart still blocks updates, close **all** Blender processes using that profile before moving its `scripts/efit_update_cache/restart` folder aside. Never run a leftover installer script yourself.
+
 For development builds on Blender 5.2 or later, enable **Developer Mode** in the add-on preferences. Change **Use nightly builds** on **Update** and check again. Compare the date and commit with the [nightly build](https://github.com/VRC-Staples/Elastic-Clothing-Fit/releases/tag/nightly). Turn it off for stable searches. This does not downgrade a newer nightly.
 
 ## Requirements

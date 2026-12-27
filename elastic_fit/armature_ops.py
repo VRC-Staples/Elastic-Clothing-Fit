@@ -95,22 +95,24 @@ def _add_bones(context, base, donor, names, rollback):
         raise ValueError("Blender could not preserve all donor bones.")
 
 
-def _require_supported_users(donor):
-    # Removing an armature clears these pointers even on unrelated objects.
+def _require_supported_users(scene, donor):
+    # An owner can use the donor both as a parent or skin and elsewhere.
+    # Count the supported links; user_map alone only identifies the owner.
     for owner in bpy.data.user_map(subset={donor})[donor]:
-        animation = getattr(owner, "animation_data", None)
-        if animation and any(target.id == donor for curve in animation.drivers
-                             for var in curve.driver.variables for target in var.targets):
-            raise ValueError(f"Remove drivers that read '{donor.name}' on '{owner.name}' first.")
-        if not isinstance(owner, bpy.types.Object):
-            continue
-        for part in (owner, *owner.pose.bones) if owner.pose else (owner,):
-            for constraint in part.constraints:
-                if (any(getattr(constraint, field, None) == donor for field in ("target", "pole_target", "space_object"))
-                        or any(t.target == donor for t in getattr(constraint, "targets", ()))):
-                    raise ValueError(f"Retarget constraints on '{owner.name}' before merging.")
-        if any(mod.type != "ARMATURE" and getattr(mod, "object", None) == donor for mod in owner.modifiers):
-            raise ValueError(f"Retarget modifiers on '{owner.name}' before merging.")
+        supported = 0
+        if isinstance(owner, bpy.types.Object):
+            supported = (owner.parent == donor) + sum(
+                mod.type == "ARMATURE" and mod.object == donor for mod in owner.modifiers
+            )
+        elif isinstance(owner, bpy.types.Collection):
+            supported = owner.objects.get(donor.name) == donor
+        elif isinstance(owner, bpy.types.Scene):
+            # Blender counts a base per containing view layer in addition to
+            # the master collection link and the current merge picker.
+            supported = (owner == scene) + (owner.collection.objects.get(donor.name) == donor)
+            supported += sum(layer.objects.get(donor.name) == donor for layer in owner.view_layers)
+        if not supported or owner.user_of_id(donor) > supported:
+            raise ValueError(f"Resolve unsupported references to '{donor.name}' on '{owner.name}' before merging.")
 
 
 def _binding_conflict(obj, group, bone):
@@ -118,6 +120,28 @@ def _binding_conflict(obj, group, bone):
         f"Bone '{bone}' would start moving vertices in '{group}' on '{obj.name}'. Rename the group if it is a mask.",
         mesh=obj.name, group=group, bone=bone,
     )
+
+
+def _require_preserved_bindings(obj, names, donor_deform, target_deform):
+    lost = {}
+    for group in obj.vertex_groups:
+        name = group.name
+        target = names.get(name, name)
+        if name in donor_deform:
+            if target not in target_deform:
+                lost[group.index] = name
+        elif target in target_deform:
+            _binding_conflict(obj, name, target)
+    if not lost:
+        return
+    for vertex in obj.data.vertices:
+        for entry in vertex.groups:
+            if entry.weight > 0 and entry.group in lost:
+                name = lost[entry.group]
+                raise InputConflict(
+                    f"Keep a deforming bone for weighted group '{name}' on '{obj.name}' before rebinding.",
+                    mesh=obj.name, group=name, bone=names[name],
+                )
 
 
 def _rename_weights(obj, names, rollback):
@@ -138,8 +162,6 @@ def _rename_weights(obj, names, rollback):
 
 
 def _reparent(obj, base, donor_to_base, rollback):
-    if obj.parent_type not in {"ARMATURE", "OBJECT"}:
-        raise ValueError(f"Use object parenting and keep the transform on '{obj.name}' before merging.")
     # Preserve the entire parent frame, including shear and reflection.
     # Assigning matrix_world would decompose it and change the local channels.
     inverse = obj.matrix_parent_inverse.copy()
@@ -210,7 +232,7 @@ class EFIT_OT_merge_armatures(_AvatarOperation, Operator):
             if donor.constraints or any(b.constraints or b.custom_shape or b.keys() or b.bone.keys() or b.bone.bbone_segments > 1
                                         for b in donor.pose.bones):
                 raise ValueError("Use a donor without constraints, custom bone controls or segmented bones.")
-            _require_supported_users(donor)
+            _require_supported_users(context.scene, donor)
 
         active_donor = context.active_object == donor
         children = set()
@@ -218,6 +240,7 @@ class EFIT_OT_merge_armatures(_AvatarOperation, Operator):
         base_deform = {b.name for b in base.data.bones if b.use_deform}
         donor_deform = {b.name for b in donor.data.bones if b.use_deform}
         added = {name for name in donor_deform if name.lower() not in base_names} if p.merge_bones else set()
+        target_deform = base_deform | added if added else base_deform
         for obj in bpy.data.objects:
             child = obj.parent == donor and (p.merge_bones or obj.type == "MESH")
             skins = [m for m in obj.modifiers if m.type == "ARMATURE" and m.object == donor]
@@ -232,16 +255,16 @@ class EFIT_OT_merge_armatures(_AvatarOperation, Operator):
             if obj.name not in context.scene.objects or (skins and obj.type != "MESH"):
                 raise ValueError(f"'{obj.name}' uses the donor. Use only mesh bindings in this scene.")
             if child:
+                if obj.parent_type not in {"ARMATURE", "OBJECT"}:
+                    raise ValueError(f"Use object parenting and keep the transform on '{obj.name}' before merging.")
                 children.add(obj)
             if skins:
                 # Alignment can include loose meshes that Reparent never retargets.
                 # Blender binds exact group names, even when we match bones by case.
-                if (p.merge_bones or child) and any(mod.use_vertex_groups for mod in skins):
-                    for group in obj.vertex_groups.keys():
-                        target = names.get(group, group)
-                        if group not in donor_deform and target in base_deform:
-                            _binding_conflict(obj, group, target)
-                bound[obj] = skins
+                uses_groups = (p.merge_bones or child) and any(mod.use_vertex_groups for mod in skins)
+                if uses_groups:
+                    _require_preserved_bindings(obj, names, donor_deform, target_deform)
+                bound[obj] = skins, uses_groups
 
         with ExitStack() as rollback:
             rollback.callback(context.view_layer.update)
@@ -251,10 +274,11 @@ class EFIT_OT_merge_armatures(_AvatarOperation, Operator):
             donor_to_base = base.matrix_world.inverted() @ donor.matrix_world
             for obj in children:
                 _reparent(obj, base, donor_to_base, rollback)
-            for obj, skins in bound.items():
+            for obj, (skins, uses_groups) in bound.items():
                 if not p.merge_bones and obj not in children:
                     continue
-                _rename_weights(obj, names, rollback)
+                if uses_groups:
+                    _rename_weights(obj, names, rollback)
                 for mod in skins:
                     rollback.callback(setattr, mod, "object", donor)
                     mod.object = base

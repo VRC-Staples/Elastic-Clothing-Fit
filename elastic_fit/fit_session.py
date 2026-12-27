@@ -621,23 +621,34 @@ def _validate_saved_uvs(mesh, saved_uvs: dict | None) -> None:
             raise PreviewBakeError(f"UV layer '{name}' no longer matches the Preview's saved UVs. Undo back to before Fit.")
 
 
-def _commit_preview_mesh(cloth, coordinates: np.ndarray | None, preview: FitSession) -> None:
+def _remove_smoothing_modifier(cloth, modifier):
+    name = modifier.name
+    cloth.modifiers.remove(modifier)
+    if name in cloth.modifiers:
+        raise RuntimeError(f"Could not remove Preview smoothing '{name}'.")
+
+
+def _commit_preview_mesh(context, cloth, coordinates: np.ndarray | None, preview: FitSession, modifiers) -> None:
     mesh, saved_uvs = cloth.data, preview.saved_uvs
     _validate_saved_uvs(mesh, saved_uvs)
-    before_uvs = _save_uvs(mesh) if saved_uvs else None
     try:
-        with ExitStack() as rollback:
-            if before_uvs:
+        with ExitStack() as cleanup, ExitStack() as rollback:
+            if modifiers:
+                preview.strategy.smoothing.stage_apply(context, cloth, modifiers, cleanup, rollback)
+            if saved_uvs:
+                before_uvs = _save_uvs(mesh)
                 rollback.callback(_restore_uvs, mesh, before_uvs)
             if coordinates is not None:
                 rollback.callback(_write_coordinates, mesh, geometry.coordinate_buffer(mesh.vertices), None)
                 _write_coordinates(mesh, coordinates, saved_uvs)
             elif saved_uvs:
                 _restore_uvs(mesh, saved_uvs)
-            preview.layout.finish_apply(cloth, preview.prepared.originals)
+            preview.layout.finish_apply(cloth, preview.prepared.originals, rollback=rollback)
+            for modifier in modifiers:
+                _remove_smoothing_modifier(cloth, modifier)
             rollback.pop_all()
     except (RuntimeError, ValueError, TypeError) as exc:
-        raise PreviewBakeError(f"Could not write the fitted mesh: {exc}") from exc
+        raise PreviewBakeError(f"Could not commit Apply: {exc}") from exc
 
 
 def apply(context):
@@ -669,9 +680,7 @@ def apply(context):
             coordinates = _bake_smoothing(context, cloth, tuple((modifier.name, modifier.type) for modifier in modifiers), preview) if modifiers else None
         except (ValueError, RuntimeError) as exc:
             raise PreviewBakeError(str(exc)) from exc
-        _commit_preview_mesh(cloth, coordinates, preview)
-        for modifier in modifiers:
-            cloth.modifiers.remove(modifier)
+        _commit_preview_mesh(context, cloth, coordinates, preview, modifiers)
         rollback.pop_all()
     _finish(context)
     bpy.ops.object.select_all(action="DESELECT")

@@ -22,6 +22,7 @@ class Result:
     metrics: list[dict] = field(default_factory=list)
     trace: list = field(default_factory=list)
     regressions: dict[str, str] = field(default_factory=dict)
+    operator_returns: dict[str, dict[str, dict[str, int]]] = field(default_factory=dict)
 
 
 def compare_trace(results, model, implementation):
@@ -49,8 +50,15 @@ _TITLES = {
     "release-model": "Regression receipts and archive identity",
     "cli": "Local CLI actions in offline Blender",
     "update-model": "Update ownership and late callbacks",
+    "scene-model": "Working copies, binding review and targeted rig edits",
+    "apply-model": "Late Apply failure and refit recovery",
+    "install-model": "Installation rollback and file preservation",
+    "recovery-model": "Interrupted installer ownership",
+    "binding-model": "Exact group identity and deform bindings",
+    "review-model": "Opening, correction and attachment review",
+    "edits-model": "Avatar mesh, pose and material edits",
     "restart-model": "Recheck the ZIP at restart",
-    "lean": "Fitting math, triangle budgets, mesh partitions, group rows and file limits",
+    "lean": "Fitting, geometry, review, edit safety and file limits",
     "avatar": "FBX, mesh, pose, material, shape key and reduction tools",
     "decimation": "Expression surface error at a fixed triangle budget",
     "controls": "Settings, blockers, Undo and Redo",
@@ -125,7 +133,12 @@ def _coverage(title, rows):
             if key in row["with_skips"]:
                 link += ' <b class="skip">with skips</b>'
             groups.append(link)
-        items.append(f'<li>{escape(names)}<br><small>{" · ".join(groups)}</small></li>')
+        scope = ""
+        if "claims" in row:
+            calls = [f'{script}: {", ".join(f"{k} × {n}" for k, n in outcomes.items())}' for script, outcomes in row["returns"].items()]
+            observed = "; ".join(calls) or "No direct operator return observed in passing instrumented suites"
+            scope = f'<br><code>{escape(", ".join(row["claims"]))}</code><br>{escape(observed)}'
+        items.append(f'<li>{escape(names)}{scope}<br><small>{" · ".join(groups)}</small></li>')
     count = sum(len(row["contracts"]) for row in rows)
     return f'<details><summary>{escape(title)} ({count})</summary><ul>{"".join(items)}</ul></details>'
 
@@ -160,7 +173,9 @@ def write_report(folder: Path, results: dict[str, Result]) -> None:
 <section id="checks"><h2>Check results</h2>{evidence}</section>{metrics if failed else ''}
 <section id="coverage"><h2>Coverage map</h2>
 <p>Follow a link to see the check result. “Not run” means this report has no result for that check. It does not mean the check failed.
-A passing group does not verify every control or path. Only trace comparisons replay model states. The private CLI runs locally, outside public CI.</p>{coverage}</section>
+A passing group does not verify every control or path. Each operator lists related claims and direct Blender returns from passing source suites.
+Returns show execution, not effect assertions. They exclude helper calls, polls, exceptions, CLI processes and installed suites.
+Only trace comparisons replay model states. The private CLI runs locally, outside public CI.</p>{coverage}</section>
 <section id="scope"><h2>What this run covers</h2>
 <p>TLA+ explores finite models. Lean proves exact mathematical statements under assumptions. Neither runs Blender or proves its floating-point results.</p>
 <p>Bounded checks cover the listed inputs. Generated cases and garment samples can expose bugs, but cannot rule out clipping on other outfits.</p>

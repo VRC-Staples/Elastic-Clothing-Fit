@@ -81,6 +81,15 @@ def recovery_modifiers(cloth, record):
     return modifiers
 
 
+def _copy_modifier(context, source, target, name):
+    with context.temp_override(object=source, active_object=source, selected_objects=[source, target], selected_editable_objects=[target]):
+        result = bpy.ops.object.modifier_copy_to_selected(modifier=name)
+    copied = target.modifiers.get(name)
+    if result != {"FINISHED"} or copied is None:
+        raise RuntimeError(f"Could not copy Preview smoothing '{name}'.")
+    return copied
+
+
 def startup_cleanup(cloth, *, cleanup: bool) -> list[bpy.types.Modifier]:
     previous = [modifier for modifier in cloth.modifiers if is_previous_smoothing(modifier)]
     if previous and not cleanup:
@@ -156,6 +165,35 @@ class PreviewSmoothing:
         for modifier in obsolete:
             cloth.modifiers.remove(modifier)
         self._owned = owned
+
+    def stage_apply(self, context, cloth, modifiers, cleanup, rollback) -> None:
+        """Back up only the owned effects, including any Blender bind data."""
+        backup = bpy.data.objects.new(f"{EFIT_PREFIX}Apply", cloth.data)
+        cleanup.callback(bpy.data.objects.remove, backup, do_unlink=True)
+        context.scene.collection.objects.link(backup)
+        active = cloth.modifiers.active
+        effects = [(self._owned[m.type], cloth.modifiers.find(m.name)) for m in modifiers]
+        for effect, _ in effects:
+            _copy_modifier(context, cloth, backup, effect.name)
+        rollback.callback(self._restore_removed, context, cloth, backup, effects, active.name if active is not None else None)
+
+    def _restore_removed(self, context, cloth, backup, effects, active_name):
+        missing = [(effect, index) for effect, index in effects if effect.name not in cloth.modifiers]
+        if not missing:
+            return
+        record = saved_fit.preview_record(cloth)
+        persisted = record.get("smoothing") if record is not None else None
+        for effect, index in missing:
+            modifier = _copy_modifier(context, backup, cloth, effect.name)
+            appended = cloth.modifiers.find(effect.name)
+            if appended != index:
+                cloth.modifiers.move(appended, index)
+            uid = getattr(modifier, "persistent_uid", None)
+            self._owned[effect.kind] = _OwnedModifier(effect.name, effect.kind, modifier.as_pointer(), uid)
+            old = persisted.get(effect.kind) if hasattr(persisted, "get") else None
+            if uid is not None and uid != effect.uid and hasattr(old, "get") and old.get("name") == effect.name and old.get("uid") == effect.uid:
+                old["uid"] = uid
+        cloth.modifiers.active = cloth.modifiers[active_name] if active_name is not None else None
 
     def sync(self, cloth, settings) -> None:
         with ExitStack() as rollback:

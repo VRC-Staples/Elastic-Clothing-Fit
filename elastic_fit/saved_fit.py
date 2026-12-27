@@ -20,10 +20,22 @@ def _row_name(key, domain):
     return f".efit_rows_{key}_{domain.lower()}"
 
 
-def _remove_rows(mesh, key, domain):
+def _restore_rows(mesh, name, domain, values):
+    if mesh.attributes.get(name) is None:
+        layer = mesh.attributes.new(name, "INT", domain)
+        layer.data.foreach_set("value", values)
+
+
+def _remove_rows(mesh, key, domain, rollback=None):
     if isinstance(key, str) and key.startswith(_ORDERED_KEY_PREFIX):
-        layer = mesh.attributes.get(_row_name(key, domain))
+        name = _row_name(key, domain)
+        layer = mesh.attributes.get(name)
         if layer is not None and layer.domain == domain and layer.data_type == "INT":
+            if rollback is not None:
+                # The previous Saved fit may already have had its rows reordered.
+                values = np.empty(len(layer.data), dtype=np.int32)
+                layer.data.foreach_get("value", values)
+                rollback.callback(_restore_rows, mesh, name, domain, values)
             mesh.attributes.remove(layer)
 
 
@@ -105,27 +117,30 @@ class PreviewLayout:
         if changed:
             raise ValueError("Clothing topology changed during Preview. Undo back to before Fit.")
 
-    def finish_apply(self, cloth, originals):
-        """Promote this Preview only after all fallible mesh writes succeeded."""
+    def finish_apply(self, cloth, originals, *, rollback=None):
+        """Promote this Preview, retaining undo until the caller commits Apply."""
         mesh = cloth.data
         if preview_record(cloth) is None or mesh.get(_PREVIEW) != self._key:
             raise ValueError("The Preview recovery point changed. Undo back to before Fit.")
         previous_key = cloth.get(_MESH_KEY) if _matches_mesh(cloth) else None
-        with ExitStack() as rollback:
+        with ExitStack() as changes:
             for field in (_MESH_KEY, _MESH, _TOPOLOGY):
-                rollback.callback(_set_property, cloth, field, cloth.get(field))
-            rollback.callback(_set_property, mesh, _MESH_KEY, mesh.get(_MESH_KEY))
+                changes.callback(_set_property, cloth, field, cloth.get(field))
+            changes.callback(_set_property, mesh, _MESH_KEY, mesh.get(_MESH_KEY))
             cloth[_TOPOLOGY] = self._topology
             cloth[_MESH_KEY] = mesh[_MESH_KEY] = self._key
             cloth[_MESH] = mesh
-            # Replace the large buffer last. Until here even the previous
-            # vertex markers are intact and a failed Apply can be retried.
+            _discard_rows(mesh, previous_key, changes)
+            _remove_rows(mesh, self._key, "CORNER", changes)
+            _preserve_property(mesh, _PREVIEW, changes)
+            _preserve_property(cloth, _PREVIEW, changes)
+            del mesh[_PREVIEW]
+            del cloth[_PREVIEW]
+            _preserve_property(cloth, _ORIGINALS, changes)
             cloth[_ORIGINALS] = originals.ravel().tolist()
-            rollback.pop_all()
-        _discard_rows(mesh, previous_key)
-        _remove_rows(mesh, self._key, "CORNER")
-        del mesh[_PREVIEW]
-        del cloth[_PREVIEW]
+            undo = changes.pop_all()
+            if rollback is not None:
+                rollback.callback(undo.close)
 
 
 def _set_property(owner, key, value):
@@ -134,6 +149,16 @@ def _set_property(owner, key, value):
             del owner[key]
     else:
         owner[key] = value
+
+
+def _preserve_property(owner, key, rollback):
+    # IDProperty views borrow storage from the owner and cannot outlive its deletion.
+    value = owner.get(key)
+    if hasattr(value, "to_dict"):
+        value = value.to_dict()
+    elif hasattr(value, "to_list"):
+        value = value.to_list()
+    rollback.callback(_set_property, owner, key, value)
 
 
 @contextmanager
@@ -182,9 +207,9 @@ def discard_copy_markers(mesh):
             del mesh[field]
 
 
-def _discard_rows(mesh, key):
-    _remove_rows(mesh, key, "CORNER")
-    _remove_rows(mesh, key, "POINT")
+def _discard_rows(mesh, key, rollback=None):
+    _remove_rows(mesh, key, "CORNER", rollback)
+    _remove_rows(mesh, key, "POINT", rollback)
 
 
 def _fit_references(obj, mesh):
@@ -270,7 +295,8 @@ def restore_coordinates(cloth):
         flat = np.asarray(record.get(_ORIGINALS), dtype=np.float64)
     except (TypeError, ValueError) as exc:
         raise ValueError("The Saved fit does not contain valid coordinates.") from exc
-    if flat.shape != (3 * len(mesh.vertices),) or not np.isfinite(flat).all():
+    limit = float(np.finfo(np.float32).max)
+    if flat.shape != (3 * len(mesh.vertices),) or not (-limit <= flat.min(initial=0.0) and flat.max(initial=0.0) <= limit):
         raise ValueError("The Saved fit does not contain valid coordinates.")
     return flat
 

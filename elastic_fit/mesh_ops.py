@@ -55,7 +55,7 @@ class EFIT_OT_mesh_split(_MeshOperation, Operator):
         if not super().poll(context):
             return False
         p = context.scene.efit_props
-        if p.mesh_split_mode == "BY_VERTEX_GROUP" and not p.mesh_split_group.strip():
+        if p.mesh_split_mode == "BY_VERTEX_GROUP" and not p.mesh_split_group:
             cls.poll_message_set("Enter a vertex group name in the Split field.")
             return False
         return True
@@ -67,7 +67,7 @@ class EFIT_OT_mesh_split(_MeshOperation, Operator):
         mode = p.mesh_split_mode
         group_index = None
         if mode == "BY_VERTEX_GROUP":
-            group_name = p.mesh_split_group.strip()
+            group_name = p.mesh_split_group
             group = obj.vertex_groups.get(group_name)
             if group is None:
                 raise ValueError(f"Vertex group {group_name!r} not found on {obj.name!r}.")

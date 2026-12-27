@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+import zipfile
 
 import pytest
 
@@ -21,14 +22,17 @@ def test_supported_executables_always_run_offline(monkeypatch, tmp_path, banner)
 def runner(monkeypatch, tmp_path, capsys):
     monkeypatch.setattr(run_all.deploy, "_find_blender", lambda _override: "test-blender")
     monkeypatch.setattr(run_all.deploy, "_read_version", lambda: "1.0.0")
-    monkeypatch.setattr(run_all.deploy, "_build_zip", lambda _version: tmp_path / "addon.zip")
-    (tmp_path / "addon.zip").write_bytes(b"test archive")
+    addon = tmp_path / "elastic_fit"
+    addon.mkdir()
+    (addon / "__init__.py").write_bytes(b"# source-only candidate\n")
+    monkeypatch.setattr(run_all.deploy, "_ROOT", tmp_path)
+    monkeypatch.setattr(run_all.deploy, "_ADDON_DIR", addon)
     monkeypatch.setattr(run_all.deploy, "_run_install", lambda *_args, **kwargs: 0)
     monkeypatch.setattr(run_all, "blender_version", lambda _: (5, 2, 5))
     monkeypatch.setattr(run_all, "offline_flags", lambda _: ("--offline-mode",))
     healthy_output = "[PASS] a completed check\n" * 40
 
-    def invoke(outcomes=None, transport=None, *, extra_args=()):
+    def invoke(outcomes=None, transport=None, *, extra_args=(), programmatic=True):
         outcomes = outcomes or {}
         calls = []
 
@@ -42,11 +46,13 @@ def runner(monkeypatch, tmp_path, capsys):
             outcome = outcomes.get(script, (0, healthy_output + f"@@ECF_COMPLETE@@ {script}\n"))
             if isinstance(outcome, Exception):
                 raise outcome
-            return subprocess.CompletedProcess(command, outcome[0], outcome[1], "")
+            rc, stdout, *stderr = outcome
+            return subprocess.CompletedProcess(command, rc, stdout, stderr[0] if stderr else "")
 
         monkeypatch.setattr(run_all.subprocess, "run", execute)
         destination = tmp_path / "result.json"
-        monkeypatch.setattr(sys, "argv", ["run_all.py", "--programmatic", "--json-out", str(destination), *extra_args])
+        mode = ["--programmatic"] if programmatic else ["--blend-root", str(tmp_path)]
+        monkeypatch.setattr(sys, "argv", ["run_all.py", *mode, "--json-out", str(destination), *extra_args])
         with pytest.raises(SystemExit) as exit_info:
             run_all.main()
         return exit_info.value.code, json.loads(destination.read_text()), capsys.readouterr().out, calls
@@ -85,6 +91,63 @@ def test_programmatic_mode_passes_geometry_flag_to_suites_that_need_blends(runne
     assert "--programmatic" in commands_by_script["suite_fit_pipeline.py"]
     assert "--blend-root" not in commands_by_script["suite_fit_pipeline.py"]
     assert "--programmatic" not in commands_by_script["suite_mesh_tools.py"]
+
+
+@pytest.mark.parametrize(
+    ("rc", "stdout", "stderr", "warning"),
+    [
+        (0, "[SCREENSHOTS] {path}\n", "", None),
+        (0, "[SCREENSHOTS_UNUSED] {path}\n", "", "expected exactly one [SCREENSHOTS] receipt on stdout"),
+        (0, "", "[SCREENSHOTS] {path}\n", "expected exactly one [SCREENSHOTS] receipt on stdout"),
+        (0, "[SCREENSHOTS] {path}\n[SCREENSHOTS] {path}\n", "", "expected exactly one [SCREENSHOTS] receipt on stdout"),
+        (1, "[SCREENSHOTS] {path}\n", "renderer stopped", "exit code 1: renderer stopped"),
+        (1, "renderer stopped\n[SCREENSHOTS] {path}\n", "", "exit code 1:"),
+    ],
+    ids=["successful", "similar-prefix", "stderr-only", "duplicate", "nonzero-exit", "multiline-error"],
+)
+def test_fixture_mode_reports_only_successful_screenshot_receipts(runner, tmp_path, rc, stdout, stderr, warning):
+    path = tmp_path / "output with spaces" / "fit-test" / "20000126_010203"
+    code, _payload, text, calls = runner(
+        {"blender_screenshot.py": (rc, stdout.format(path=path), stderr.format(path=path))},
+        programmatic=False,
+    )
+    # Screenshots are optional; a screenshot failure is not a suite failure.
+    assert code == 0
+    screenshot_calls = [cmd for cmd in calls if Path(cmd[cmd.index("--python") + 1]).name == "blender_screenshot.py"]
+    assert len(screenshot_calls) == 4
+    for cmd in screenshot_calls:
+        assert cmd.index("--python-exit-code") < cmd.index("--python")
+        assert cmd[cmd.index("--python-exit-code") + 1] == "1"
+    receipts = [line for line in text.splitlines() if line.startswith("[SCREENSHOTS]")]
+    if warning is None:
+        assert receipts == [f"[SCREENSHOTS] {path}"] * len(screenshot_calls)
+        assert "[WARN] screenshots failed" not in text
+    else:
+        assert not receipts
+        assert f"[WARN] screenshots failed for Fit Pipeline: {warning}" in text
+
+
+def test_implicit_regression_build_leaves_universal_archive_in_place(runner, monkeypatch, tmp_path):
+    canonical = tmp_path / "ElasticClothingFit-v1.0.0.zip"
+    with zipfile.ZipFile(canonical, "w") as archive:
+        archive.writestr("elastic_fit/native/windows-x64/ecf_tree.dll", b"universal build")
+    previous = canonical.read_bytes()
+    installed = []
+
+    def install(_blender, path, *, env):
+        assert path.parent == Path(env["TEMP"])
+        with zipfile.ZipFile(path) as archive:
+            assert archive.namelist() == ["elastic_fit/__init__.py"]
+        installed.append((path, sha256(path.read_bytes()).hexdigest()))
+        return 0
+
+    monkeypatch.setattr(run_all.deploy, "_run_install", install)
+    code, payload, _, _ = runner()
+    assert code == 0
+    [(path, digest)] = installed
+    assert not path.exists()
+    assert payload["archive_sha256"] == digest
+    assert canonical.read_bytes() == previous
 
 
 def test_supplied_archive_reaches_install_without_rebuilding(runner, monkeypatch, tmp_path):

@@ -3,6 +3,14 @@
 Application | partition_preserves_faces | elastic_fit/mesh_ops.py | Complementary partitions of the same face list | tests/blender_suites/check_geometry_tools.py
 Application | remove_group_row | elastic_fit/operators.py | Stable group and row identities | tests/blender_suites/check_application.py
 Application | remaining_rejections | elastic_fit/fit_session.py | All corrected keys identify current blockers | tests/blender_suites/check_fit_contracts.py
+Storage | coordinate_range | elastic_fit/saved_fit.py | Flat decoded coordinates at a common exact scale, non-finite values fail the extrema test. No claim about conversion or rounding | tests/blender_suites/check_fit_contracts.py
+Safety | face_group_name_exact group_partition_accounting | elastic_fit/mesh_ops.py | Exact resolved group membership on every corner, whole faces and no welding | tests/blender_suites/suite_mesh_tools.py
+Safety | guarded_retarget_keeps_deform_weights | elastic_fit/armature_ops.py | Collision-free retarget with vertex groups and the admitted deform mapping. No pose equivalence | tests/blender_suites/check_geometry_tools.py
+Safety | apply_partial_rollback | elastic_fit/fit_session.py | Independent cells journaled before each write, no external writes and all reverse callbacks succeed | tests/blender_suites/suite_fit_pipeline.py
+Review | opening_verified | elastic_fit/opening_metrics.py | Valid planar rim, computed enclosure, exact scaled measurements and nonnegative tolerances | tests/blender_suites/check_regions.py
+Review | attachment_range_complete | elastic_fit/rings.py | Triangle inequality through the nearest surface point in the enclosing ball, exact distances | tests/blender_suites/check_regions.py
+Review | complementary_pose_masks | elastic_fit/pose_check.py | Matched active bindings with opposite masks, identical deform coverage and positive full weight | tests/blender_suites/check_pose.py
+Review | review_steps_inverse review_wraps_original | elastic_fit/binding_review.py | Fixed nonempty trial list, valid index and Original first | tests/blender_suites/check_pose.py
 Application | archive_bound | elastic_fit/update_handoff.py | Only uncompressed chunk sizes contribute to the cap | tools/_check_release_contracts.py
 Decimation | share_bounds exact_budget reserved_budget account accepted_bound | elastic_fit/avatar_reduce.py | Feasible target and measured capacities. Final excess must not be positive | tests/blender_suites/check_avatar_tools.py
 ProxyTransfer | aligned_transfer neighbor_bias | elastic_fit/pipeline.py | Aligned original prefix and direct face membership | tests/blender_suites/check_geometry_tools.py

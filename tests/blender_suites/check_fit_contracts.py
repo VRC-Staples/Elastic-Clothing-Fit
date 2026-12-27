@@ -11,7 +11,7 @@ import bpy
 import numpy as np
 
 from _programmatic_geometry import make_icosphere
-from elastic_fit import fit_session
+from elastic_fit import fit_session, saved_fit
 from elastic_fit.deformation import PreparedFit
 
 
@@ -453,8 +453,8 @@ def check_invalid_saved_fit(body):
         assert bpy.ops.efit.fit() == {"FINISHED"}
         assert bpy.ops.efit.preview_apply() == {"FINISHED"}
         applied = read_mesh(clothing)
-        clothing.shape_key_add(name="Basis")
-        for reason in ("shape keys", "valid coordinates"):
+
+        def refuse(reason):
             try:
                 fit_session.remove(clothing)
             except ValueError as exc:
@@ -462,12 +462,118 @@ def check_invalid_saved_fit(body):
             else:
                 raise AssertionError(f"Remove Fit ignored a problem with {reason}")
             assert read_mesh(clothing) == applied and bpy.ops.efit.remove.poll()
-            if reason == "shape keys":
-                clothing.shape_key_clear()
-                first = clothing["_efit_originals"][0]
-                clothing["_efit_originals"][0] = float("nan")
-        clothing["_efit_originals"][0] = first
+
+        clothing.shape_key_add(name="Basis")
+        refuse("shape keys")
+        clothing.shape_key_clear()
+        coords = clothing["_efit_originals"]
+        # A single bad component at either end of the buffer must block
+        # the entire write. Check inclusive bounds without deforming the mesh.
+        limit = float.fromhex("0x1.fffffep127")
+        for i, sign in ((0, 1), (len(coords) - 1, -1)):
+            original_value = coords[i]
+            coords[i] = sign * limit
+            assert saved_fit.restore_coordinates(clothing)[i] == sign * limit
+            for bad in (float("nan"), float("inf"), 1e40, float(np.nextafter(limit, np.inf))):
+                coords[i] = sign * bad
+                if np.isfinite(bad):
+                    assert coords[i] == sign * bad, "fixture did not retain the finite float64 overflow"
+                refuse("valid coordinates")
+            coords[i] = original_value
         assert bpy.ops.efit.remove() == {"FINISHED"} and read_mesh(clothing) == original
+
+
+def check_detached_preview_range(body):
+    with garment(body) as (clothing, settings):
+        mesh = clothing.data
+
+        def rows():
+            return {
+                attr.name: (attr.domain, tuple(row.value for row in attr.data))
+                for attr in mesh.attributes if attr.name.startswith(".efit_rows_")
+            }
+
+        def applied_record():
+            return (
+                clothing["_efit_saved_fit_key"], mesh["_efit_saved_fit_key"], clothing["_efit_saved_fit_mesh"],
+                clothing["_efit_saved_fit_topology"], clothing["_efit_originals"].to_list(),
+            )
+
+        def stack():
+            return [
+                (m.name, m.type, m.as_pointer(), m.iterations, m.show_viewport, m.show_render,
+                 m.factor if m.type == "CORRECTIVE_SMOOTH" else m.lambda_factor)
+                for m in clothing.modifiers
+            ]
+
+        original, original_uvs = read_mesh(clothing)
+        assert bpy.ops.efit.fit() == {"FINISHED"}
+        assert bpy.ops.efit.preview_apply() == {"FINISHED"}
+        applied, _ = read_mesh(clothing)
+        assert applied != original
+        previous = applied_record()
+        previous_rows = rows()
+        assert len(previous_rows) == 1
+
+        settings.fit_amount = 0.8
+        settings.smooth_iterations = 3
+        settings.post_laplacian = True
+        assert bpy.ops.efit.fit() == {"FINISHED"}
+        corrective, laplacian = clothing.modifiers
+        assert (corrective.type, laplacian.type) == ("CORRECTIVE_SMOOTH", "LAPLACIANSMOOTH")
+        foreign = clothing.modifiers.new("Foreign smoothing", "CORRECTIVE_SMOOTH")
+        foreign.show_viewport = foreign.show_render = False
+        clothing.modifiers.move(2, 1)
+        clothing.modifiers.active = laplacian
+        expected_stack = stack()
+
+        # A live UV edit must survive both refusal and successful detached recovery.
+        mesh.uv_layers["Contract UV"].data.foreach_set("uv", np.zeros(len(mesh.loops) * 2, dtype=np.float32))
+        preview, edited_uvs = read_mesh(clothing)
+        assert preview not in (applied, original) and edited_uvs != original_uvs
+
+        fit_session.retire()
+        assert not fit_session.has_live_preview() and not bpy.ops.efit.fit.poll()
+        assert fit_session.needs_recovery(clothing) and bpy.ops.efit.remove.poll()
+        record = saved_fit.preview_record(clothing)
+        key = record["_efit_saved_fit_key"]
+        assert key != previous[0]
+        assert set(effect["name"] for _, effect in record["smoothing"].items()) == {corrective.name, laplacian.name}
+        both_rows = rows()
+        assert both_rows.keys() - previous_rows.keys() == {f".efit_rows_{key}_point", f".efit_rows_{key}_corner"}
+        coords = record["_efit_originals"]
+
+        # One float64 ULP beyond float32 max can round back into range on cast.
+        # Remove Fit must reject the stored value itself before a mesh write.
+        outside = float(np.nextafter(float.fromhex("0x1.fffffep127"), np.inf))
+        with patch.object(fit_session, "_write_originals", wraps=fit_session._write_originals) as write:
+            for index, bad in ((0, outside), (len(coords) - 1, -outside)):
+                valid = coords[index]
+                coords[index] = bad
+                assert np.isfinite(bad) and saved_fit.preview_record(clothing)["_efit_originals"][index] == bad
+                pending = record.to_dict()
+                try:
+                    fit_session.remove(clothing)
+                except ValueError as exc:
+                    assert "valid coordinates" in str(exc), exc
+                else:
+                    raise AssertionError(f"Detached Preview accepted out-of-range coordinate {bad}")
+                write.assert_not_called()
+                assert clothing.data == mesh and read_mesh(clothing) == (preview, edited_uvs)
+                assert applied_record() == previous and rows() == both_rows
+                assert mesh["_efit_pending_preview"] == key and saved_fit.preview_record(clothing).to_dict() == pending
+                assert stack() == expected_stack and clothing.modifiers.active == laplacian
+                assert fit_session.needs_recovery(clothing) and bpy.ops.efit.remove.poll()
+                coords[index] = valid
+
+        assert bpy.ops.efit.remove() == {"FINISHED"}
+        assert read_mesh(clothing) == (applied, edited_uvs)
+        assert saved_fit.preview_record(clothing) is None and "_efit_pending_preview" not in mesh and "_efit_pending_preview" not in clothing
+        assert rows() == previous_rows and applied_record() == previous
+        assert stack() == expected_stack[1:2] and clothing.modifiers[0] == foreign
+        assert bpy.ops.efit.remove() == {"FINISHED"}
+        assert read_mesh(clothing) == (original, edited_uvs)
+        assert not rows() and not bpy.ops.efit.remove.poll() and stack() == expected_stack[1:2]
 
 
 def check_lifecycle() -> int:
@@ -483,6 +589,7 @@ def check_lifecycle() -> int:
         check_smoothing_order(body)
         check_empty_group(body)
         check_invalid_saved_fit(body)
+        check_detached_preview_range(body)
         for trace in product(OPERATIONS, repeat=TRACE_LENGTH):
             check_trace(body, trace)
             cases += 1

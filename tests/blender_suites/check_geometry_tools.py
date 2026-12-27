@@ -8,6 +8,7 @@ import bpy
 from mathutils import Vector
 import numpy as np
 
+from elastic_fit.avatar_mesh import InputConflict, operation_errors
 from elastic_fit.geometry import local_correction, temporary_mesh
 from elastic_fit.pipeline import _build_body_bvh, _measure_body_surface, _proxy_samples
 
@@ -114,6 +115,11 @@ def rig(name, root_name, child_name, translation):
 
 def world_matrix(obj):
     return tuple(tuple(row) for row in obj.matrix_world)
+
+
+def posed_world_vertices(obj):
+    posed = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
+    return [tuple(posed.matrix_world @ vertex.co) for vertex in posed.data.vertices]
 
 
 def check_merge(merge_bones, collision, translation, has_modifier, reflected):
@@ -226,11 +232,17 @@ def _check_mask_binding():
         posed = panel.evaluated_get(bpy.context.evaluated_depsgraph_get())
         np.testing.assert_allclose(posed.matrix_world @ posed.data.vertices[0].co, (1, 0, 0), atol=1e-6)
         base.pose.bones["Spine"].location.x = 0
-        # A modifier that ignores vertex groups cannot bind this mask.
+        # Envelope-only retargeting neither binds nor renames this group.
         skin.use_vertex_groups = False
-        mask.name = "Spine"
+        skin.use_bone_envelopes = True
+        envelope_mask = panel.vertex_groups.new(name="Envelope mask")
+        envelope_mask.add([0], 0.5, "REPLACE")
+        skin.vertex_group = envelope_mask.name
         assert bpy.ops.efit.merge_armatures() == {"FINISHED"}
-        assert skin.object == base and not skin.use_vertex_groups
+        assert panel.parent == base and skin.object == base
+        assert skin.use_bone_envelopes and not skin.use_vertex_groups
+        assert mask.name == "spine" and mask.weight(0) == 1
+        assert skin.vertex_group == "Envelope mask" and envelope_mask.weight(0) == 0.5
     finally:
         for collection, old in zip((bpy.data.objects, bpy.data.meshes, bpy.data.armatures), before):
             for item in set(collection) - old:
@@ -274,6 +286,194 @@ def check_merge_bindings():
         base.pose.bones["Root"].location.x = 0.5
         posed = loose.evaluated_get(bpy.context.evaluated_depsgraph_get())
         np.testing.assert_allclose(posed.matrix_world @ posed.data.vertices[0].co, (5.5, 0, 0), atol=1e-6)
+    finally:
+        for collection, old in zip((bpy.data.objects, bpy.data.meshes, bpy.data.armatures), before):
+            for item in set(collection) - old:
+                collection.remove(item, do_unlink=True)
+
+
+def _check_unsupported_donor_user(mixed):
+    before = set(bpy.data.objects), set(bpy.data.meshes), set(bpy.data.armatures)
+    try:
+        base = rig("Base", "Root", "Spine", 4)
+        donor = rig("Donor", "root", "spine", 0)
+        child = mesh_object("Panel", [(1, 0, 0)], [])
+        child.parent = donor
+        skin = child.modifiers.new("Skin", "ARMATURE")
+        skin.object = donor
+        group = child.vertex_groups.new(name="root")
+        group.add([0], 0.75, "REPLACE")
+        owner = child if mixed else mesh_object("Unrelated mirror", [(1, 0, 0)], [])
+        mirror = owner.modifiers.new("Mirror", "MIRROR")
+        mirror.mirror_object = donor
+        settings = bpy.context.scene.efit_props
+        settings.merge_source_armature, settings.merge_target_armature = base, donor
+        settings.merge_bones = settings.merge_align_first = True
+        bpy.context.view_layer.update()
+        original = world_matrix(child), world_matrix(donor)
+        donor_name = donor.name
+
+        assert bpy.ops.efit.merge_armatures() == {"CANCELLED"}, f"Accepted donor used by mirror (mixed={mixed})"
+        bpy.context.view_layer.update()
+        assert bpy.data.objects.get(donor_name) == donor
+        assert mirror.mirror_object == donor and skin.object == donor and child.parent == donor
+        assert group.name == "root" and group.weight(0) == 0.75
+        assert (world_matrix(child), world_matrix(donor)) == original
+    finally:
+        for collection, old in zip((bpy.data.objects, bpy.data.meshes, bpy.data.armatures), before):
+            for item in set(collection) - old:
+                collection.remove(item, do_unlink=True)
+
+
+def _check_deform_rebinding(merge, matched):
+    before = set(bpy.data.objects), set(bpy.data.meshes), set(bpy.data.armatures)
+    try:
+        base = rig("Base", "Root", "Spine", 4)
+        bone = "spine" if matched else "Sleeve"
+        donor = rig("Donor", "root", bone, 0)
+        base.data.bones["Spine"].use_deform = False
+        child = mesh_object("Panel", [(1, 0, 1)], [])
+        child.parent = donor
+        skin = child.modifiers.new("Skin", "ARMATURE")
+        skin.object = donor
+        group = child.vertex_groups.new(name=bone)
+        group.add([0], 0.75, "REPLACE")
+        mask = child.vertex_groups.new(name="Skin mask")
+        mask.add([0], 1, "REPLACE")
+        skin.vertex_group = mask.name
+        settings = bpy.context.scene.efit_props
+        settings.merge_source_armature, settings.merge_target_armature = base, donor
+        settings.merge_bones, settings.merge_align_first = merge, matched
+        bpy.context.view_layer.update()
+        original = world_matrix(child), world_matrix(donor)
+        donor_name = donor.name
+
+        assert bpy.ops.efit.merge_armatures() == {"CANCELLED"}, (merge, matched)
+        bpy.context.view_layer.update()
+        assert bpy.data.objects.get(donor_name) == donor and child.parent == donor and skin.object == donor
+        assert group.name == bone and group.weight(0) == 0.75
+        assert skin.vertex_group == "Skin mask" and mask.weight(0) == 1
+        assert (world_matrix(child), world_matrix(donor)) == original
+        assert set(base.data.bones.keys()) == {"Root", "Spine"} and not base.data.bones["Spine"].use_deform
+
+        # Empty and explicitly zero-weight groups aren't deform bindings.
+        if matched and merge:
+            group.add([0], 0, "REPLACE")
+        elif matched:
+            group.remove([0])
+        else:
+            # Full merge creates this deform bone; Reparent alone cannot.
+            settings.merge_bones = True
+        assert bpy.ops.efit.merge_armatures() == {"FINISHED"}, (merge, matched)
+        assert child.parent == base and skin.object == base
+        assert skin.vertex_group == "Skin mask" and mask.weight(0) == 1
+        if not matched:
+            assert child.vertex_groups["Sleeve"].weight(0) == 0.75 and base.data.bones["Sleeve"].use_deform
+            base.pose.bones["Sleeve"].location.x = 0.5
+            posed = child.evaluated_get(bpy.context.evaluated_depsgraph_get())
+            np.testing.assert_allclose(posed.matrix_world @ posed.data.vertices[0].co, (1.5, 0, 1), atol=1e-6)
+    finally:
+        for collection, old in zip((bpy.data.objects, bpy.data.meshes, bpy.data.armatures), before):
+            for item in set(collection) - old:
+                collection.remove(item, do_unlink=True)
+
+
+def _check_two_donor_skins():
+    before = set(bpy.data.objects), set(bpy.data.meshes), set(bpy.data.armatures)
+    try:
+        base = rig("Base", "Root", "Spine", 4)
+        donor = rig("Donor", "Root", "Sleeve", 0)
+        points = [(1, 0, 1), (2, 0, 1)]
+        panel = mesh_object("Panel", points, [])
+        panel.parent = donor
+        panel.vertex_groups.new(name="Sleeve").add([0, 1], 0.75, "REPLACE")
+        skins, masks = [], []
+        for index, name in enumerate(("First skin", "Second skin")):
+            skin = panel.modifiers.new(name, "ARMATURE")
+            skin.object = donor
+            mask = panel.vertex_groups.new(name=f"{name} mask")
+            mask.add([index], 1, "REPLACE")
+            skin.vertex_group = mask.name
+            skins.append(skin)
+            masks.append(mask)
+        settings = bpy.context.scene.efit_props
+        settings.merge_source_armature, settings.merge_target_armature = base, donor
+        settings.merge_bones, settings.merge_align_first = True, False
+        donor_name = donor.name
+
+        assert bpy.ops.efit.merge_armatures() == {"FINISHED"}
+        assert bpy.data.objects.get(donor_name) is None and panel.parent == base
+        assert list(panel.modifiers) == skins and all(skin.object == base for skin in skins)
+        assert [skin.vertex_group for skin in skins] == [mask.name for mask in masks]
+        assert [panel.vertex_groups["Sleeve"].weight(index) for index in (0, 1)] == [0.75, 0.75]
+        np.testing.assert_allclose(posed_world_vertices(panel), points, rtol=0, atol=1e-6)
+        # Each modifier owns a different vertex: dropping either link leaves
+        # one vertex still, and ignoring a mask moves a vertex twice.
+        base.pose.bones["Sleeve"].location.x = 0.5
+        np.testing.assert_allclose(posed_world_vertices(panel), [(1.5, 0, 1), (2.5, 0, 1)], rtol=0, atol=1e-6)
+    finally:
+        for collection, old in zip((bpy.data.objects, bpy.data.meshes, bpy.data.armatures), before):
+            for item in set(collection) - old:
+                collection.remove(item, do_unlink=True)
+
+
+def _check_existing_base_skin():
+    before = set(bpy.data.objects), set(bpy.data.meshes), set(bpy.data.armatures)
+    try:
+        base = rig("Base", "Root", "Spine", 4)
+        donor = rig("Donor", "Root", "Sleeve", 0)
+        panel = mesh_object("Panel", [(1, 0, 1)], [])
+        panel.parent = donor
+        donor_skin = panel.modifiers.new("Donor skin", "ARMATURE")
+        donor_skin.object = donor
+        sleeve = panel.vertex_groups.new(name="Sleeve")
+        sleeve.add([0], 1, "REPLACE")
+        body = mesh_object("Base skin", [(4, 0, 1), (5, 0, 1)], [])
+        base_skin = body.modifiers.new("Base skin", "ARMATURE")
+        base_skin.object = base
+        conflict = body.vertex_groups.new(name="Sleeve")
+        conflict.add([0], 0.75, "REPLACE")
+        spine = body.vertex_groups.new(name="Spine")
+        spine.add([1], 1, "REPLACE")
+        settings = bpy.context.scene.efit_props
+        settings.merge_source_armature, settings.merge_target_armature = base, donor
+        settings.merge_bones, settings.merge_align_first = True, False
+        bpy.context.view_layer.update()
+        donor_name = donor.name
+        original = tuple(map(world_matrix, (base, donor, panel, body)))
+
+        errors = []
+        token = operation_errors.set(errors)
+        try:
+            assert bpy.ops.efit.merge_armatures() == {"CANCELLED"}
+        finally:
+            operation_errors.reset(token)
+        assert len(errors) == 1 and isinstance(errors[0], InputConflict), errors
+        assert errors[0].details == {"mesh": body.name, "group": "Sleeve", "bone": "Sleeve"}
+        bpy.context.view_layer.update()
+        assert bpy.data.objects.get(donor_name) == donor and settings.merge_target_armature == donor
+        assert panel.parent == donor and donor_skin.object == donor and base_skin.object == base
+        assert set(base.data.bones.keys()) == {"Root", "Spine"} and set(donor.data.bones.keys()) == {"Root", "Sleeve"}
+        assert sleeve.name == conflict.name == "Sleeve" and sleeve.weight(0) == 1 and conflict.weight(0) == 0.75
+        assert spine.name == "Spine" and spine.weight(1) == 1
+        assert tuple(map(world_matrix, (base, donor, panel, body))) == original
+        donor.pose.bones["Sleeve"].location.x = base.pose.bones["Spine"].location.x = 0.5
+        np.testing.assert_allclose(posed_world_vertices(panel), [(1.5, 0, 1)], rtol=0, atol=1e-6)
+        unchanged_body = [(4, 0, 1), (5.5, 0, 1)]
+        np.testing.assert_allclose(posed_world_vertices(body), unchanged_body, rtol=0, atol=1e-6)
+        donor.pose.bones["Sleeve"].location.x = base.pose.bones["Spine"].location.x = 0
+
+        # A capitalization-only correction permits merge without binding the
+        # old base weights. Restore the exact spelling to demonstrate the hazard.
+        conflict.name = "sleeve"
+        assert bpy.ops.efit.merge_armatures() == {"FINISHED"}
+        assert bpy.data.objects.get(donor_name) is None and donor_skin.object == base and base_skin.object == base
+        assert conflict.name == "sleeve" and conflict.weight(0) == 0.75
+        base.pose.bones["Sleeve"].location.x = base.pose.bones["Spine"].location.x = 0.5
+        np.testing.assert_allclose(posed_world_vertices(panel), [(1.5, 0, 1)], rtol=0, atol=1e-6)
+        np.testing.assert_allclose(posed_world_vertices(body), unchanged_body, rtol=0, atol=1e-6)
+        conflict.name = "Sleeve"
+        np.testing.assert_allclose(posed_world_vertices(body), [(4.5, 0, 1), (5.5, 0, 1)], rtol=0, atol=1e-6)
     finally:
         for collection, old in zip((bpy.data.objects, bpy.data.meshes, bpy.data.armatures), before):
             for item in set(collection) - old:
@@ -341,9 +541,21 @@ def check_collapsed_proxy(scale):
 
 
 def main():
-    check_edit_isolation()
-    _check_mask_binding()
-    check_merge_bindings()
+    completed = {}
+
+    def run(case, *args):
+        case(*args)
+        completed[case.__name__] = completed.get(case.__name__, 0) + 1
+
+    run(check_edit_isolation)
+    run(_check_mask_binding)
+    run(check_merge_bindings)
+    for mixed in (False, True):
+        run(_check_unsupported_donor_user, mixed)
+    for merge, matched in ((False, False), (False, True), (True, True)):
+        run(_check_deform_rebinding, merge, matched)
+    run(_check_two_donor_skins)
+    run(_check_existing_base_skin)
     split_cases = list(product((0, 1), repeat=3))
     for labels in split_cases:
         check_split_join(labels)
@@ -359,6 +571,7 @@ def main():
         "@@ECF_CONTRACTS@@ "
         + json.dumps(
             {
+                **completed,
                 "split_join": len(split_cases),
                 "armature_merge": len(merge_cases),
                 "surface": 2 * len(scales),

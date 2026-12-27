@@ -26,11 +26,20 @@ from verify_run_all_json import DEFAULT_REQUIRED_SUITES, verify_identity, verify
 ROOT = Path(__file__).resolve().parents[1]
 BLENDER_ENTRY = ROOT / "tests" / "blender_suites" / "_offline_entry.py"
 NATIVE = {
-    "regions": ("check_regions.py", {"regional_cases": 18, "surface_checks": 13}),
-    "pose": ("check_pose.py", {"pose_diagnostics": 7, "posed_fits": 11, "pose_correctives": 6, "pose_guards": 8}),
+    "regions": ("check_regions.py", {
+        "regional_cases": 18, "surface_checks": 13, "check_placement": 1, "check_opening_moves": 1, "check_wrap": 1,
+        "check_strengths": 1, "check_local_construction": 1, "check_local_wrap": 1, "check_opening_flex": 1,
+    }),
+    "pose": ("check_pose.py", {
+        "pose_diagnostics": 7, "posed_fits": 11, "pose_correctives": 6, "pose_guards": 8, "check_motion": 1, "check_bindings": 1,
+    }),
     "controls": ("check_application.py", {"group_edits": 20, "reset": 6, "blockers": 10, "history": 2}),
     "fit": ("check_fit_contracts.py", {"prepared_fit": 2304, "fit_lifecycle": 625, "saved_rows": 18}),
-    "geometry": ("check_geometry_tools.py", {"split_join": 8, "armature_merge": 32, "surface": 6, "collapsed_proxy": 3}),
+    "geometry": ("check_geometry_tools.py", {
+        "split_join": 8, "armature_merge": 32, "surface": 6, "collapsed_proxy": 3, "check_edit_isolation": 1,
+        "_check_mask_binding": 1, "check_merge_bindings": 1, "_check_unsupported_donor_user": 2, "_check_deform_rebinding": 3,
+        "_check_two_donor_skins": 1, "_check_existing_base_skin": 1,
+    }),
     "avatar": ("check_avatar_tools.py", {
         "fit_slider": 1, "seam_and_custom_selection": 4, "reduction_modes": 5, "reduction_history": 2, "protected_vertices": 1,
         "shared_budget": 1, "reduction_collections": 1, "avatar_pose_cases": 1, "avatar_materials_cases": 1,
@@ -55,6 +64,13 @@ MODELS = {
     "release-model": "ReleaseGate",
     "update-model": "UpdateOwnership",
     "restart-model": "RestartHandoff",
+    "scene-model": "SceneEdits",
+    "apply-model": "ApplyRecovery",
+    "install-model": "InstallTransaction",
+    "recovery-model": "RestartRecovery",
+    "binding-model": "BindingSafety",
+    "review-model": "RegionReview",
+    "edits-model": "AvatarEdits",
 }
 MEASUREMENTS = {
     "quality": ("check_fit_quality.py", "@@ECF_QUALITY@@ ", 5),
@@ -111,6 +127,8 @@ def run_blender(blender: Path, script: str, scratch: Path, logs: Path, *, native
         str(ROOT),
         script,
     ]
+    if script in {entry[0] for entry in NATIVE.values()} or any(script == suite.script for suite in REQUIRED_SUITES):
+        command.append("--observe-operators")
     if native_dir is not None:
         command.append(str(native_dir.resolve()))
     return run_process(command, profile, logs, Path(script).stem, env=env)
@@ -130,6 +148,14 @@ def _receipt(output, marker):
     if not isinstance(payload, dict):
         raise ValueError(f"Invalid {marker} result.")
     return payload
+
+
+def _record_operators(output, script, row):
+    calls = _receipt(output, "@@ECF_OPERATORS@@ ")
+    for name, outcomes in calls.items():
+        if not isinstance(outcomes, dict) or not outcomes or any(type(count) is not int or count < 1 for count in outcomes.values()):
+            raise ValueError(f"Invalid operator observations for {name} in {script}")
+        row.operator_returns.setdefault(name, {})[script] = outcomes
 
 
 def _model(name, scratch, logs, row):
@@ -192,6 +218,7 @@ def _lean(scratch, logs):
     groups = {f"tests/blender_suites/{script}": key for key, (script, _) in NATIVE.items()}
     groups.update({"tools/check_fit_properties.py": "properties", "tools/_check_release_contracts.py": "release",
                    "tests/blender_suites/suite_fit_pipeline.py": "blender-suites",
+                   "tests/blender_suites/suite_mesh_tools.py": "blender-suites",
                    "tests/test_deformation.py": "host", "tests/test_fit_geometry.py": "host"})
     pending = {name: group for group, names in LEAN_EVIDENCE.items() for name in names.split()}
     for line in (ROOT / "tests/lean/contracts.txt").read_text(encoding="utf-8").splitlines():
@@ -240,7 +267,8 @@ def run_native(name: str, blender: Path, scratch: Path, logs: Path, native_dir: 
     script, expected = NATIVE[name]
     output = run_blender(blender, script, scratch, logs, native_dir=native_dir if name == "regions" else None)
     counts = _receipt(output, "@@ECF_CONTRACTS@@ ")
-    if name in ("fit", "controls"):
+    _record_operators(output, script, row)
+    if name in ("fit", "controls", "pose"):
         row.trace = _receipt(output, "@@ECF_TRACE@@ ")["states"]
     if name == "controls":
         check_surface(_receipt(output, "@@ECF_SURFACE@@ "))
@@ -337,6 +365,7 @@ def run_suites(blender: Path, scratch: Path, logs: Path, row: Result, native_dir
                 raise RuntimeError("A skipped check has no reason.")
             if not outcome.ok:
                 raise RuntimeError("\n".join(outcome.failures) or "No passing checks.")
+            _record_operators(output, suite.script, row)
             passed += outcome.passed
             row.notes.append(f"{suite.name}: {outcome.passed} passed")
         except (OSError, RuntimeError) as exc:

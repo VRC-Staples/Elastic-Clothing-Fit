@@ -902,7 +902,14 @@ if __name__ == "__main__":
         "pose_guards": guards(),
     }
     from attachment_cases import check_motion
-    check_motion()
     from binding_cases import check_bindings
-    check_bindings()
+
+    def completed(case):
+        result = case()
+        counts[case.__name__] = counts.get(case.__name__, 0) + 1
+        return result
+
+    completed(check_motion)
+    states = completed(check_bindings)
+    print("@@ECF_TRACE@@ " + json.dumps({"states": states}))
     print("@@ECF_CONTRACTS@@ " + json.dumps(counts))

@@ -56,19 +56,32 @@ def _transaction():
             result = review(_CTX, 'STATUS')
             assert result['status'] == 'READY', result
             identifier = result['candidates'][result['index']]['candidate_id']
+
+            def observe():
+                status = review(_CTX, 'STATUS')
+                selected = 'none' if status['status'] == 'NONE' else ('original' if status['index'] == 0 else 'trial')
+                return [selected, len(set(bpy.data.objects) - objects)]
+
+            objects = set(bpy.data.objects)
+            states = [observe()]
             _refuse('wrong')
             _refuse(identifier, confirm=False)
             assert review(_CTX, 'NEXT')['index'] == 0
+            states.append(observe())
             _refuse(identifier)
             assert review(_CTX, 'PREVIOUS') == result
+            states.append(observe())
             assert review(_CTX, 'NEXT_SAMPLE')['sample_index'] != result['sample_index']
             assert review(_CTX, 'PREVIOUS_SAMPLE') == result
             assert _source_state(_CTX, body, cloth, rig) == before and _inventory() == old
             real = binding_trials.verify_weights
+            corrupted = False
 
             def fail(source, copy, changes):
+                nonlocal corrupted
                 if copy.users_collection:
                     copy.vertex_groups['Joint'].remove([1])
+                    corrupted = True
                 real(source, copy, changes)
 
             def interrupt(source, copy, changes):
@@ -77,6 +90,7 @@ def _transaction():
             try:
                 binding_trials.verify_weights = fail
                 _refuse(identifier)
+                assert corrupted, 'Refusal happened before linked-copy verification.'
                 binding_trials.verify_weights = interrupt
                 try:
                     review(_CTX, 'CREATE', candidate_id=identifier, confirm=True)
@@ -87,10 +101,10 @@ def _transaction():
             finally:
                 binding_trials.verify_weights = real
             assert _source_state(_CTX, body, cloth, rig) == before
-            objects = set(bpy.data.objects)
             assert bpy.ops.efit.create_binding_copy(candidate_id=identifier) == {'FINISHED'}
             copy, = set(bpy.data.objects) - objects
             try:
+                states.append(observe())
                 _refuse(identifier)
                 assert copy.data != cloth.data and copy.data.shape_keys != cloth.data.shape_keys
                 basis, artist = copy.data.shape_keys.key_blocks
@@ -104,6 +118,7 @@ def _transaction():
         finally:
             cloth.data.materials.clear()
             bpy.data.materials.remove(material)
+    return states
 
 
 def _counterexamples():
@@ -267,11 +282,12 @@ def check_bindings():
     p.fit_solver = 'CLASSIC'
     try:
         run()
-        _transaction()
+        states = _transaction()
         _counterexamples()
         _articulation()
         _mixed_patch()
         _preview()
+        return states
     finally:
         attachment_check.clear()
         p.fit_solver = old

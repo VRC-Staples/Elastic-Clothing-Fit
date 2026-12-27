@@ -146,53 +146,49 @@ for m in list(bpy.data.materials):
 
 print("\n=== STEP 3 COMPLETE ===")
 
-print("\n=== STEP 4: split by vertex group ===")
+print("\n=== STEP 4: split by exact vertex group name ===")
 
-mesh_data = bpy.data.meshes.new("ECF_Split_VGData")
-mesh_data.from_pydata(
-    [(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0), (2, 0, 0), (2, 1, 0)],
-    [],
-    [(0, 1, 2, 3), (1, 4, 5, 2)],
-)
-obj = bpy.data.objects.new("ECF_Split_VGObj", mesh_data)
-bpy.context.scene.collection.objects.link(obj)
-vg = obj.vertex_groups.new(name="ECF_TestGroup")
-vg.add([0, 1, 2, 3], 1.0, "ADD")
+vertices = [(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0), (2, 0, 0), (2, 1, 0)]
+left = (0, 1, 2, 3)
+right = (1, 4, 5, 2)
 
-for o in bpy.context.view_layer.objects:
-    o.select_set(False)
-obj.select_set(True)
-bpy.context.view_layer.objects.active = obj
-
-before = _scene_meshes()
-
-p = bpy.context.scene.efit_props
 p.mesh_split_mode = "BY_VERTEX_GROUP"
-p.mesh_split_group = "ECF_TestGroup"
+for group_name, selected_face, retained_face in ((" Cuff", left, right), ("Cuff", right, left), ("  ", right, left)):
+    mesh_data = bpy.data.meshes.new("ECF_Split_VGData")
+    mesh_data.from_pydata(vertices, [], [left, right])
+    obj = bpy.data.objects.new("ECF_Split_VGObj", mesh_data)
+    bpy.context.scene.collection.objects.link(obj)
+    for name, indices in ((" Cuff", left), ("Cuff", right), ("  ", right)):
+        obj.vertex_groups.new(name=name).add(indices, 1.0, "ADD")
 
-result = bpy.ops.efit.mesh_split()
-_assert_equal(result, {"FINISHED"}, "efit.mesh_split returned FINISHED")
+    for o in bpy.context.view_layer.objects:
+        o.select_set(False)
+    obj.select_set(True)
+    bpy.context.view_layer.objects.active = obj
+    before = _scene_meshes()
 
-outputs = _scene_meshes() - before
-if _assert_equal(len(outputs), 1, "vertex-group split creates one output"):
-    (separated,) = outputs
-    mesh = separated.data
-    if _assert_equal(len(mesh.polygons), 1, "the group output has one face"):
+    p.mesh_split_group = ""
+    _assert_equal(bpy.ops.efit.mesh_split.poll(), False, "mesh_split refuses an empty group name")
+
+    p.mesh_split_group = group_name
+    if not _assert_true(bpy.ops.efit.mesh_split.poll(), f"mesh_split accepts group {group_name!r}"):
+        continue
+    _assert_equal(bpy.ops.efit.mesh_split(), {"FINISHED"}, f"mesh_split returned FINISHED for {group_name!r}")
+
+    outputs = _scene_meshes() - before
+    if _assert_equal(len(outputs), 1, f"split by {group_name!r} creates one output"):
+        (separated,) = outputs
+        mesh = separated.data
         _assert_equal(
-            _coordinates(mesh, mesh.polygons[0].vertices),
-            frozenset({(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0)}),
-            "the group output contains the selected quad",
+            [_coordinates(mesh, face.vertices) for face in mesh.polygons],
+            [frozenset(vertices[index] for index in selected_face)],
+            f"the separated mesh contains only the quad assigned to {group_name!r}",
         )
-if _assert_equal(len(obj.data.polygons), 1, "the original mesh retains one face"):
     _assert_equal(
-        _coordinates(obj.data, obj.data.polygons[0].vertices),
-        frozenset({(1, 0, 0), (2, 0, 0), (2, 1, 0), (1, 1, 0)}),
-        "the original retains the other quad and its shared edge",
+        [_coordinates(obj.data, face.vertices) for face in obj.data.polygons],
+        [frozenset(vertices[index] for index in retained_face)],
+        f"the original retains the other quad and its shared edge after splitting {group_name!r}",
     )
-
-p.mesh_split_group = ""
-poll_result = bpy.ops.efit.mesh_split.poll()
-_assert_equal(poll_result, False, "mesh_split poll returns False when group name is empty")
 
 p.mesh_split_group = ""
 p.mesh_split_mode = "LOOSE_PARTS"

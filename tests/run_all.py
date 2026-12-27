@@ -51,6 +51,8 @@ def _run_screenshots(blender, blend_path, out_root, env):
         "--background",
         "--disable-autoexec",
         *offline_flags(blender),
+        "--python-exit-code",
+        "1",
         "--python",
         screenshot_script,
         "--",
@@ -61,19 +63,17 @@ def _run_screenshots(blender, blend_path, out_root, env):
     ]
     try:
         result = subprocess.run(cmd, env=env, capture_output=True, encoding="utf-8", errors="replace", timeout=60)
-        combined = result.stdout + result.stderr
         if result.returncode != 0:
             reason = f"exit code {result.returncode}"
-            stderr_snippet = result.stderr.strip()
-            if stderr_snippet:
-                reason += ": " + stderr_snippet[-200:]
+            details = result.stderr.strip() or result.stdout.strip()
+            if details:
+                reason += ": " + " ".join(details.splitlines())[-200:]
             return None, reason
-        for line in combined.splitlines():
-            if line.strip().startswith("[SCREENSHOTS]"):
-                parts = line.strip().split(None, 1)
-                if len(parts) == 2:
-                    return parts[1], None
-        return None, "no [SCREENSHOTS] line found in output"
+        prefix = "[SCREENSHOTS] "
+        receipts = [line[len(prefix):] for line in result.stdout.splitlines() if line.startswith(prefix)]
+        if len(receipts) != 1 or not receipts[0].strip():
+            return None, "expected exactly one [SCREENSHOTS] receipt on stdout"
+        return receipts[0], None
     except Exception as exc:
         return None, str(exc)
 
@@ -119,18 +119,11 @@ def main():
     print(f"Blender : {blender}")
     print(f"Root    : {blend_root}")
 
-    if args.zip is None:
-        zip_path = deploy._build_zip(deploy._read_version())
-        print(f"Built   : {zip_path}")
-    else:
-        zip_path = args.zip.resolve()
-        print(f"Archive : {zip_path}")
-
     with deploy.isolated_profile() as env:
-        _run(args, blender, zip_path, blend_root, env, t_start)
+        _run(args, blender, blend_root, env, t_start)
 
 
-def _run(args, blender, zip_path, blend_root, env, t_start):
+def _run(args, blender, blend_root, env, t_start):
     print("\n" + "=" * 60)
     print("SETUP: install in a temporary profile")
     print("=" * 60)
@@ -138,12 +131,18 @@ def _run(args, blender, zip_path, blend_root, env, t_start):
     digest = version = None
     fingerprint = suite_fingerprint()
     try:
-        if args.zip is not None and not zip_path.is_file():
-            raise FileNotFoundError(f"Add-on archive not found: {zip_path}")
-        # The build path can be replaced while Blender starts. Hash and install
-        # the same private snapshot, not two successive opens of that path.
-        staged = pathlib.Path(env["TEMP"]) / "candidate.zip"
-        shutil.copyfile(zip_path, staged)
+        scratch = pathlib.Path(env["TEMP"])
+        if args.zip is None:
+            staged = deploy._build_zip(deploy._read_version(), output_dir=scratch)
+            print(f"Built   : {staged}")
+        else:
+            zip_path = args.zip.resolve()
+            print(f"Archive : {zip_path}")
+            if not zip_path.is_file():
+                raise FileNotFoundError(f"Add-on archive not found: {zip_path}")
+            # Hash and install one private snapshot of the caller's archive.
+            staged = scratch / "candidate.zip"
+            shutil.copyfile(zip_path, staged)
         with staged.open("rb") as archive:
             digest = file_digest(archive, "sha256").hexdigest()
         version = blender_version(blender)

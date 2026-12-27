@@ -146,6 +146,7 @@ def inputs(context, pairs):
 
 def _run(context, pairs, frames, tolerance):
     objects, reference, gap, bindings = inputs(context, pairs)
+    signature = _signature(context)
     cloth, body = objects[:2]
     weights = diagnosis.influences(cloth, bindings)
     scale = context.scene.unit_settings.scale_length * 1000
@@ -166,10 +167,11 @@ def _run(context, pairs, frames, tolerance):
     with sampling.isolated(context, objects, reference) as sample:
         for frame in frames:
             observe(frame, reference if frame == base else sample(frame))
-    # Flush temporary user-count and dependency changes before publishing. No
-    # result may survive a different reference than the one actually sampled.
-    actual = sampling.evaluated(cloth, body, context.evaluated_depsgraph_get())
-    if not all(np.array_equal(a, b) for a, b in zip(reference, actual)):
+    # Flush temporary dependency changes before publishing. Both the sampling
+    # inputs (such as scene units) and the evaluated reference must still match.
+    graph = context.evaluated_depsgraph_get()
+    if signature != _signature(context) or not all(
+            np.array_equal(a, b) for a, b in zip(reference, sampling.evaluated(cloth, body, graph))):
         raise ValueError('The reference changed during sampling. Restore the fit and try again.')
     watched = opening_check._watch((cloth, body))
     for obj in objects:
@@ -180,7 +182,7 @@ def _run(context, pairs, frames, tolerance):
     report = dict(reference_frame=base, sample_count=len(frames), samples=rows, tolerance_mm=tolerance,
                   minimum_gap_mm=gap.minimum * scale, region=gap.group,
                   region_gap_mm=gap.regional * scale if gap.regional is not None else None, **diagnosis.summarize(rows))
-    return _Review(report, _signature(context), watched, outlines, positions)
+    return _Review(report, signature, watched, outlines, positions)
 
 
 def check(context, action='CHECK', *, attachments=(), frames=(), subdivisions=0, tolerance_mm=.1):

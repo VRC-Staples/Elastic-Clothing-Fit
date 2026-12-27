@@ -2,6 +2,8 @@ import hashlib
 import importlib
 import json
 import os
+import re
+import subprocess
 import sys
 from contextlib import suppress
 from pathlib import Path
@@ -11,6 +13,7 @@ import bpy
 
 
 REQUEST_ENV = "ECF_RESTART_REQUEST"
+_GUARD_ENV = "ECF_RESTART_GUARD"
 
 
 def _file_stamp(filepath):
@@ -25,10 +28,113 @@ def _script_name(payload):
     return hashlib.sha256(payload.encode()).hexdigest() + ".py"
 
 
+def _owner(script, pid):
+    return script.with_suffix(f".{pid}.owner")
+
+
+def _exited(pid):
+    # Unknown ownership (including access denied or a reused PID) must block.
+    if sys.platform == "win32":
+        import _winapi
+
+        try:
+            handle = _winapi.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
+        except OSError as exc:
+            return exc.winerror == 87  # ERROR_INVALID_PARAMETER: no such process
+        try:
+            return _winapi.WaitForSingleObject(handle, 0) == 0
+        finally:
+            _winapi.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except PermissionError:
+        pass
+    return False
+
+
+def launch(command, script, payload):
+    """Keep the parent marker busy from before spawn until the child transfers it."""
+    marker = _owner(script, os.getpid())
+    env = {**os.environ, REQUEST_ENV: payload}
+    if sys.platform == "win32":
+        import _winapi
+
+        # Share reads and renames (FILE_SHARE_READ | FILE_SHARE_DELETE),
+        # but not the write access requested by a reclaimer. Unlike a byte
+        # range lock, the sharing restriction follows the inherited handle.
+        handle = _winapi.CreateFile(str(marker), _winapi.GENERIC_READ, 1 | 4, 0, _winapi.OPEN_EXISTING, 0, 0)
+        try:
+            os.set_handle_inheritable(handle, True)
+            env[_GUARD_ENV] = str(handle)
+            startup = subprocess.STARTUPINFO(lpAttributeList={"handle_list": [handle]})
+            flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+            return subprocess.Popen(command, env=env, creationflags=flags, startupinfo=startup)
+        finally:
+            _winapi.CloseHandle(handle)
+
+    import fcntl
+
+    with marker.open("rb") as guard:
+        fcntl.flock(guard, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        env[_GUARD_ENV] = str(guard.fileno())
+        return subprocess.Popen(command, env=env, pass_fds=(guard.fileno(),))
+
+
+def _recover(slot):
+    # Never take over a legacy or unrecognized slot, or follow a redirected one.
+    if slot.resolve() != slot.parent.resolve() / slot.name:
+        return
+    entries = set(slot.iterdir())
+    if not entries:
+        slot.rmdir()
+        return
+    if any(path.is_symlink() or not path.is_file() for path in entries):
+        return
+    marker = next((path for path in entries if path.suffix == ".owner"), None)
+    if marker is None:
+        return
+    match = re.fullmatch(r"([a-f0-9]{64})\.([1-9][0-9]{0,9})\.owner", marker.name)
+    if not match:
+        return
+    stem, pid = match[1], int(match[2])
+    script = slot / f"{stem}.py"
+    claimed = slot / f"{stem}.claimed"
+    if entries - {marker, script, claimed} or pid > 0x7fffffff or not _exited(pid):
+        return
+    # The PID may still be the parent's after it died in Popen. The child
+    # inherits the guard atomically with launch and drops it only after the
+    # rename or on exit. No new launch can acquire this nonce after PID exit.
+    try:
+        with marker.open("r+b") as probe:
+            if sys.platform != "win32":
+                import fcntl
+
+                fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except (PermissionError, BlockingIOError):
+        return
+    # The exact marker rename still arbitrates between competing reclaimers.
+    mine = _owner(script, os.getpid())
+    marker.rename(mine)
+    script.unlink(missing_ok=True)
+    claimed.unlink(missing_ok=True)
+    mine.unlink()
+    slot.rmdir()
+
+
+def transfer(script, parent_pid, child_pid):
+    # Either side may arrive first. The parent publishes the child PID before
+    # quitting; the child can take ownership even if the parent was interrupted.
+    if parent_pid != child_pid:
+        with suppress(FileNotFoundError):
+            _owner(script, parent_pid).rename(_owner(script, child_pid))
+
+
 def retire(script):
-    # Never remove a shared slot unless we removed our own file first.
     with suppress(OSError):
         script.unlink()
+        _owner(script, os.getpid()).unlink()
         script.parent.rmdir()
 
 
@@ -37,6 +143,7 @@ def prepare(archive: Path, digest: str, cap: int, reopen_filepath: str):
     # request. A fresh nonce distinguishes even retries of the same ZIP.
     payload = json.dumps({
         "nonce": os.urandom(16).hex(),
+        "parent_pid": os.getpid(),
         "zip_path": str(archive),
         "expected_sha256": digest,
         "max_archive_bytes": cap,
@@ -45,23 +152,20 @@ def prepare(archive: Path, digest: str, cap: int, reopen_filepath: str):
     })
     slot = archive.parent / "restart"
     script = slot / _script_name(payload)
-    source = Path(__file__).read_bytes()
-    try:
-        slot.mkdir(mode=0o700)
-    except FileExistsError:
-        raise FileExistsError("Another update is already waiting for a restart.") from None
-    try:
-        output = script.open("xb")
-    except OSError:
-        with suppress(OSError):
-            slot.rmdir()
-        raise
-    try:
-        with output:
-            output.write(source)
-    except OSError:
-        retire(script)
-        raise
+    if slot.exists():
+        _recover(slot)
+    # Publish the owner and script together. A concurrent preparation must
+    # never see an empty directory between mkdir and the first file write.
+    with TemporaryDirectory(dir=archive.parent, prefix="preparing-") as directory:
+        pending = Path(directory) / script.name
+        pending.write_bytes(Path(__file__).read_bytes())
+        _owner(pending, os.getpid()).touch()
+        try:
+            pending.parent.rename(slot)
+        except OSError:
+            if slot.exists():
+                raise FileExistsError("Another update is already waiting for a restart.") from None
+            raise
     return script, payload
 
 
@@ -159,6 +263,17 @@ def register():
     if script.parent != Path(request["zip_path"]).parent / "restart":
         return
     del os.environ[REQUEST_ENV]
+    transfer(script, request["parent_pid"], os.getpid())
+    guard = os.environ.pop(_GUARD_ENV, None)
+    if guard is not None and request["parent_pid"] != os.getpid():
+        if sys.platform == "win32":
+            import _winapi
+
+            _winapi.CloseHandle(int(guard))
+        else:
+            os.close(int(guard))
+    if not _owner(script, os.getpid()).is_file():
+        return
     may_reopen = request["reopen_stamp"] is not None and _untouched()
     # Loading a project must not strand the writer slot. The reopen timer
     # itself is nonpersistent and also checks for edits just before opening.

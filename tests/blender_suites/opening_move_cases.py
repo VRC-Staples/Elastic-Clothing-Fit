@@ -2,12 +2,13 @@
 
 from contextlib import ExitStack
 from math import cos, pi
+from unittest.mock import patch
 
 import bpy
 import numpy as np
 
 from check_clearance import MM, coordinates, mesh_object
-from elastic_fit import fit_session, touchup
+from elastic_fit import fit_session, opening_move, touchup
 from elastic_fit.opening_check import placement
 from elastic_fit.opening_move import position
 from opening_cases import _selection
@@ -161,6 +162,49 @@ def _check_move_history(ctx, body, cloth, original):
     assert _other_data(ctx, body, cloth) == others
 
 
+def _check_move_readback_rollback(ctx, body, cloth, original):
+    others = _other_data(ctx, body, cloth)
+    brush = touchup.edit(ctx, 'MOVE', 0, .05, delta=(0, 0, MM))
+    assert brush['changed'] > 0 and brush['undo_steps'] == 1, brush
+    before = coordinates(cloth)
+    assert before[0, 2] > original[0, 2] + .9 * MM
+    declared = _check_pair(ctx)
+    move_id = _review(ctx)
+    digest = opening_move.geometry_digest
+
+    def mismatched_readback(local, points, triangles):
+        # The exact check sees an already-written move, not the preflight mesh.
+        np.testing.assert_array_equal(local, coordinates(cloth))
+        np.testing.assert_allclose((local - before) / MM, np.tile(_SHIFT, (96, 1)), rtol=0, atol=.02)
+        readback = local.copy()
+        readback[0, 2] = np.nextafter(readback[0, 2], np.float32(1.))
+        return digest(readback, points, triangles)
+
+    with patch.object(opening_move, 'geometry_digest', side_effect=mismatched_readback) as readback:
+        try:
+            position(ctx, 'USE', move_id=move_id)
+        except ValueError as error:
+            assert 'The live mesh did not match the review.' in str(error), error
+        else:
+            raise AssertionError('Use accepted a mismatched live readback.')
+    readback.assert_called_once()
+    assert coordinates(cloth).tobytes() == before.tobytes()
+    assert _other_data(ctx, body, cloth) == others
+    assert position(ctx, 'STATUS') == {'active': False}
+    assert placement(ctx, 'REFRESH') == declared
+    _reject(ctx, 'USE', move_id=move_id)
+
+    retry_id = _review(ctx)
+    used = position(ctx, 'USE', move_id=retry_id)
+    assert used['used'] is True and used['move_id'] == retry_id and used['undo_steps'] == 2, used
+    _placed(ctx, cloth, before)
+    assert touchup.edit(ctx, 'UNDO')['undo_steps'] == 1
+    assert coordinates(cloth).tobytes() == before.tobytes()
+    assert touchup.edit(ctx, 'UNDO')['undo_steps'] == 0
+    assert coordinates(cloth).tobytes() == original.tobytes()
+    assert _other_data(ctx, body, cloth) == others
+
+
 def _show_fit(ctx, cloth):
     assert bpy.ops.efit.preview_apply() == {'CANCELLED'}, 'Applied the starting position instead of requiring Show Fit'
     ctx.scene.efit_props.show_start_position = False
@@ -294,6 +338,7 @@ def check_opening_moves():
             _begin(ctx, body, cloth, original)
             _check_read_only(ctx, body, cloth, original)
             _check_move_history(ctx, body, cloth, original)
+            _check_move_readback_rollback(ctx, body, cloth, original)
 
             _check_pair(ctx)
             _use(ctx, cloth, original)

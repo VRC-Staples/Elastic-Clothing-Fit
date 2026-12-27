@@ -27,6 +27,11 @@ PATHS = {
         'controls', '~shared', ['last = "clear"', 'last = "fit"', 'history = "undo"', 'history = "redo"'],
         [2, 3, 4], 'IF owner THEN "live" ELSE "retired"',
     ),
+    'scene-model': (
+        'pose', 'request.kind = "binding" /\\ request.eligible /\\ request.confirmed /\\ request.exact /\\ request.fault = "none"',
+        ['phase = "reviewed"', 'selection = "original"', 'selection = "trial"', 'phase = "staged"', 'phase = "linked"', 'phase = "done"'],
+        [1, 2, 3, 6], '<<selection, IF scene.copy.linked THEN 1 ELSE 0>>',
+    ),
     'session-model': (
         'cli', 'TRUE', ['phase = "running" /\\ action = "save"', 'phase = "running"', 'phase = "error"', 'phase = "ready"'],
         [3, 4], '<<file, phase>>',

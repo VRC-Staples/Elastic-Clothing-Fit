@@ -724,7 +724,12 @@ def _check_smoothing_failure_and_retry(smoothing_cloth, mesh, original_uvs, fail
                 target.modifiers.remove(target.modifiers[names[1]])
         return result
 
-    object_ops = SimpleNamespace(modifier_apply=fail_second_bake, mode_set=bpy.ops.object.mode_set, select_all=bpy.ops.object.select_all)
+    object_ops = SimpleNamespace(
+        modifier_apply=fail_second_bake,
+        modifier_copy_to_selected=bpy.ops.object.modifier_copy_to_selected,
+        mode_set=bpy.ops.object.mode_set,
+        select_all=bpy.ops.object.select_all,
+    )
     real_restore_uvs = fit_session._restore_uvs
     restored = []
 
@@ -1287,6 +1292,152 @@ def _check_refit_after_apply():
         bpy.data.meshes.remove(mesh)
 
 
+def _check_late_apply_rollback(failure, recovery):
+    garment = make_icosphere("ECF_LateApply", radius=1.25, subdivisions=1)
+    mesh = garment.data
+    mesh.vertices[0].co *= 1.35
+    uv = mesh.uv_layers.new(name="ECF_LateApplyUV")
+    original_uvs = np.linspace(0, 1, 2 * len(uv.data), dtype=np.float32)
+    uv.data.foreach_set("uv", original_uvs)
+    original = _base_coordinates(garment)
+    p.clothing_obj = garment
+    p.preserve_uvs = True
+    p.smooth_iterations = 0
+    p.post_laplacian = False
+    p.fit_amount = 0.5
+    label = f"{failure} then {recovery}"
+
+    def uvs():
+        values = np.empty_like(original_uvs)
+        mesh.uv_layers["ECF_LateApplyUV"].data.foreach_get("uv", values)
+        return values
+
+    def stack():
+        return [
+            (m.name, m.type, m.iterations, m.show_viewport, m.show_render,
+             m.use_only_smooth if m.type == "CORRECTIVE_SMOOTH" else m.lambda_factor)
+            for m in garment.modifiers
+        ]
+
+    try:
+        _assert_equal(bpy.ops.efit.fit(), {"FINISHED"}, f"{label}: initial Fit starts")
+        _assert_equal(bpy.ops.efit.preview_apply(), {"FINISHED"}, f"{label}: initial Fit applies")
+        applied = _base_coordinates(garment)
+        previous_key = mesh["_efit_saved_fit_key"]
+        previous_rows = _fit_row_markers(mesh)
+        p.fit_amount = 0.8
+        _assert_equal(_start_smoothing_preview(garment), {"FINISHED"}, f"{label}: refit starts")
+        _, session = fit_session.current(bpy.context)
+        record = saved_fit.preview_record(garment)
+        pending_key = record["_efit_saved_fit_key"]
+        expected_rows = _fit_row_markers(mesh)
+        _assert_true(previous_rows < expected_rows, f"{label}: previous and Preview rows coexist")
+        corrective, laplacian = garment.modifiers
+        corrective.use_only_smooth = True
+        corrective.show_render = False
+        foreign = garment.modifiers.new("ECF_Foreign", "CORRECTIVE_SMOOTH")
+        foreign.show_viewport = False
+        garment.modifiers.move(2, 1)
+        garment.modifiers.active = laplacian
+        unchanged = {m.name: m.as_pointer() for m in (foreign, laplacian)}
+        expected_stack = stack()
+        before = _base_coordinates(garment)
+        evaluated = _evaluated_coordinates(garment)
+        modified_uvs = 1 - original_uvs
+        mesh.uv_layers["ECF_LateApplyUV"].data.foreach_set("uv", modified_uvs)
+        objects_and_meshes = (set(bpy.data.objects.keys()), set(bpy.data.meshes.keys()))
+        injected = []
+
+        def fail():
+            injected.append(True)
+            raise RuntimeError("injected late Apply failure")
+
+        def check_promotion():
+            _assert_true(
+                saved_fit.preview_record(garment) is None and mesh["_efit_saved_fit_key"] == pending_key
+                and np.array_equal(np.asarray(garment["_efit_originals"]), applied.ravel()),
+                f"{label}: the new Saved fit was actually promoted",
+            )
+            _assert_equal(len(_fit_row_markers(mesh)), 1, f"{label}: previous and Preview corner markers were actually removed")
+
+        real_remove_rows = saved_fit._remove_rows
+        real_promote = saved_fit.PreviewLayout.finish_apply
+        real_remove_modifier = fit_session._remove_smoothing_modifier
+
+        def fail_after_rows(target, key, domain, rollback=None):
+            real_remove_rows(target, key, domain, rollback)
+            if target == mesh and key == pending_key and domain == "CORNER":
+                _assert_true(not previous_rows.intersection(_fit_row_markers(mesh)), f"{label}: previous rows were already removed")
+                _assert_equal(len(_fit_row_markers(mesh)), 1, f"{label}: Preview corner rows were actually removed")
+                fail()
+
+        def fail_after_promotion(layout, target, originals, **kwargs):
+            real_promote(layout, target, originals, **kwargs)
+            check_promotion()
+            fail()
+
+        def fail_after_remove(target, modifier):
+            name = modifier.name
+            real_remove_modifier(target, modifier)
+            check_promotion()
+            _assert_equal(list(garment.modifiers.keys()), [name for name, *_ in expected_stack[1:]], f"{label}: first live modifier was actually removed")
+            _assert_true(name not in garment.modifiers and not np.array_equal(_base_coordinates(garment), before),
+                         f"{label}: modifier removal follows a real write to live coordinates")
+            _assert_true(np.array_equal(uvs(), original_uvs), f"{label}: modifier removal follows a real write to live UVs")
+            fail()
+
+        fault = {
+            "marker removal": patch.object(saved_fit, "_remove_rows", fail_after_rows),
+            "promotion": patch.object(saved_fit.PreviewLayout, "finish_apply", fail_after_promotion),
+            "first modifier removal": patch.object(fit_session, "_remove_smoothing_modifier", fail_after_remove),
+        }[failure]
+        with fault:
+            _assert_equal(bpy.ops.efit.preview_apply(), {"CANCELLED"}, f"{label}: Apply reports failure")
+        _assert_equal(injected, [True], f"{label}: fault was reached")
+        _assert_true(garment.data == mesh and np.array_equal(_base_coordinates(garment), before), f"{label}: original live mesh and coordinates survive")
+        _assert_true(np.array_equal(uvs(), modified_uvs), f"{label}: live UVs survive")
+        _assert_equal(stack(), expected_stack, f"{label}: modifier settings and stack order survive")
+        _assert_equal(garment.modifiers.active.name, laplacian.name, f"{label}: active modifier survives")
+        _assert_equal({name: garment.modifiers[name].as_pointer() for name in unchanged}, unchanged, f"{label}: present modifiers are not replaced")
+        _assert_true(np.array_equal(_evaluated_coordinates(garment), evaluated), f"{label}: evaluated smoothing survives")
+        _assert_equal(_fit_row_markers(mesh), expected_rows, f"{label}: both sets of row markers survive")
+        _assert_true(
+            fit_session.current(bpy.context) == (garment, session) and bpy.ops.efit.preview_apply.poll() and bpy.ops.efit.preview_cancel.poll(),
+            f"{label}: the same live Preview still owns its smoothing and can Apply or Cancel",
+        )
+        _assert_true(
+            garment["_efit_saved_fit_key"] == mesh["_efit_saved_fit_key"] == previous_key
+            and np.array_equal(np.asarray(garment["_efit_originals"]), original.ravel()),
+            f"{label}: earlier Saved fit survives",
+        )
+        restored_record = saved_fit.preview_record(garment)
+        _assert_true(restored_record is not None and restored_record["_efit_saved_fit_key"] == pending_key
+                     and np.array_equal(np.asarray(restored_record["_efit_originals"]), applied.ravel()),
+                     f"{label}: interrupted Preview recovery point survives")
+        _assert_equal((set(bpy.data.objects.keys()), set(bpy.data.meshes.keys())), objects_and_meshes, f"{label}: no rollback data blocks remain")
+
+        if recovery == "retry":
+            _assert_equal(bpy.ops.efit.preview_apply(), {"FINISHED"}, f"{label}: retry succeeds")
+            _assert_true(np.array_equal(_base_coordinates(garment), evaluated) and np.array_equal(uvs(), original_uvs),
+                         f"{label}: retry bakes the displayed shape and restores saved UVs")
+            expected_removal = applied
+        else:
+            if recovery == "remove":
+                fit_session.retire()
+                finish = bpy.ops.efit.remove
+            else:
+                finish = bpy.ops.efit.preview_cancel
+            _assert_equal(finish(), {"FINISHED"}, f"{label}: Preview recovery succeeds")
+            _assert_true(np.array_equal(_base_coordinates(garment), applied), f"{label}: recovers the pre-refit garment")
+            _assert_equal(_fit_row_markers(mesh), previous_rows, f"{label}: only the previous Saved fit rows remain")
+            expected_removal = original
+        _assert_equal(list(garment.modifiers.keys()), [foreign.name], f"{label}: recovery consumes only owned modifiers")
+        _assert_equal(bpy.ops.efit.remove(), {"FINISHED"}, f"{label}: Remove Fit remains available")
+        _assert_true(np.array_equal(_base_coordinates(garment), expected_removal), f"{label}: Remove Fit restores the correct original")
+    finally:
+        _remove_smoothing_test_clothing(garment)
+
+
 def _check_reopened_preview():
     garment = make_icosphere("ECF_Interrupted", radius=1.25, subdivisions=1)
     settings = bpy.context.scene.efit_props
@@ -1379,6 +1530,12 @@ if _programmatic:
     print("\n=== Failed smoothing bakes leave Preview open and intact ===")
     for bake_failure in ("cancelled second bake", "missing second modifier", "failed UV commit"):
         _check_atomic_smoothing_apply(bake_failure)
+
+    print("\n=== Failed live Apply preserves both refit recovery points ===")
+    with bpy.context.temp_override(window=_win, area=_area, region=_region):
+        for late_failure, recovery in (("marker removal", "cancel"), ("promotion", "retry"),
+                                       ("first modifier removal", "retry"), ("first modifier removal", "remove")):
+            _check_late_apply_rollback(late_failure, recovery)
 
     print("\n=== Preview smoothing touches only the effects it owns ===")
     with bpy.context.temp_override(window=_win, area=_area, region=_region):

@@ -6,7 +6,9 @@ Usage:
 Arguments (after the -- separator):
     --blend-file <path>   Path to the .blend file to open. Required.
     --out-dir <path>      Root output directory. Defaults to <repo_root>/tmp.
-                          Renders are saved to <out-dir>/fit-test/<YYYYMMDD_HHMMSS>/.
+                          Each run gets a new timestamped folder under <out-dir>/fit-test/.
+                          Previous folders are never overwritten or pruned.
+                          A failed run may leave partial renders in its own folder.
 
 Exit codes:
     0 -- success, all 6 views rendered
@@ -16,6 +18,8 @@ Exit codes:
 import sys
 from pathlib import Path
 from datetime import datetime
+from stat import S_ISREG
+from tempfile import mkdtemp
 
 import bpy
 from mathutils import Vector
@@ -83,44 +87,14 @@ fit_test_dir = base_out / "fit-test"
 output_dir = fit_test_dir / timestamp
 
 try:
-    output_dir.mkdir(parents=True, exist_ok=True)
-except Exception as exc:
+    fit_test_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        output_dir.mkdir()
+    except FileExistsError:
+        output_dir = Path(mkdtemp(prefix=f"{timestamp}_", dir=fit_test_dir))
+except OSError as exc:
     print(f"[ERROR] could not create output directory '{output_dir}': {exc}")
     sys.exit(1)
-
-print(f"[SCREENSHOTS] {output_dir}")
-
-
-_MAX_SCREENSHOT_SETS = 25
-
-
-def _prune_old_screenshot_sets(fit_test_root, max_sets):
-    import re
-    import shutil
-
-    pattern = re.compile(r"^\d{8}_\d{6}$")
-
-    try:
-        entries = [d for d in fit_test_root.iterdir() if d.is_dir() and pattern.match(d.name)]
-    except Exception as exc:
-        print(f"[WARNING] could not list screenshot sets in '{fit_test_root}': {exc}")
-        return
-
-    if len(entries) <= max_sets:
-        return
-
-    entries.sort(key=lambda d: d.name)
-    to_delete = entries[: len(entries) - max_sets]
-
-    for old_dir in to_delete:
-        try:
-            shutil.rmtree(old_dir)
-            print(f"[PRUNE] removed old screenshot set: {old_dir}")
-        except Exception as exc:
-            print(f"[WARNING] could not remove old screenshot set '{old_dir}': {exc}")
-
-
-_prune_old_screenshot_sets(fit_test_dir, _MAX_SCREENSHOT_SETS)
 
 
 def _get_scene_bounds(scene):
@@ -300,13 +274,18 @@ render_failed = False
 
 for view_name, cam_obj in cameras:
     scene.camera = cam_obj
-    out_filepath = str(output_dir / f"{view_name}.png")
-    scene.render.filepath = out_filepath
+    output_file = output_dir / f"{view_name}.png"
+    scene.render.filepath = str(output_file)
 
-    print(f"[RENDER] {view_name} -> {out_filepath}")
+    print(f"[RENDER] {view_name} -> {output_file}")
 
     try:
-        bpy.ops.render.render(write_still=True)
+        status = bpy.ops.render.render(write_still=True)
+        if "FINISHED" not in status:
+            raise RuntimeError(f"render returned {status}")
+        written = output_file.stat()
+        if not S_ISREG(written.st_mode) or not written.st_size:
+            raise RuntimeError("render did not write a non-empty PNG file")
     except Exception as exc:
         print(f"[ERROR] render failed for {view_name}: {exc}", file=sys.stderr)
         print(f"[ERROR] render failed for {view_name}: {exc}")

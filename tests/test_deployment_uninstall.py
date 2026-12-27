@@ -1,4 +1,4 @@
-"""Only an explicit user install can remove an existing add-on and save preferences."""
+"""Validate the old installation before a user install, without removing it."""
 
 from pathlib import Path
 import sys
@@ -10,5 +10,5 @@ from test_deployment_profile import Deployment
 
 
 deployment = Deployment(bpy, allow_user=True, uninstall=True)
-deployment.uninstall_existing()
+deployment.prepare()
 print("@@ECF_COMPLETE@@ test_deployment_uninstall.py")

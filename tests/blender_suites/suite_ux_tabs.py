@@ -387,6 +387,9 @@ def _check_failed_save():
             return {"FINISHED"}
 
         app.ops.wm.save_mainfile.side_effect = save_changes
+        restart.return_value = False
+        _assert_equal(bpy.ops.efit.install_restart(), {"CANCELLED"}, "A refused launch does not report a restart")
+        restart.return_value = True
         _assert_equal(bpy.ops.efit.install_restart(), {"FINISHED"}, "Restart can retry after saving succeeds")
         _assert_equal(restart.call_args.kwargs["reopen_filepath"], app.data.filepath, "Restart reopens the saved file")
         app.data.filepath = ""

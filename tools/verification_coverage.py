@@ -1,4 +1,4 @@
-"""Public effects and their evidence groups. Group results are not per-action execution counts."""
+"""Application contracts, their formal scope and independent implementation evidence."""
 
 # Keys describe the behavior that the named groups must establish. Keep this
 # independent of Blender registration so that new actions require a decision.
@@ -47,6 +47,22 @@ SETTINGS = {
 # A model and a production test exercise different abstractions. Showing both
 # prevents a model-only run from being mistaken for implementation evidence.
 MODEL_EVIDENCE = {
+    'apply-model': ('fit blender-suites', 'ApplyStages RollbackBuffersAndRecords ModifierOwnership ApplyCommitted '
+                    'CorrectOriginalRestored RangeRefusalIsReadOnly RecoveryPaths'),
+    'install-model': ('host installation', 'InstallCommitPairsPackageAndPrefs InstallFailureRestoresPriorState InstallPreservesDriftedPaths '
+                      'InstallReapsBeforeRollback InstallRetainsRecoveryOnKillOrRefusal SourceBuildPreservesExistingArchive '
+                      'SourceBuildPublishesOnlyClosedArchive ScreenshotOutputIsIsolated ScreenshotReceiptRequiresAllViews'),
+    'recovery-model': ('host release', 'UnrecognizedFilesPreserved AtMostOnePublisher PublishedRequestPreserved LiveParentProtected '
+                       'LiveChildProtected RecoveryRequiresExitedMarker TimerClaimsOwnedNonce TimerClaimsOnce '
+                       'UntransferredLaunchKeepsScript AbandonedLaunchRecoverable'),
+    'binding-model': ('geometry blender-suites', 'RefusalIsAtomic ExactSplit CorrectDisposition ReferenceInventory ExactGroupIdentity '
+                      'DeformBindings MaskPreservation'),
+    'review-model': ('regions pose', 'ReadOnlyDiagnosis ScopedSettingsWrite LiveEditsOwned ExpiredEvidenceNotUsed ComparisonsRequireFit '
+                     'SamplingRequiresCurrentReference VerifiedEditsMatchReview FailedEditsRestore UnverifiedRollbackBlocks '
+                     'TouchUpRecordsEdit ReversionRestoresHistory'),
+    'edits-model': ('avatar', 'AdmissionAndPaths RollbackComplete NormalCorners WorldFrames ReversibleBasis SavedFitSlider MaterialOwnership '
+                    'AtlasReadback PoseModeContract PoseBakeContract'),
+    'scene-model': ('pose controls avatar blender-suites', 'RigScope WorkingIsolation ReviewIsolation NoPartialCopy'),
     'preview-model': ('fit blender-suites', 'FailureAtomic PreviewOwner OriginalsRestored SavedFitBound SafeApply QueuedPreview'),
     'fit-model': ('regions pose clearance properties', 'FollowIsolation PoseRoundTrip SafeCommit'),
     'controls-model': ('controls', 'ControlScope'),
@@ -85,23 +101,95 @@ CLEARANCE_CASES = {
 # Each group has its own execution receipt. A math-only run must show the
 # corresponding missing Blender, property, release or host evidence.
 LEAN_EVIDENCE = {
-    'geometry': 'Application.partition_preserves_faces ProxyTransfer.aligned_transfer ProxyTransfer.neighbor_bias',
+    'geometry': 'Application.partition_preserves_faces ProxyTransfer.aligned_transfer ProxyTransfer.neighbor_bias Safety.guarded_retarget_keeps_deform_weights',
+    'pose': 'Review.complementary_pose_masks Review.review_steps_inverse Review.review_wraps_original',
     'controls': 'Application.remove_group_row',
-    'fit': 'Application.remaining_rejections',
+    'fit': 'Application.remaining_rejections Storage.coordinate_range',
     'release': 'Application.archive_bound',
     'avatar': 'Decimation.share_bounds Decimation.exact_budget Decimation.reserved_budget Decimation.account Decimation.accepted_bound',
-    'regions': 'Clearance.triangle_lower_bound Clearance.contact_transfer Clearance.joint_contact Clearance.corner_slide Clearance.carry_vote '
+    'regions': 'Review.opening_verified Review.attachment_range_complete '
+               'Clearance.triangle_lower_bound Clearance.contact_transfer Clearance.joint_contact Clearance.corner_slide Clearance.carry_vote '
                + ' '.join(CLEARANCE_CASES) + ' '
                'Clearance.correction_noop Clearance.correction_safe Clearance.correction_minimal Clearance.correction_idempotent Clearance.corridor_infeasible '
                'Clearance.nearest_shift Clearance.balanced_shift Clearance.area_path Clearance.area_floor Fitting.relative_lift Fitting.lift_headroom '
                'Fitting.expansion_band Fitting.bodysuit_lift',
     'properties': 'Fitting.normalized_bounds Fitting.normalized_constant Fitting.follow_bounds',
-    'blender-suites': 'Fitting.nearest_order',
+    'blender-suites': 'Fitting.nearest_order Safety.face_group_name_exact Safety.group_partition_accounting Safety.apply_partial_rollback',
     'host': 'Clearance.axis_pruning Clearance.recenter_distance Fitting.mix_bounds Fitting.smoothing_stable Fitting.falloff_bounds '
             'Fitting.falloff_antitone Fitting.neutral_influence Fitting.additive_offsets Fitting.world_alignment Fitting.displacement_transform '
             'Fitting.material_isometry Fitting.direction_bound Fitting.material_band Fitting.prefit_length Fitting.face_relaxation '
             'Fitting.budget_fraction Fitting.stage_bound',
 }
+
+
+# Claim references are deliberately narrower than the regression groups.
+# For example, Group Add does not exercise the Lean theorem about erasure.
+_OPERATOR_CLAIMS = {
+    'fit': 'preview-model.PreviewOwner preview-model.QueuedPreview fit-model.FollowIsolation fit-model.PoseRoundTrip Fitting.follow_bounds',
+    'preview_apply': 'preview-model.SafeApply apply-model.ApplyCommitted apply-model.RollbackBuffersAndRecords '
+                     'apply-model.ModifierOwnership Safety.apply_partial_rollback',
+    'preview_cancel': 'preview-model.OriginalsRestored apply-model.CorrectOriginalRestored',
+    'remove': 'preview-model.SavedFitBound apply-model.CorrectOriginalRestored apply-model.RangeRefusalIsReadOnly Storage.coordinate_range',
+    'reset_defaults clear_blockers offset_group_add exclusive_group_add detail_group_add proximity_group_add': 'controls-model.ControlScope',
+    'offset_group_remove exclusive_group_remove detail_group_remove proximity_group_remove': 'controls-model.ControlScope Application.remove_group_row',
+    'working_copy': 'scene-model.WorkingIsolation scene-model.NoPartialCopy',
+    'check_update': 'update-model.RetiredCallbacksIgnored',
+    'download_update': 'update-model.AttemptOwnership update-model.ReleaseIdentity',
+    'install_restart': 'update-model.InstallReadiness restart-model.OnlyVerifiedCopy restart-model.SafeReopen '
+                       'recovery-model.TimerClaimsOwnedNonce recovery-model.RecoveryRequiresExitedMarker '
+                       'recovery-model.UntransferredLaunchKeepsScript recovery-model.AbandonedLaunchRecoverable Application.archive_bound',
+    'add_adjustment': 'review-model.ScopedSettingsWrite',
+    'inspect_fit review_fit': 'review-model.ReadOnlyDiagnosis review-model.ExpiredEvidenceNotUsed',
+    'check_placement': 'review-model.ReadOnlyDiagnosis review-model.ExpiredEvidenceNotUsed Review.opening_verified',
+    'position_opening': 'review-model.VerifiedEditsMatchReview review-model.FailedEditsRestore Review.opening_verified',
+    'touch_up': 'review-model.LiveEditsOwned review-model.TouchUpRecordsEdit review-model.ReversionRestoresHistory',
+    'compare_wrap compare_strengths': 'review-model.ReadOnlyDiagnosis review-model.ComparisonsRequireFit',
+    'apply_correction': 'review-model.VerifiedEditsMatchReview review-model.ExpiredEvidenceNotUsed review-model.UnverifiedRollbackBlocks',
+    'check_attachments': 'review-model.ReadOnlyDiagnosis review-model.SamplingRequiresCurrentReference',
+    'check_pose': 'pose-model.Diagnosis pose-model.SourceIntact Review.complementary_pose_masks',
+    'corrective': 'pose-model.CopyOwnership pose-model.CorrectiveResult',
+    'compare_bindings': 'scene-model.ReviewIsolation Review.review_steps_inverse Review.review_wraps_original',
+    'create_binding_copy': 'scene-model.ReviewIsolation scene-model.NoPartialCopy',
+    'mesh_split': 'mesh-model.Partition binding-model.ExactSplit binding-model.RefusalIsAtomic Safety.face_group_name_exact Safety.group_partition_accounting',
+    'mesh_join': 'mesh-model.FaceInventory mesh-model.Partition Application.partition_preserves_faces',
+    'merge_armatures': 'mesh-model.LiveReferences mesh-model.WorldFrames mesh-model.BoneHierarchy binding-model.ReferenceInventory '
+                       'binding-model.DeformBindings binding-model.MaskPreservation Safety.guarded_retarget_keeps_deform_weights',
+    'armature_display remove_bone_constraints': 'scene-model.RigScope',
+    'import_avatar_fbx import_avatar': 'avatar-model.ImportDestination avatar-model.RollbackComplete',
+    'import_avatar_zip': 'avatar-model.ArchiveChoice avatar-model.ImportDestination avatar-model.RollbackComplete',
+    'export_avatar_fbx': 'avatar-model.NoOverwrite avatar-model.CompleteExport',
+    'fix_model translate_avatar': 'avatar-model.IndependentScene avatar-model.SourcesIntact',
+    'reduce_avatar': 'avatar-model.ReducedCopies Decimation.exact_budget Decimation.accepted_bound',
+    'create_root_bone': 'rig-model.ChainOrder',
+    'merge_weights_to_parents reduce_bone_chains remove_zero_weight_bones': 'rig-model.ChainOrder rig-model.Protected rig-model.Weights',
+    'attach_mesh_to_bone': 'rig-model.Attachment',
+    'create_visemes create_eye_tracking adjust_eyes': 'rig-model.Tracking',
+    'test_eye_tracking reset_eye_tracking': 'rig-model.FirstTestRestored',
+    'recalculate_normals flip_normals': 'edits-model.NormalCorners',
+    'apply_transforms': 'edits-model.WorldFrames',
+    'start_pose stop_pose': 'edits-model.PoseModeContract',
+    'pose_to_shape_key pose_to_rest': 'edits-model.PoseBakeContract rig-model.PoseSafety',
+    'shape_key_to_basis': 'edits-model.ReversibleBasis edits-model.RollbackComplete',
+    'fit_to_shape_key': 'edits-model.SavedFitSlider edits-model.RollbackComplete',
+    'repair_materials combine_materials': 'edits-model.MaterialOwnership',
+    'convert_textures_png': 'avatar-model.TextureOwnership',
+    'create_atlas': 'edits-model.AtlasReadback edits-model.RollbackComplete',
+}
+
+
+def _operator_claims():
+    claims = {f'{key}.{prop}': (key,) for key, (_, props) in MODEL_EVIDENCE.items() for prop in props.split()}
+    claims.update({name: ('lean', group) for group, names in LEAN_EVIDENCE.items() for name in names.split()})
+    operators = {}
+    for names, refs in _OPERATOR_CLAIMS.items():
+        for name in names.split():
+            if name in operators or not refs.split() or not set(refs.split()) <= claims.keys():
+                raise ValueError(f'Duplicate operator or invalid formal scope: {name}: {refs}')
+            operators[name] = {ref: claims[ref] for ref in refs.split()}
+    expected = {name for names in OPERATORS.values() for name in names.split()}
+    if expected != operators.keys():
+        raise ValueError(f'Operator and formal scopes disagree: {sorted(expected ^ operators.keys())}')
+    return operators
 
 
 def check_surface(surface):
@@ -123,8 +211,20 @@ def coverage_rows(results):
             'with_skips': [key for key in groups if key in results and results[key].skips],
         }
 
+    operators = []
+    claims = _operator_claims()
+    for groups, names in OPERATORS.items():
+        for name in names.split():
+            formal = claims[name]
+            evidence = dict.fromkeys(('controls', *groups, *(key for keys in formal.values() for key in keys)))
+            item = row(name, evidence)
+            item['claims'] = list(formal)
+            item['returns'] = {script: outcomes for result in results.values() if result.status == 'Passed'
+                               for script, outcomes in result.operator_returns.get(name, {}).items()}
+            operators.append(item)
+
     return {
-        'Operators': [row(names, dict.fromkeys(('controls', *groups))) for groups, names in OPERATORS.items()],
+        'Operators': operators,
         'Scene settings': [row(names, dict.fromkeys(('controls', *groups))) for groups, names in SETTINGS.items()],
         'Model properties': [row(names, (model, *groups.split())) for model, (groups, names) in MODEL_EVIDENCE.items()],
         'Lean claims and regression groups': [row(names, ('lean', group)) for group, names in LEAN_EVIDENCE.items()],

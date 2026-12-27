@@ -6,6 +6,7 @@ import io
 import json
 import os
 import runpy
+import subprocess
 from pathlib import Path
 import sys
 import threading
@@ -266,7 +267,7 @@ def test_missing_or_wrong_digest_never_publishes_readiness(subject, digest, monk
     assert not list(subject[2].rglob("*.zip"))
     launches = []
 
-    monkeypatch.setattr(updater.subprocess, "Popen", lambda *args, **kwargs: launches.append(args))
+    monkeypatch.setattr(subprocess, "Popen", lambda *args, **kwargs: launches.append(args))
     updater.install_and_restart()
     assert not launches
     assert updater.get_status() == "error"
@@ -661,7 +662,7 @@ def test_unregister_during_preparation_prevents_install_handoff(subject, monkeyp
         return result
 
     monkeypatch.setattr(updater.update_handoff, "prepare", unregister_after_script_write)
-    monkeypatch.setattr(updater.subprocess, "Popen", lambda *args, **kwargs: launches.append(args))
+    monkeypatch.setattr(subprocess, "Popen", lambda *args, **kwargs: launches.append(args))
     updater.install_and_restart()
     assert not launches
     assert updater.get_status() == "idle"
@@ -686,13 +687,21 @@ def test_install_handoff_keeps_verified_digest_after_another_discovery(subject, 
         observed.update(json.loads(kwargs["env"]["ECF_RESTART_REQUEST"]))
         raise OSError("controlled observation")
 
-    monkeypatch.setattr(updater.subprocess, "Popen", observe_launch)
+    monkeypatch.setattr(subprocess, "Popen", observe_launch)
     updater.install_and_restart()
     assert observed["zip_path"] == verified_path
     assert observed["expected_sha256"] == hashlib.sha256(ARCHIVE_A).hexdigest()
     assert Path(verified_path).read_bytes() == ARCHIVE_A
     assert not (scripts / "startup").exists()
     assert not (scripts / "efit_update_cache" / "restart").exists()
+
+
+def _capture_launch(launches):
+    def launch(argv, *, env, **kwargs):
+        launches.append((argv, env))
+        return SimpleNamespace(pid=os.getpid())
+
+    return launch
 
 
 def _start_child(monkeypatch, command, env):
@@ -726,6 +735,7 @@ def test_restart_installs_only_verified_bytes_and_reopens_working_file(subject, 
         assert "ECF_RESTART_REQUEST" not in os.environ
         assert Path(argv[-1]).is_file() and str(working_file) not in argv
         launches.append((argv, env))
+        return SimpleNamespace(pid=os.getpid())
 
     def install(*, overwrite, filepath):
         if scenario == "during-install":
@@ -746,10 +756,10 @@ def test_restart_installs_only_verified_bytes_and_reopens_working_file(subject, 
     monkeypatch.setattr(wm, "open_mainfile", reopen, raising=False)
     monkeypatch.setattr(wm, "quit_blender", lambda: effects.append(("quit",)))
     monkeypatch.setattr(updater.bpy.app, "timers", SimpleNamespace(register=lambda callback, **kwargs: callbacks.append(callback)))
-    monkeypatch.setattr(updater.subprocess, "Popen", launch)
+    monkeypatch.setattr(subprocess, "Popen", launch)
 
     monkeypatch.delenv("ECF_RESTART_REQUEST", raising=False)
-    updater.install_and_restart(reopen_filepath=str(working_file))
+    assert updater.install_and_restart(reopen_filepath=str(working_file))
     expected = [("launch",), ("quit",)]
     assert effects == expected and not (scripts / "startup").exists()
     if scenario == "before-staging":
@@ -813,7 +823,7 @@ def test_restart_replay_cannot_install_or_clean_up_a_retry_of_the_same_archive(s
     monkeypatch.setattr(updater.bpy.ops, "preferences", SimpleNamespace(addon_install=install), raising=False)
     monkeypatch.setattr(updater.bpy.ops.wm, "quit_blender", lambda: None)
     monkeypatch.setattr(updater.bpy.app, "timers", SimpleNamespace(register=lambda callback, **kwargs: callbacks.append(callback)))
-    monkeypatch.setattr(updater.subprocess, "Popen", lambda argv, *, env, **kwargs: launches.append((argv, env)))
+    monkeypatch.setattr(subprocess, "Popen", _capture_launch(launches))
     updater.install_and_restart()
     first, first_env = launches.pop()
     first_script = Path(first[-1])
@@ -840,6 +850,143 @@ def test_restart_replay_cannot_install_or_clean_up_a_retry_of_the_same_archive(s
     callbacks.pop()()
     assert installed == [ARCHIVE_A, ARCHIVE_A] and archive.read_bytes() == ARCHIVE_A
     assert not (archive.parent / "restart").exists()
+
+
+@pytest.mark.parametrize("register", [False, True], ids=["exit-before-transfer", "child-transfers"])
+def test_parent_death_during_launch_protects_unregistered_child(subject, register):
+    updater, _, scripts = subject
+    handoff = updater.update_handoff
+    archive = scripts / "candidate.zip"
+    archive.write_bytes(ARCHIVE_A)
+    # The grandchild inherits just the launch guard and the test pipes.
+    # Hold it before it opens the script, then let the parent die without
+    # publishing a child PID. Exercise both close-on-exit and registration.
+    child_code = """
+import os, runpy, sys
+from types import SimpleNamespace
+print(os.getpid(), flush=True)
+if sys.stdin.buffer.read(1) == b'r':
+    callbacks = []
+    timers = SimpleNamespace(register=lambda fn, **kw: callbacks.append(fn))
+    sys.modules['bpy'] = SimpleNamespace(app=SimpleNamespace(timers=timers))
+    api = runpy.run_path(sys.argv[1], run_name='__main__')
+    assert len(callbacks) == 1
+    print('registered', flush=True)
+    sys.stdin.buffer.read(1)
+    api['retire'](api['Path'](sys.argv[1]))
+"""
+    parent_code = """
+import functools, os, pathlib, runpy, subprocess, sys, types
+sys.modules['bpy'] = types.ModuleType('bpy')
+subprocess.Popen = functools.partial(subprocess.Popen, stdin=sys.stdin, stdout=sys.stdout)
+api = runpy.run_path(sys.argv[1])
+script, payload = api['prepare'](pathlib.Path(sys.argv[2]), sys.argv[3], 1024, '')
+api['launch']([sys.executable, '-I', '-B', '-c', sys.argv[4], str(script)], script, payload)
+os._exit(0)
+"""
+    command = [sys._base_executable, "-I", "-B", "-c", parent_code, handoff.__file__, str(archive),
+               RELEASE_A["expected_sha256"], child_code]
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as parent:
+        assert parent.wait(timeout=15) == 0
+        child_pid = int(parent.stdout.readline())
+        script, = (scripts / "restart").glob("*.py")
+        try:
+            assert handoff._exited(parent.pid) and not handoff._exited(child_pid)
+            with pytest.raises(FileExistsError, match="already waiting"):
+                handoff.prepare(archive, RELEASE_A["expected_sha256"], 1024, "")
+            assert script.is_file() and script.with_suffix(f".{parent.pid}.owner").is_file()
+            if register:
+                parent.stdin.write(b"r")
+                parent.stdin.flush()
+                assert parent.stdout.readline().strip() == b"registered"
+                assert script.with_suffix(f".{child_pid}.owner").is_file()
+                with pytest.raises(FileExistsError):
+                    handoff.prepare(archive, RELEASE_A["expected_sha256"], 1024, "")
+        finally:
+            parent.communicate(b"x", timeout=15)
+    if register:
+        assert not script.parent.exists()
+    retry, _ = handoff.prepare(archive, RELEASE_A["expected_sha256"], 1024, "")
+    assert retry.is_file() and not script.exists() and archive.read_bytes() == ARCHIVE_A
+    handoff.retire(retry)
+
+
+@pytest.mark.parametrize("phase", ["before-registration", "before-timer", "claimed"])
+def test_retry_after_installer_exit_never_steals_a_live_request(subject, monkeypatch, phase):
+    updater, _, _ = subject
+    discover(updater)
+    download(updater)
+    archive = Path(updater.get_state()["zip_path"])
+    launches = []
+    monkeypatch.setattr(updater.bpy.ops.wm, "quit_blender", lambda: None)
+    # Keep a real child alive at each boundary. Use its actual PID, not a
+    # guessed dead process or an elapsed-time lease.
+    code = """
+import os, runpy, sys
+from types import SimpleNamespace
+
+def stop():
+    print('ready', flush=True)
+    sys.stdin.buffer.read(1)
+    os._exit(0)
+
+if sys.argv[2] == 'before-registration':
+    stop()
+callbacks = []
+timers = SimpleNamespace(register=lambda fn, **kw: callbacks.append(fn))
+preferences = SimpleNamespace(addon_install=lambda **kw: stop())
+sys.modules['bpy'] = SimpleNamespace(app=SimpleNamespace(timers=timers), ops=SimpleNamespace(preferences=preferences))
+runpy.run_path(sys.argv[1], run_name='__main__')
+assert len(callbacks) == 1
+if sys.argv[2] == 'before-timer':
+    stop()
+callbacks.pop()()
+raise AssertionError('installer did not reach install')
+"""
+    popen = subprocess.Popen
+
+    def launch(argv, *, env, **kwargs):
+        env.update(TEMP=str(archive.parent), TMP=str(archive.parent), TMPDIR=str(archive.parent))
+        # Windows venv python.exe is a launcher with a different PID.
+        child = popen([sys._base_executable, "-I", "-B", "-c", code, argv[-1], phase],
+                      env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, **kwargs)
+        launches.append(child)
+        return child
+
+    monkeypatch.setattr(subprocess, "Popen", launch)
+    assert updater.install_and_restart()
+    child, = launches
+    with child:
+        try:
+            assert child.stdout.readline().strip() == b"ready"
+            suffix = ".claimed" if phase == "claimed" else ".py"
+            assert len(list((archive.parent / "restart").glob(f"*{suffix}"))) == 1
+            monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: pytest.fail("Live writer replaced"))
+            assert not updater.install_and_restart()
+        finally:
+            child.communicate(b"x", timeout=10)
+    assert child.returncode == 0
+    retry = []
+    monkeypatch.setattr(subprocess, "Popen", _capture_launch(retry))
+    assert updater.install_and_restart()
+    command, env = retry.pop()
+    assert json.loads(env["ECF_RESTART_REQUEST"])["expected_sha256"] == RELEASE_A["expected_sha256"]
+    assert archive.read_bytes() == ARCHIVE_A
+    updater.update_handoff.retire(Path(command[-1]))
+    assert not (archive.parent / "restart").exists()
+
+
+def test_unowned_restart_files_are_preserved(subject, monkeypatch):
+    updater, _, _ = subject
+    discover(updater)
+    download(updater)
+    slot = Path(updater.get_state()["zip_path"]).parent / "restart"
+    slot.mkdir()
+    legacy = slot / ("e" * 64 + ".claimed")
+    legacy.write_bytes(b"unknown installer")
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: pytest.fail("Unowned request replaced"))
+    assert not updater.install_and_restart()
+    assert legacy.read_bytes() == b"unknown installer"
 
 
 def test_restart_loads_new_submodules_when_the_previous_version_was_enabled(subject, monkeypatch, tmp_path):
@@ -877,7 +1024,7 @@ def test_restart_loads_new_submodules_when_the_previous_version_was_enabled(subj
     monkeypatch.setattr(updater.bpy.ops.wm, "quit_blender", lambda: None)
     monkeypatch.setattr(updater.bpy.app, "timers", SimpleNamespace(register=lambda callback, **kwargs: callbacks.append(callback)))
     launches = []
-    monkeypatch.setattr(updater.subprocess, "Popen", lambda argv, *, env, **kwargs: launches.append((argv, env)))
+    monkeypatch.setattr(subprocess, "Popen", _capture_launch(launches))
     updater.install_and_restart()
     _start_child(monkeypatch, *launches.pop())
     callbacks[0]()
@@ -892,8 +1039,8 @@ def test_launch_failure_reports_error_and_removes_pending_install_files(subject,
     def refuse_launch(*args, **kwargs):
         raise OSError("controlled launch refusal")
 
-    monkeypatch.setattr(updater.subprocess, "Popen", refuse_launch)
-    updater.install_and_restart()
+    monkeypatch.setattr(subprocess, "Popen", refuse_launch)
+    assert not updater.install_and_restart()
     state = updater.get_state()
     assert state["status"] == "error"
     assert state["error"] == "Could not launch Blender: controlled launch refusal"
@@ -916,7 +1063,7 @@ def test_another_blenders_pending_restart_is_not_overwritten(subject, monkeypatc
     sidecar.write_bytes(b"older handoff")
     if published:
         script.write_bytes(b"older script")
-    monkeypatch.setattr(updater.subprocess, "Popen", lambda *args, **kwargs: pytest.fail("Unexpected restart"))
+    monkeypatch.setattr(subprocess, "Popen", lambda *args, **kwargs: pytest.fail("Unexpected restart"))
     updater.install_and_restart()
     assert updater.get_status() == "error"
     assert sidecar.read_bytes() == b"older handoff"
@@ -1012,7 +1159,7 @@ def test_failed_later_download_preserves_previous_bytes_without_install_authorit
     assert not updater.can_install() and not state["install_tag"]
     assert Path(verified_path).read_bytes() == ARCHIVE_A
     launches = []
-    monkeypatch.setattr(updater.subprocess, "Popen", lambda *args, **kwargs: launches.append(args))
+    monkeypatch.setattr(subprocess, "Popen", lambda *args, **kwargs: launches.append(args))
     updater.install_and_restart()
     assert not launches and not (scripts / "startup").exists()
     assert Path(verified_path).read_bytes() == ARCHIVE_A

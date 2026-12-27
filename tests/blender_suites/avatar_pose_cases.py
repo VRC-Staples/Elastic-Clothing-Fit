@@ -1,7 +1,9 @@
 """Exercise avatar poses on a translated, scaled rig with two differently bound meshes."""
 
 from contextlib import ExitStack
+from functools import partial
 from math import pi
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import bpy
@@ -224,6 +226,62 @@ def _rest_from_mesh(rig, coat, trim):
     _same(_world(coat), posed[1])
 
 
+def _rest_exit_failure(rig, coat, trim, *, raises):
+    _select(coat)
+    bone = rig.pose.bones["Arm"]
+    bone.rotation_euler.z = -pi / 2
+    bone.location.z = 0.5
+    keys = coat.data.shape_keys.key_blocks
+    posed = _world(coat), _world(trim)
+    keys["Lift"].value, keys["Fold"].value = 1.0, 0
+    lifted = _world(coat)
+    keys["Lift"].value, keys["Fold"].value = 0.5, 0.25
+
+    bone_tail = (1, 0, 0.5)
+    exit_attempts = 0
+    mode_set = bpy.ops.object.mode_set
+
+    def fail_exit(*, mode):
+        nonlocal exit_attempts
+        if mode != "OBJECT":
+            return mode_set(mode=mode)
+        assert bpy.context.mode == "POSE"
+        _same(rig.data.bones["Arm"].tail_local, bone_tail)
+        exit_attempts += 1
+        if raises:
+            raise RuntimeError("Injected failure leaving Pose Mode")
+        return {"CANCELLED"}
+
+    # Forward the real pose-entry and armature-apply operators. Only the
+    # final mode switch fails, after Blender has installed the new rest bones.
+    ops = SimpleNamespace(object=SimpleNamespace(mode_set=fail_exit), pose=bpy.ops.pose)
+    with patch.object(avatar_pose, "bpy", SimpleNamespace(data=bpy.data, ops=ops)):
+        assert bpy.ops.efit.pose_to_rest() == {"FINISHED"}
+
+    assert exit_attempts == 1
+    assert bpy.context.mode == "POSE" and bpy.context.active_object == rig
+    assert set(bpy.context.selected_objects) == {rig}
+    _same(rig.data.bones["Arm"].head_local, (0, 0, 0.5))
+    _same(rig.data.bones["Arm"].tail_local, bone_tail)
+    _same(rig.pose.bones["Arm"].matrix_basis, np.eye(4))
+
+    # The two weighted vertices rotate and rise in each mesh's own frame;
+    # the unweighted third vertex stays put, including in the raw key blocks.
+    basis = [(-0.25, -1.5, 0.5), (-0.25, -3.5, 0.5), (0, 1, 0)]
+    _same([v.co[:] for v in coat.data.vertices], basis)
+    _same([v.co[:] for v in trim.data.vertices], [(-3, 4, 0.5), (-3, 3, 0.5), (0, 1, 0)])
+    for name, first in (("Basis", basis[0]), ("Lift", (-0.25, -2.5, 0.5)), ("Fold", (0, -2.5, 0.5))):
+        _same([p.co[:] for p in keys[name].data], [first, *basis[1:]])
+    assert keys["Fold"].relative_key == keys["Lift"] and coat.active_shape_key == keys["Fold"]
+    assert (keys["Lift"].value, keys["Fold"].value) == (0.5, 0.25)
+    assert trim.data.shape_keys is None
+    for obj, expected in zip((coat, trim), posed):
+        assert obj.modifiers["Skin"].object == rig
+        _same(_world(obj), expected)
+    keys["Lift"].value, keys["Fold"].value = 1.0, 0
+    _same(_world(coat), lifted)
+
+
 def _unsupported_rigs(cleanup, rig, coat, trim):
     other = _armature(cleanup)
     _select(rig)
@@ -416,7 +474,8 @@ def check():
             finally:
                 if bpy.context.mode != "OBJECT":
                     bpy.ops.object.mode_set(mode="OBJECT")
-        for case in (_short_pose, _bendy_pose, _rollback):
+        for case in (_short_pose, _bendy_pose, _rollback,
+                     partial(_rest_exit_failure, raises=False), partial(_rest_exit_failure, raises=True)):
             with ExitStack() as cleanup:
                 try:
                     case(*_fixture(cleanup))

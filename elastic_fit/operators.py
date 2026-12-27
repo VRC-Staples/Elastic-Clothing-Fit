@@ -617,5 +617,7 @@ class EFIT_OT_install_restart(Operator):
                 self.report({"WARNING"}, "There are still unsaved changes. Save the file and try again.")
                 return {"CANCELLED"}
         reopen = bpy.data.filepath if (bpy.data.filepath and p.update_reopen_file) else ""
-        updater.install_and_restart(reopen_filepath=reopen)
+        if not updater.install_and_restart(reopen_filepath=reopen):
+            self.report({"WARNING"}, updater.get_state()["error"] or "Update restart canceled.")
+            return {"CANCELLED"}
         return {"FINISHED"}

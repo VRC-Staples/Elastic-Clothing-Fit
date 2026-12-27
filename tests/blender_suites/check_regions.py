@@ -260,6 +260,41 @@ def check_adjustments(body, p):
     assert bpy.ops.efit.add_adjustment(group_name='Rings', behavior='SPACING') == {'FINISHED'}
     p.offset_groups[-1].influence = 200
     p.offset = 0.005
+
+    def adjustment_settings():
+        return (
+            (p.show_shape_preservation, p.show_proximity_falloff, p.show_preserve_group,
+             p.show_offset_fine_tuning, p.show_constraint_groups, p.use_proximity_falloff, p.use_proximity_group_tuning),
+            (p.preserve_group, p.ring_group, p.rigid_group, p.seam_group, p.clearance_group, p.correction_group),
+            tuple((r.group_name, r.proximity_mode, r.proximity_start, r.proximity_end, r.proximity_curve)
+                  for r in p.proximity_groups),
+            tuple((r.group_name, r.influence) for r in p.offset_groups),
+            tuple((r.group_name, r.detail_gap) for r in p.detail_groups),
+            tuple((r.group_name, r.influence) for r in p.exclusive_groups),
+        )
+
+    def geometry_state():
+        return tuple((obj.data, coordinates(obj).tobytes(), tuple(tuple(face.vertices) for face in obj.data.polygons))
+                     for obj in (cloth, body))
+
+    # The existing override still blocks a duplicate while falloff is disabled
+    # and its panels are closed. A refused add must not re-enable or open them.
+    assert p.use_proximity_falloff and p.use_proximity_group_tuning
+    assert p.show_shape_preservation and p.show_proximity_falloff
+    p.use_proximity_falloff = p.use_proximity_group_tuning = False
+    p.show_shape_preservation = p.show_proximity_falloff = False
+    before = adjustment_settings(), geometry_state()
+    assert bpy.ops.efit.add_adjustment.poll()
+    try:
+        bpy.ops.efit.add_adjustment(group_name='Loose', behavior='FALLOFF')
+    except RuntimeError as exc:
+        assert 'This group already uses that behavior.' in str(exc), exc
+    else:
+        raise AssertionError('Add Adjustment did not report the existing falloff row')
+    assert (adjustment_settings(), geometry_state()) == before
+    p.use_proximity_falloff = p.use_proximity_group_tuning = True
+    p.show_shape_preservation = p.show_proximity_falloff = True
+
     original = coordinates(cloth)
     assert bpy.ops.efit.fit() == {'FINISHED'}
     fitted = coordinates(cloth)
@@ -2931,19 +2966,16 @@ def main():
         passed.append((case(*args), case.__name__))
     surface_checks = check_surfaces(body)
     from opening_cases import check_placement
-    check_placement()
     from opening_move_cases import check_opening_moves
-    check_opening_moves()
     from wrap_cases import check_local_construction, check_strengths, check_wrap
-    check_wrap()
-    check_strengths()
-    check_local_construction()
     from local_wrap_cases import check_local_wrap
-    check_local_wrap()
     from opening_flex_cases import check_opening_flex
-    check_opening_flex()
+    counts = {'regional_cases': completed, 'surface_checks': surface_checks}
+    for case in (check_placement, check_opening_moves, check_wrap, check_strengths, check_local_construction, check_local_wrap, check_opening_flex):
+        case()
+        counts[case.__name__] = counts.get(case.__name__, 0) + 1
     print('@@ECF_CLEARANCE_CASES@@ ' + json.dumps({'passed': passed}))
-    print('@@ECF_CONTRACTS@@ ' + json.dumps({'regional_cases': completed, 'surface_checks': surface_checks}))
+    print('@@ECF_CONTRACTS@@ ' + json.dumps(counts))
 
 
 if __name__ == '__main__':

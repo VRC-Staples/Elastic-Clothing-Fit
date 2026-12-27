@@ -1,7 +1,10 @@
+from contextlib import redirect_stdout
 import importlib.util
+from io import StringIO
 import json
 import pathlib
 import runpy
+import signal
 import subprocess
 import sys
 import textwrap
@@ -9,6 +12,7 @@ from types import SimpleNamespace
 import zipfile
 
 import pytest
+from tests.test_deployment_profile import UserInstall
 
 sys.path.insert(0, str(pathlib.Path(__file__).parent.parent / "tools"))
 import deploy
@@ -111,6 +115,42 @@ def test_failed_packaging_keeps_last_complete_archive(monkeypatch, tmp_path):
         deploy._build_zip("9.0.0")
     assert previous.read_bytes() == b"complete release"
     assert set(tmp_path.iterdir()) == {addon, previous}
+
+
+@pytest.mark.parametrize("command", ["build", "install"])
+def test_source_only_commands_preserve_an_existing_universal_zip(monkeypatch, tmp_path, command):
+    addon = tmp_path / "elastic_fit"
+    addon.mkdir()
+    (addon / "__init__.py").write_bytes(b"# candidate\n")
+    canonical = tmp_path / "ElasticClothingFit-v1.0.0.zip"
+    with zipfile.ZipFile(canonical, "w") as archive:
+        archive.writestr("elastic_fit/native/windows-x64/ecf_tree.dll", b"universal build")
+    original = canonical.read_bytes()
+    monkeypatch.setattr(deploy, "_ROOT", tmp_path)
+    monkeypatch.setattr(deploy, "_ADDON_DIR", addon)
+    monkeypatch.setattr(deploy, "_read_version", lambda: "1.0.0")
+    monkeypatch.setattr(deploy, "_find_blender", lambda _: "test-blender")
+    entries = []
+
+    def install(_blender, path):
+        assert path.name == canonical.name and path != canonical
+        with zipfile.ZipFile(path) as archive:
+            assert archive.namelist() == ["elastic_fit/__init__.py"]
+        entries.append(path)
+        return 0
+
+    monkeypatch.setattr(deploy, "_run_install", install)
+    monkeypatch.setattr(sys, "argv", ["deploy.py", command] + (["--skip-test"] if command == "build" else []))
+    with pytest.raises(SystemExit) as result:
+        deploy.main()
+    assert canonical.read_bytes() == original
+    if command == "build":
+        assert result.value.code == 1
+        assert not entries
+    else:
+        assert result.value.code == 0
+        [scratch] = entries
+        assert not scratch.exists()
 
 
 class TestParseZipVersion:
@@ -447,7 +487,7 @@ def test_failed_uninstall_stops_install_and_preserves_unrelated_caches(monkeypat
     monkeypatch.setattr(deploy.subprocess, "run", execute)
     assert deploy._run_install("test-blender", pathlib.Path("test.zip")) == 1
     output = capsys.readouterr().out
-    assert "  [UNINSTALL] [FAIL] could not disable old addon\n" in output
+    assert "  [PREPARE] [FAIL] could not disable old addon\n" in output
     assert "[PASS] installed new addon\n" not in output
     assert cache.is_dir()
     assert legacy.is_dir()
@@ -474,15 +514,19 @@ def deployment(monkeypatch, tmp_path):
         types = SimpleNamespace()
         calls = []
 
+        def current_package():
+            return resources["SCRIPTS"] / "addons" / "elastic_fit"
+
         def install(*, filepath, overwrite):
             calls.append("install")
-            package.mkdir()
-            (package / "__init__.py").write_bytes(b"# candidate\n")
+            target = current_package()
+            target.mkdir()
+            (target / "__init__.py").write_bytes(b"# candidate\n")
             return {"FINISHED"}
 
         def enable(*, module):
             calls.append("enable")
-            spec = importlib.util.spec_from_file_location(module, package / "__init__.py")
+            spec = importlib.util.spec_from_file_location(module, current_package() / "__init__.py")
             monkeypatch.setitem(sys.modules, module, importlib.util.module_from_spec(spec))
             preferences.addons[module] = object()
             scene.efit_props = SimpleNamespace(ui_tab="FULL", fit_mode="FULL")
@@ -513,7 +557,7 @@ def deployment(monkeypatch, tmp_path):
 
         yield SimpleNamespace(
             env=env, package=package, foreign=foreign, resources=resources, calls=calls, ops=ops,
-            run=run, profile=("--profile", env["TEMP"]), archive=("--zip", "test.zip"),
+            run=run, profile=("--profile", env["TEMP"]), archive=("--zip", "test.zip"), bpy=bpy,
         )
         assert sentinel.read_bytes() == b"# user's add-on\n"
 
@@ -596,16 +640,313 @@ def test_explicit_user_install_only_replaces_recognized_addon(deployment, monkey
         deployment.run(deploy._UNINSTALL_SCRIPT)
     assert refused.value.code != 0
     assert source.read_bytes() == b"# previous installation\n"
+    manifest = deployment.resources["CONFIG"] / "test-transaction.json"
+    args = ("--user-install", "--transaction", str(manifest))
     if not identified:
         with pytest.raises(RuntimeError, match="Cannot identify"):
-            deployment.run(deploy._UNINSTALL_SCRIPT, "--user-install")
-        assert source.read_bytes() == b"# previous installation\n"
+            deployment.run(deploy._UNINSTALL_SCRIPT, *args)
+        assert not manifest.exists()
     else:
-        deployment.run(deploy._UNINSTALL_SCRIPT, "--user-install")
-        assert not deployment.package.exists()
-        deployment.run(deploy._INSTALL_SCRIPT, "--user-install", *deployment.archive)
+        deployment.run(deploy._UNINSTALL_SCRIPT, *args)
+        assert manifest.is_file()
+    assert source.read_bytes() == b"# previous installation\n"
+    assert deployment.calls == []
+
+
+@pytest.mark.parametrize(
+    ("outcome", "previously_enabled"),
+    [
+        ("stage-failure", True),
+        ("enable-failure", True),
+        ("save-failure", True),
+        ("save-failure", False),
+        ("no-save", False),
+        ("nonzero-after-save", True),
+        ("timeout", True),
+        ("interrupt", False),
+        ("interrupted-swap", True),
+        ("interrupt-after-commit", False),
+        ("profile-redirect", True),
+        ("concurrent-prefs", True),
+        ("startup-enabled", True),
+        ("success", True),
+        ("success", False),
+        ("success", None),
+        ("save-failure", None),
+    ],
+)
+def test_user_install_commits_only_after_success_and_restores_on_failure(deployment, monkeypatch, outcome, previously_enabled):
+    source = deployment.package / "__init__.py"
+    live_scripts = deployment.resources["SCRIPTS"]
+    live_config = deployment.resources["CONFIG"]
+    prefs = live_config / "userpref.blend"
+    unrelated = live_config / "another-file"
+    unrelated.write_bytes(b"keep this config")
+    original = {"enabled": previously_enabled, "other_addon": "keep this preference"}
+    if previously_enabled is not None:
+        deployment.package.mkdir()
+        source.write_bytes(b"# previous installation\n")
+        (deployment.package / "user-data.txt").write_bytes(b"keep this old package data on rollback")
+        prefs.write_text(json.dumps(original), encoding="utf-8")
+    monkeypatch.setattr(
+        sys.modules["addon_utils"],
+        "modules",
+        lambda: [SimpleNamespace(__file__=str(source), bl_info={"name": ".Staples. Elastic Clothing Fit"})],
+        raising=False,
+    )
+    monkeypatch.setattr(deploy, "blender_version", lambda _: (5, 2, 5))
+    install = deployment.ops.addon_install
+    enable = deployment.ops.addon_enable
+    addon_state = deployment.bpy.context.preferences.addons
+    reached = []
+    reaped = []
+    if outcome == "interrupted-swap":
+        rename = pathlib.Path.rename
+
+        def interrupt_promotion(path, target):
+            if path.name == "candidate":
+                assert not deployment.package.exists()
+                raise KeyboardInterrupt()
+            return rename(path, target)
+
+        monkeypatch.setattr(pathlib.Path, "rename", interrupt_promotion)
+    elif outcome == "interrupt-after-commit":
+        replace = pathlib.Path.replace
+
+        def interrupt_after_commit(path, target):
+            result = replace(path, target)
+            if target == prefs:
+                assert json.loads(prefs.read_text(encoding="utf-8")) == original | {"enabled": True}
+                reached.append("preference-commit")
+                raise KeyboardInterrupt()
+            return result
+
+        monkeypatch.setattr(pathlib.Path, "replace", interrupt_after_commit)
+
+    def execute(command, *, env, **_kwargs):
+        script = pathlib.Path(command[command.index("--python") + 1])
+        args = command[command.index("--") + 1:]
+        phase = "prepare" if script == deploy._UNINSTALL_SCRIPT else "stage" if "--profile" in args else "activate"
+        reached.append(phase)
+        scripts = pathlib.Path(env["BLENDER_USER_SCRIPTS"]) if phase == "stage" else live_scripts
+        config = pathlib.Path(env["BLENDER_USER_CONFIG"]) if phase != "prepare" else live_config
+        if phase == "activate":
+            assert source.read_bytes() == b"# candidate\n"
+            assert not (deployment.package / "user-data.txt").exists()
+            assert config != live_config
+            if outcome == "timeout":
+                raise subprocess.TimeoutExpired(command, 180)
+            if outcome == "interrupt":
+                raise KeyboardInterrupt()
+        current_prefs = config / prefs.name
+        stored = json.loads(current_prefs.read_text(encoding="utf-8")) if current_prefs.exists() else {}
+        if phase == "activate":
+            assert stored == (original if previously_enabled is not None else {})
+            if outcome == "concurrent-prefs":
+                prefs.write_text(json.dumps(original | {"other_addon": "newer value"}), encoding="utf-8")
+
+        def stage_package(**kwargs):
+            result = install(**kwargs)
+            return {"CANCELLED"} if outcome == "stage-failure" else result
+
+        def enable_package(**kwargs):
+            assert sys.modules.get("elastic_fit") is None
+            result = enable(**kwargs)
+            return {"CANCELLED"} if phase == "activate" and outcome == "enable-failure" else result
+
+        def save():
+            if phase == "activate" and outcome == "no-save":
+                return {"FINISHED"}
+            current_prefs.write_text(json.dumps(stored | {"enabled": "elastic_fit" in addon_state}), encoding="utf-8")
+            return {"CANCELLED"} if phase == "activate" and outcome == "save-failure" else {"FINISHED"}
+
+        output = StringIO()
+        with monkeypatch.context() as child:
+            child.setitem(deployment.resources, "SCRIPTS", scripts)
+            child.setitem(deployment.resources, "CONFIG", live_config if outcome == "profile-redirect" and phase == "activate" else config)
+            child.syspath_prepend(str(scripts / "addons"))
+            if phase == "stage":
+                for key in ("TEMP", "BLENDER_USER_SCRIPTS", "BLENDER_USER_CONFIG"):
+                    child.setenv(key, env[key])
+            child.setattr(deployment.ops, "addon_install", stage_package)
+            child.setattr(deployment.ops, "addon_enable", enable_package)
+            child.setattr(deployment.bpy.ops.wm, "save_userpref", save)
+            addon_state.clear()
+            if stored.get("enabled") and (phase == "prepare" or (phase == "activate" and outcome == "startup-enabled")):
+                enable(module="elastic_fit")
+                sys.modules["elastic_fit"].__addon_enabled__ = True
+            try:
+                with redirect_stdout(output):
+                    deployment.run(script, *args)
+                code = 1 if phase == "activate" and outcome == "nonzero-after-save" else 0
+            except RuntimeError as exc:
+                code = 1
+                output.write(f"{exc}\n")
+            finally:
+                sys.modules.pop("elastic_fit", None)
+        return subprocess.CompletedProcess(command, code, output.getvalue(), "")
+
+    class ActivationProcess:
+        def __init__(self, command, **kwargs):
+            self.command = command
+            self.env = kwargs["env"]
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def communicate(self, *, timeout):
+            result = execute(self.command, env=self.env)
+            self.returncode = result.returncode
+            return result.stdout, result.stderr
+
+        def kill(self):
+            assert source.read_bytes() == b"# candidate\n"
+            reaped.append("kill")
+
+        def wait(self):
+            assert source.read_bytes() == b"# candidate\n"
+            reaped.append("wait")
+
+    monkeypatch.setattr(deploy.subprocess, "run", execute)
+    monkeypatch.setattr(deploy.subprocess, "Popen", ActivationProcess)
+    result = deploy._run_install("test-blender", pathlib.Path("test.zip"))
+    phases = ["prepare", "stage"]
+    if outcome not in {"stage-failure", "interrupted-swap"}:
+        phases.append("activate")
+    if outcome == "interrupt-after-commit":
+        phases.append("preference-commit")
+    assert reached == phases
+    assert reaped == (["kill", "wait"] if outcome in {"timeout", "interrupt"} else [])
+    assert unrelated.read_bytes() == b"keep this config"
+    if outcome in {"success", "startup-enabled", "interrupt-after-commit"}:
+        assert result == (1 if outcome == "interrupt-after-commit" else 0)
         assert source.read_bytes() == b"# candidate\n"
-        assert deployment.calls == ["install", "enable"]
+        expected = original | {"enabled": True} if previously_enabled is not None else {"enabled": True}
+        assert json.loads(prefs.read_text(encoding="utf-8")) == expected
+        assert not (deployment.package / "user-data.txt").exists()
+    else:
+        assert result == 1
+        if previously_enabled is None:
+            assert not prefs.exists() and not deployment.package.exists()
+        else:
+            assert source.read_bytes() == b"# previous installation\n"
+            assert (deployment.package / "user-data.txt").read_bytes() == b"keep this old package data on rollback"
+            expected = original | {"other_addon": "newer value"} if outcome == "concurrent-prefs" else original
+            assert json.loads(prefs.read_text(encoding="utf-8")) == expected
+    assert not list(live_config.glob(".ecf-install-*"))
+    assert not list(deployment.package.parent.glob(".ecf-install-*"))
+
+
+@pytest.fixture
+def user_install_transaction(deployment, monkeypatch, tmp_path):
+    package = deployment.package
+    package.mkdir()
+    init = package / "__init__.py"
+    init.write_bytes(b"# previous installation\n")
+    (package / "artist-data").write_bytes(b"keep original data")
+    config = deployment.resources["CONFIG"]
+    (config / "userpref.blend").write_bytes(b"original preferences")
+    metadata = SimpleNamespace(__file__=str(init), bl_info={"name": ".Staples. Elastic Clothing Fit"})
+    monkeypatch.setattr(sys.modules["addon_utils"], "modules", lambda: [metadata], raising=False)
+    manifest = config / "test-transaction.json"
+    deployment.run(deploy._UNINSTALL_SCRIPT, "--user-install", "--transaction", str(manifest))
+
+    staged = tmp_path / "staged"
+    staged.mkdir()
+    (staged / "__init__.py").write_bytes(b"# candidate\n")
+    return UserInstall(manifest), staged
+
+
+def test_user_install_host_killed_after_backup_leaves_previous_package_recoverable(user_install_transaction):
+    transaction, staged = user_install_transaction
+    previous = transaction.directory.stat()
+    kill_signal = signal.SIGTERM if sys.platform == "win32" else signal.SIGKILL
+    process = subprocess.run(
+        [sys.executable, "-I", "-B", "-c", textwrap.dedent("""\
+            import os
+            from pathlib import Path
+            import sys
+
+            sys.path.insert(0, sys.argv[1])
+            from test_deployment_profile import UserInstall
+
+            transaction = UserInstall(Path(sys.argv[2]))
+            rename = Path.rename
+
+            def kill_after_backup(path, target):
+                result = rename(path, target)
+                if path == transaction.directory:
+                    assert result.name == "previous"
+                    os.kill(os.getpid(), int(sys.argv[4]))
+                    raise AssertionError("Host survived the kill")
+                return result
+
+            Path.rename = kill_after_backup
+            with transaction.replace_package(Path(sys.argv[3])):
+                raise AssertionError("Reached activation")
+            """), str(deploy._TESTS_DIR.resolve()), str(transaction.manifest), str(staged), str(int(kill_signal))],
+        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10,
+    )
+    assert process.returncode == (kill_signal if sys.platform == "win32" else -kill_signal), process.stderr
+    recovery, = transaction.directory.parent.glob(".ecf-install-*")
+    assert f"User-install recovery directory: {recovery}" in process.stdout.splitlines()
+    assert not transaction.directory.exists()
+    assert transaction.prefs.read_bytes() == b"original preferences"
+    assert (recovery / "candidate" / "__init__.py").read_bytes() == b"# candidate\n"
+    backup = recovery / "previous"
+    assert backup.stat().st_ino == previous.st_ino
+    backup.rename(transaction.directory)
+    assert (transaction.directory / "__init__.py").read_bytes() == b"# previous installation\n"
+    assert (transaction.directory / "artist-data").read_bytes() == b"keep original data"
+
+
+@pytest.mark.parametrize("change", ["moved", "replaced"])
+@pytest.mark.parametrize(
+    ("path_kind", "refusal"),
+    [
+        ("addons-root", "deployment file or directory|profile changed"),
+        ("config-root", "deployment file or directory|profile changed"),
+        ("workspace", "workspace changed; refusing rollback"),
+        ("activation-config", "configuration changed; refusing rollback"),
+        ("backup", "Previous package moved|Deployment paths changed"),
+    ],
+)
+def test_user_install_refuses_rollback_after_identity_drift(deployment, user_install_transaction, path_kind, refusal, change):
+    transaction, staged = user_install_transaction
+    profile = pathlib.Path(deployment.env["TEMP"])
+
+    def profile_entries():
+        return {
+            path.relative_to(profile): (path.stat().st_ino, path.read_bytes() if path.is_file() else None)
+            for path in profile.rglob("*")
+        }
+
+    with pytest.raises(RuntimeError, match=refusal):
+        with transaction.replace_package(staged) as config:
+            (config / transaction.prefs.name).write_bytes(b"candidate preferences")
+            workspace, = transaction.directory.parent.glob(".ecf-install-*")
+            backup = workspace / "previous"
+            assert (transaction.directory / "__init__.py").read_bytes() == b"# candidate\n"
+            assert (backup / "artist-data").read_bytes() == b"keep original data"
+            assert transaction.prefs.read_bytes() == b"original preferences"
+            path = {
+                "addons-root": transaction.directory.parent,
+                "config-root": transaction.config,
+                "activation-config": config,
+                "workspace": workspace,
+                "backup": backup,
+            }[path_kind]
+            path.rename(path.with_name(f"{path.name}-moved"))
+            if change == "replaced":
+                path.mkdir()
+                (path / "__init__.py").write_bytes(b"# foreign replacement\n")
+            drifted = profile_entries()
+            raise KeyboardInterrupt()
+
+    assert profile_entries() == drifted
 
 
 def test_disable_cannot_redirect_cleanup_to_a_replacement_directory(deployment):

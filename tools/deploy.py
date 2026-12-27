@@ -126,13 +126,19 @@ def _find_blender(cli_override=None):
 
 
 @contextmanager
-def _archive_writer(path):
+def _archive_writer(path, *, replace):
     # Do not truncate the previous package if a source read or ZIP write fails.
     temporary = NamedTemporaryFile(dir=path.parent, delete=False)
     try:
         with temporary, zipfile.ZipFile(temporary, "w", zipfile.ZIP_DEFLATED) as archive:
             yield archive
-        os.replace(temporary.name, path)
+        if replace:
+            os.replace(temporary.name, path)
+        elif os.name == "nt":
+            os.rename(temporary.name, path)  # Windows rename refuses an occupied destination.
+        else:
+            # Publish atomically, without racing a universal build for this name.
+            os.link(temporary.name, path)
     finally:
         pathlib.Path(temporary.name).unlink(missing_ok=True)
 
@@ -150,7 +156,7 @@ def _build_zip(version, nightly=False, *, native_members=None, output_dir=None):
     else:
         zip_name = f"ElasticClothingFit-v{version}.zip"
     zip_path = (output_dir or _ROOT) / zip_name
-    with _archive_writer(zip_path) as zf:
+    with _archive_writer(zip_path, replace=bool(native_members)) as zf:
         # Keep checkout timestamps and filesystem enumeration out of the ZIP
         # digest. Nightlies intentionally include their build stamp.
         for f in sorted(_ADDON_DIR.rglob("*")):
@@ -269,47 +275,83 @@ def _run_install(blender, zip_path, *, env=None):
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         print(f"[ERROR] Cannot install: {exc}")
         return 1
-    isolated_flags = ("--disable-autoexec", "--offline-mode") if env is not None else ()
-    target = ("--profile", env["TEMP"]) if env is not None else ("--user-install",)
+    if env is None:
+        return _install_for_user(blender, zip_path)
 
-    # Load saved preferences so uninstall can disable the add-on before deleting its files.
-    print("\n--- UNINSTALL ---")
-    result_u = subprocess.run(
-        [blender, "--background", *isolated_flags, "--python-exit-code", "1", "--python", str(_UNINSTALL_SCRIPT), "--", *target],
-        env=env,
-        capture_output=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=180,
-    )
-    out_u = result_u.stdout + result_u.stderr
-    print(out_u)
-    if result_u.returncode != 0:
-        print(f"  [FAIL] Uninstall subprocess exited with code {result_u.returncode}")
-    r_u = evaluate_blender_output(out_u, result_u.returncode, script=_UNINSTALL_SCRIPT.name)
+    target = ("--profile", env["TEMP"])
+    phases = []
+    for label, script, args in (
+        ("UNINSTALL", _UNINSTALL_SCRIPT, target),
+        ("INSTALL", _INSTALL_SCRIPT, (*target, "--zip", str(zip_path))),
+    ):
+        result = _run_install_phase(blender, label, script, args, env=env, isolated=True)
+        phases.append((label, result))
+        if not result.ok:
+            _print_summary(*phases)
+            return 1
+    _print_summary(*phases)
+    return 0
 
-    if not r_u.ok:
-        _print_summary(("UNINSTALL", r_u))
+
+def _run_install_phase(blender, label, script, args, *, env=None, isolated=False, activating=False):
+    print(f"\n--- {label} ---")
+    flags = ("--disable-autoexec", "--offline-mode") if isolated else ()
+    command = [blender, "--background", *flags, "--python-exit-code", "1", "--python", str(script), "--", *args]
+    options = {"env": env, "encoding": "utf-8", "errors": "replace"}
+    if activating:
+        with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **options) as process:
+            try:
+                stdout, stderr = process.communicate(timeout=180)
+            except BaseException:
+                # Stop all writes by this child before restoring the old package.
+                process.kill()
+                process.wait()
+                raise
+            code = process.returncode
+    else:
+        result = subprocess.run(command, capture_output=True, timeout=180, **options)
+        stdout, stderr, code = result.stdout, result.stderr, result.returncode
+    output = stdout + stderr
+    print(output)
+    if code != 0:
+        print(f"  [FAIL] {label} subprocess exited with code {code}")
+    return evaluate_blender_output(output, code, script=script.name)
+
+
+def _install_for_user(blender, zip_path):
+    # Only the trusted repository's profile guard may describe the live paths.
+    sys.path.insert(0, str(_TESTS_DIR))
+    try:
+        from test_deployment_profile import UserInstall
+    finally:
+        sys.path.pop(0)
+
+    phases = []
+
+    def run(label, script, args, **kwargs):
+        result = _run_install_phase(blender, label, script, args, **kwargs)
+        phases.append((label, result))
+        return result.ok
+
+    try:
+        with isolated_profile() as sandbox:
+            manifest = pathlib.Path(sandbox["TEMP"]) / "user-install.json"
+            target = ("--user-install", "--transaction", str(manifest))
+            if not run("PREPARE", _UNINSTALL_SCRIPT, target):
+                return 1
+            if not run("STAGE", _INSTALL_SCRIPT, ("--profile", sandbox["TEMP"], "--zip", str(zip_path)), env=sandbox, isolated=True):
+                return 1
+            source = pathlib.Path(sandbox["BLENDER_USER_SCRIPTS"]) / "addons" / "elastic_fit"
+            with UserInstall(manifest).replace_package(source) as config:
+                if run("INSTALL", _INSTALL_SCRIPT, target, activating=True, env=os.environ | {"BLENDER_USER_CONFIG": str(config)}):
+                    return 0
+                raise RuntimeError("Activation did not complete; the previous installation was restored.")
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, KeyboardInterrupt) as exc:
+        print(f"[ERROR] User installation failed: {exc or type(exc).__name__}")
         return 1
-
-    # Load saved preferences so the install script can persist the enabled add-on.
-    print("\n--- INSTALL ---")
-    result_i = subprocess.run(
-        [blender, "--background", *isolated_flags, "--python-exit-code", "1", "--python", str(_INSTALL_SCRIPT), "--", *target, "--zip", str(zip_path)],
-        env=env,
-        capture_output=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=180,
-    )
-    out_i = result_i.stdout + result_i.stderr
-    print(out_i)
-    if result_i.returncode != 0:
-        print(f"  [FAIL] Install subprocess exited with code {result_i.returncode}")
-    r_i = evaluate_blender_output(out_i, result_i.returncode, script=_INSTALL_SCRIPT.name)
-
-    _print_summary(("UNINSTALL", r_u), ("INSTALL", r_i))
-    return 0 if r_i.ok else 1
+    finally:
+        if phases:
+            _print_summary(*phases)
 
 
 def _test_archive(args, zip_path):
@@ -366,7 +408,11 @@ def cmd_build(args):
             return 1
     if args.host_only:
         version += "-local"
-    zip_path = _build_zip(version, nightly=nightly, native_members=members)
+    try:
+        zip_path = _build_zip(version, nightly=nightly, native_members=members)
+    except FileExistsError as exc:
+        print(f"ERROR: Source-only build will not replace an existing archive: {exc.filename2 or exc.filename}", file=sys.stderr)
+        return 1
     print(f"Built: {zip_path}")
     if args.release_metadata is None:
         print(f"SHA256: {_sha256_file(zip_path)}")
@@ -419,18 +465,16 @@ def cmd_select(args):
 
 
 def cmd_install(args):
-    version = _read_version()
-    zip_path = _build_zip(version)
-    digest = _sha256_file(zip_path)
-    print(f"Built: {zip_path}")
-    print(f"SHA256: {digest}")
-
     blender = _find_blender(getattr(args, "blender", None))
     if not blender:
         print("ERROR: Blender not found.\n  Set BLENDER_PATH environment variable or pass --blender <exe>.")
         return 1
 
-    return _run_install(blender, zip_path)
+    with TemporaryDirectory(prefix="ecf-install-") as scratch:
+        zip_path = _build_zip(_read_version(), output_dir=pathlib.Path(scratch))
+        print(f"Built: {zip_path}")
+        print(f"SHA256: {_sha256_file(zip_path)}")
+        return _run_install(blender, zip_path)
 
 
 def cmd_meta(args):
